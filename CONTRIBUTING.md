@@ -7,7 +7,7 @@ Thank you for considering a contribution. GoHorizon is intended to become a depe
 1. Read the README and current roadmap.
 2. Search existing issues and pull requests before opening a duplicate.
 3. For substantial changes, open an issue or discussion first so the design can be agreed before significant work begins.
-4. Check the repository's license. Do not contribute code unless you are comfortable contributing under the project's selected license. If no license has yet been added, ask the maintainer before submitting code intended for distribution.
+4. Read the license. GoHorizon ships under the [PolyForm Noncommercial License 1.0.0](LICENSE): noncommercial use, changes and redistribution are free, and commercial use requires a license from the maintainer. Contributions are accepted under those same terms, so do not submit work you cannot license that way — and say so in the pull request if an employer or another party holds rights in it.
 
 ## Development setup
 

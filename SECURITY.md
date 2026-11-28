@@ -12,7 +12,7 @@ After stable releases begin, this section should be updated with explicit suppor
 
 Please do not report exploitable vulnerabilities in public issues, discussions, or pull requests.
 
-Use GitHub's **Report a vulnerability** feature on the repository's Security tab, if enabled. If private vulnerability reporting is unavailable, contact the maintainer through a private channel listed on the maintainer's GitHub profile.
+Use GitHub's **Report a vulnerability** form on the repository's Security tab, which is enabled. If that form is ever unavailable, contact the maintainer through a private channel listed on the maintainer's GitHub profile.
 
 Include, where possible:
 
