@@ -2,7 +2,7 @@
 
 **Universal queue operations and worker orchestration — built in Go.**
 
-GoHorizon is an independent, open-source control plane for observing, supervising, and
+GoHorizon is an independent, source-available control plane for observing, supervising, and
 operating background-job infrastructure. It gives teams one operational view across queues,
 workers, executions, and failures without replacing the applications or message brokers that
 already do the work.
@@ -254,7 +254,7 @@ These are enforced by tests, not just documented:
 
 ## Sponsorship
 
-GoHorizon is an independent open-source project. Sponsorship helps fund the time and
+GoHorizon is an independent source-available project. Sponsorship helps fund the time and
 infrastructure required to make it reliable, useful, and sustainable.
 
 Your support helps with:
@@ -269,7 +269,7 @@ Your support helps with:
 - [Sponsor on GitHub](https://github.com/sponsors/marktamis)
 - [Buy Me a Coffee](https://buymeacoffee.com/marktamis)
 
-Sponsorship supports ongoing open-source development. It does not purchase a commercial SLA,
+Sponsorship supports ongoing development of GoHorizon. It does not purchase a commercial SLA,
 guaranteed response times, or guaranteed feature delivery.
 
 ## Contributing
@@ -281,7 +281,20 @@ details in a public issue.
 
 ## License
 
-The repository does not contain a `LICENSE` file yet, and the maintainer has not selected a
-license. Until a license is added, do not assume that public visibility grants permission to use,
-modify, or redistribute the code. [LICENSE-DECISION.md](LICENSE-DECISION.md) records the decision
-that has to be made and the options considered.
+GoHorizon is **source-available**, free for noncommercial use: it is licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You may use, change and share it for any
+noncommercial purpose, provided anyone who receives a copy from you also receives the license
+terms and the notice line below.
+
+**Commercial use requires a license from the maintainer** — for example operating paid services
+with GoHorizon, bundling it in a commercial product, or offering it as part of a paid service.
+Ask on the repository or through the maintainer's GitHub profile to arrange one.
+
+```text
+Required Notice: Copyright 2026 TouchFlows (https://github.com/TouchFlows/gohorizon)
+```
+
+The same line ships in [NOTICE](NOTICE). GoHorizon is not open source in the OSI sense and does
+not claim to be: the source is public so it can be read, audited and adapted, while commercial use is
+reserved to the maintainer. [LICENSE-DECISION.md](LICENSE-DECISION.md)
+records the alternatives that were weighed.

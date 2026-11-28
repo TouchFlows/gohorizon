@@ -6,7 +6,7 @@ Suggested repository metadata based on the public repository review in November 
 
 Recommended description:
 
-> An open-source queue operations and worker orchestration platform. Built in Go, starting with Laravel and Redis, with a React dashboard and a roadmap towards multi-broker, multi-language support.
+> A source-available queue operations and worker orchestration platform. Built in Go, starting with Laravel and Redis, with a React dashboard and a roadmap towards multi-broker, multi-language support.
 
 This communicates the broader ambition while making the current starting point clear. It does not imply that RabbitMQ or other runtimes are already supported.
 

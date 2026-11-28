@@ -50,7 +50,7 @@ Remaining hardening areas to assess:
 
 Deliverables:
 
-- A selected open-source license in the repository root.
+- A selected license in the repository root.
 - Versioned configuration reference.
 - Documented prerequisites and deployment guide.
 - Reproducible build and release process.
