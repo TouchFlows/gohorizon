@@ -11,18 +11,96 @@ Thank you for considering a contribution. GoHorizon is intended to become a depe
 
 ## Development setup
 
-The exact development commands and prerequisites must be taken from the current repository documentation and build files. Do not assume commands in an old handoff are still accurate.
+You need Go at the version in `go.mod`, Node 24 for the dashboard, PHP with `pcntl` and Composer for
+the Laravel package and the acceptance suite, and a Redis instance on `127.0.0.1:6379` for the
+acceptance suite, which uses database 15. The commands below are the ones CI runs
+(`.github/workflows/ci.yml`), so a change that passes them locally should pass there.
 
-Before submitting a change:
+### Control plane (Go)
 
-- Run the relevant Go tests.
-- Run the relevant Laravel/PHP tests when changing the package or integration.
-- Run dashboard checks and tests when changing React code.
-- Run formatting, linting, and static checks defined by the repository.
+```sh
+gofmt -l .                        # must print nothing
+go vet ./...
+go build ./...
+go test -race -count=1 ./...
+```
+
+To run the service against a local configuration:
+
+```sh
+go run ./cmd/gohorizon validate -config examples/gohorizon.yaml
+go run ./cmd/gohorizon run -config examples/gohorizon.yaml
+```
+
+`examples/gohorizon.yaml` points at `/var/www/application`; adjust the application path and PHP
+binary before running it.
+
+### Dashboard (`web/`)
+
+```sh
+cd web
+npm ci
+npm test        # vitest run
+npm run build   # tsc -b && vite build
+npm run dev     # local development server
+```
+
+`web/dist` is committed and embedded into the Go binary, so a change under `web/` is only complete
+once you have run `npm run build` and committed the rebuilt output. CI fails when the committed
+bundle does not match its sources.
+
+### Laravel package (`packages/laravel/`)
+
+```sh
+cd packages/laravel
+composer install
+vendor/bin/phpunit
+```
+
+### Acceptance suite
+
+It supervises real `php artisan queue:work` processes against Redis, so it needs the fixture's
+dependencies installed first:
+
+```sh
+cd tests/fixtures/laravel-app
+composer validate --strict --no-check-all --no-check-publish
+composer install --no-interaction --no-progress
+cd -
+GOHORIZON_E2E=1 go test -count=1 -v ./tests/integration
+```
+
+The suite skips when the fixture, PHP or Redis is unavailable, and CI treats a skip as a failure,
+so confirm the output contains no `--- SKIP` lines.
+
+### Browser smoke test
+
+Run it after the acceptance fixture is installed; it drives the compiled binary, the fixture's worker
+and a real store through Chromium:
+
+```sh
+cd tests/browser
+npm ci
+npx playwright install --with-deps chromium
+GOHORIZON_E2E=1 npx playwright test
+```
+
+### Alerting rules
+
+```sh
+promtool check rules deployments/prometheus/gohorizon.rules.yml
+promtool test rules deployments/prometheus/gohorizon.rules.test.yml
+```
+
+CI checks them with Prometheus 3.16.0, so a rule written for a much newer Prometheus may pass
+locally and fail there.
+
+### Before submitting a change
+
+- Run the commands above that cover what you changed.
 - Add or update tests for behavior changes.
 - Update documentation and configuration examples where needed.
-
-In your pull request, list the commands you ran and identify any checks you could not run.
+- List the commands you ran in the pull request and identify any checks you could not run.
 
 ## Architectural expectations
 
