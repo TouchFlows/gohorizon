@@ -45,6 +45,29 @@ jobs:
             web/package-lock.json
             tests/browser/package-lock.json
 
+      # The Node version is declared in three places: .nvmrc for nvm users, the
+      # dashboard's engines range, and setup-node below. Compare them here so a
+      # bump in one place cannot silently leave the others behind.
+      - name: Check the Node version pins
+        run: |
+          set -euo pipefail
+          nvmrc="$(tr -d '[:space:]' < .nvmrc)"
+          engines="$(node -p "require('./web/package.json').engines.node")"
+          ci="$(sed -n 's/^ *node-version: *"\{0,1\}\([0-9][0-9.]*\)"\{0,1\} *$/\1/p' .github/workflows/ci.yml)"
+          if [ -z "$nvmrc" ] || [ -z "$engines" ] || [ -z "$ci" ]; then
+            echo "::error::could not read a Node version pin (.nvmrc='$nvmrc' engines='$engines' ci.yml='$ci')"
+            exit 1
+          fi
+          major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+).*/\1/'; }
+          nvmrc_major="$(major "$nvmrc")"
+          engines_major="$(major "$engines")"
+          ci_major="$(major "$ci")"
+          if [ "$nvmrc_major" != "$ci_major" ] || [ "$engines_major" != "$ci_major" ]; then
+            echo "::error::Node version pins disagree: .nvmrc=$nvmrc, web/package.json engines.node=$engines, ci.yml node-version=$ci"
+            exit 1
+          fi
+          echo "Node $ci_major is pinned consistently in .nvmrc ($nvmrc), web/package.json ($engines) and ci.yml ($ci)"
+
       - name: Install the dashboard
         working-directory: web
         run: npm ci
