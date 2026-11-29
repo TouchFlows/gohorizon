@@ -1,0 +1,47 @@
+version: 2
+
+# Version updates. Security updates are enabled on the repository independently of this file.
+#
+# Two things to know before merging a bump:
+#   * An npm bump under web/ changes the committed bundle, so CI fails until `npm run build`
+#     has been run there and the rebuilt web/dist committed alongside the lock file.
+#   * tests/fixtures/laravel-app is deliberately absent: it requires the local
+#     gohorizon/laravel package at @dev through a path repository, which Dependabot cannot
+#     resolve. Its Composer dependency set moves with packages/laravel and by hand.
+
+updates:
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(go)"
+
+  - package-ecosystem: npm
+    directory: "/web"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(web)"
+
+  - package-ecosystem: npm
+    directory: "/tests/browser"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(browser)"
+
+  - package-ecosystem: composer
+    directory: "/packages/laravel"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(laravel)"
