@@ -1,8 +1,19 @@
 name: CI
 
 on:
+  # The job runs the dashboard build, the alerting-rule checks and the whole
+  # suite: fifteen of November's 217 commits were markdown only, and a run is
+  # about ten minutes on one runner. `paths-ignore` skips only when every changed
+  # file matches, so a commit that touches code and a README still runs. There is
+  # no audit job and no separable front end here: the Go tests read the built
+  # dashboard through the embed and compare it against `web/dist`, so the build
+  # cannot be gated on `web/**` without leaving the suite unbuilt.
   push:
+    paths-ignore:
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '**.md'
 
 permissions:
   contents: read
