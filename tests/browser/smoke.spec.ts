@@ -100,6 +100,11 @@ const adminQueue = 'gohorizon-smoke-admin'
 // control there repairs it in place, and a repair is one-way.
 const stuckApplication = 'gohorizon-smoke-stuck'
 const stuckQueue = 'gohorizon-smoke-stuck'
+// Another refusing deployment the administrator repairs, kept apart from `admin` for the same
+// reason `admin` is kept apart from `nocaps`: the repair is one-way, and the failed screen's
+// case needs a deployment that is still read-only when it opens it.
+const failedApplication = 'gohorizon-smoke-failed'
+const failedQueue = 'gohorizon-smoke-failed'
 const pollMs = 30_000
 
 // The operator the smoke signs in as. The password is hashed by the binary itself before the
@@ -176,6 +181,11 @@ let nocapsWrapper = ''
 let adminBase = ''
 let adminService: ChildProcess | undefined
 let adminWrapper = ''
+// The deployment the failed screen's case repairs through its own re-read control, kept so the
+// case can rewrite the executable the running deployment already invokes.
+let failedBase = ''
+let failedService: ChildProcess | undefined
+let failedWrapper = ''
 // The deployment nobody repairs: its address and the process serving it. Its user holds the
 // administrator role, so the control is drawn beside an answer that will not change.
 let stuckBase = ''
@@ -352,6 +362,42 @@ test.describe('the dashboard against the real binary', () => {
       return response.status === 401
     })
 
+    // The deployment the failed screen's case repairs. Same shape as the administrator's, and
+    // its own store and queue: what the case changes is the answer this one deployment gives.
+    const failedPort = await freePort()
+    failedBase = `http://127.0.0.1:${failedPort}`
+    failedWrapper = path.join(dir, 'php-failed')
+    fs.writeFileSync(failedWrapper, refusingWrapper(php), { mode: 0o755 })
+    const failedConfig = path.join(dir, 'gohorizon-failed.yaml')
+    fs.writeFileSync(
+      failedConfig,
+      refusingConfigYAML(failedPort, dir, failedWrapper, passwordHash, {
+        application: failedApplication,
+        queue: failedQueue,
+        name: 'GoHorizon smoke fixture read-only for the failed screen',
+        store: 'failed.db',
+        users: [{ name: smokeUser, role: administratorRole }],
+      }),
+    )
+
+    const failedLog = fs.openSync(path.join(dir, 'gohorizon-failed.log'), 'a')
+    failedService = spawn(binary, ['run', '-config', failedConfig], {
+      cwd: root,
+      detached: true,
+      stdio: ['ignore', failedLog, failedLog],
+      env: { ...process.env, ...fixtureEnv, GOHORIZON_SMOKE_SESSION_KEY: sessionKey },
+    })
+    fs.closeSync(failedLog)
+
+    // Listening is the 401 its session gate answers with; the case signs in there and repairs it
+    // from the page it is looking at.
+    await waitFor('listen on the failed screen\'s deployment', async () => {
+      const response = await fetch(`${failedBase}/api/v1/health`, {
+        signal: AbortSignal.timeout(3_000),
+      })
+      return response.status === 401
+    })
+
     // The deployment nobody repairs: the same refusal, served to an administrator. Its executable
     // is never rewritten, so what the launch read published is what every re-read of it finds, and
     // the control's answer is the still-read-only one rather than a repair.
@@ -395,6 +441,7 @@ test.describe('the dashboard against the real binary', () => {
       return
     }
     stopService(adminService)
+    stopService(failedService)
     stopService(stuckService)
     stopService(nocapsService)
     stopService(service)
@@ -2101,6 +2148,79 @@ test.describe('the dashboard against the real binary', () => {
     await expect(page.getByRole('status')).toHaveText(/^Readable: schema \d+/)
   })
 
+  test('a failed screen re-reads a repaired deployment and keeps its two controls', async ({
+    page,
+    context,
+  }) => {
+    // The failed screen carries the same control the workers screen does, and the same promise:
+    // the repair is confirmed by the request the administrator makes, not by the next poll, and
+    // what the read found stays on screen once the banner it was drawn beside is gone. The
+    // deployment is one of its own, because the repair is one-way and this case needs a
+    // deployment still read-only when it opens the page.
+    if (php === null) {
+      throw new Error('php is not on PATH')
+    }
+    test.setTimeout(120_000)
+
+    await signInAs(page, context, failedBase, smokeUser)
+    await page.goto(`${failedBase}/#/failed`)
+    await expect(page.getByRole('heading', { name: 'Failed jobs', exact: true })).toBeVisible()
+
+    // The reason is the deployment's own, read from the deployment this screen is showing, so
+    // the assertion that it leaves is about the sentence that arrived.
+    const described = await page.request.get(`${failedBase}/api/v1/capabilities`)
+    expect(described.status()).toBe(200)
+    const { available, error } = (await described.json()) as { available: boolean; error?: string }
+    expect(available).toBe(false)
+    const reason = readOnlyBanner(error ?? '')
+
+    // A record for the two controls to be missing from. The failed store belongs to the fixture,
+    // not to this deployment, so a fresh attempt is dispatched where every other case dispatches
+    // it rather than depending on what an earlier case left behind.
+    dispatch(php, 'fail')
+    const record = page.getByRole('cell', { name: 'App\\Jobs\\AlwaysFails', exact: true })
+    await expect(record.first()).toBeVisible({ timeout: 20_000 })
+    await page
+      .getByRole('row')
+      .filter({ has: record })
+      .first()
+      .getByRole('button', { name: 'details' })
+      .click()
+
+    // The panel still describes the record; the two actions it would carry are gone, and the
+    // reason the screen gives is the deployment's own sentence.
+    const detail = page.locator('.jobs__detail')
+    await expect(detail).toBeVisible()
+    await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(detail.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0)
+    await expect(page.getByText(reason)).toBeVisible({ timeout: 20_000 })
+
+    const reread = page.getByRole('button', { name: 'Re-read now', exact: true })
+    await expect(reread).toBeEnabled()
+
+    // The repair, in place: the executable the running deployment already invokes starts
+    // answering the probe, which is what installing the package does.
+    fs.writeFileSync(failedWrapper, repairedWrapper(php), { mode: 0o755 })
+
+    await reread.click()
+
+    // The two controls return from the descriptor this read published, in the panel that was
+    // open when it was pressed, and the banner they were missing from is gone.
+    // Enabled, not merely drawn: a control the descriptor offers and a control the panel disables
+    // look the same in a visibility check, and it is the press that the repair is supposed to
+    // make possible.
+    await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled({
+      timeout: 30_000,
+    })
+    await expect(detail.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled()
+    await expect(page.getByText(reason)).toHaveCount(0)
+    await expect(reread).toHaveCount(0)
+
+    // What the read found outlives the banner it was drawn beside: it is the confirmation the
+    // administrator clicked for (docs/adr/0014).
+    await expect(page.getByRole('status')).toHaveText(/^Readable: schema \d+/)
+  })
+
   test('a deep link outside the navigation loads the shell instead of a 404', async ({ page }) => {
     const response = await page.goto(`${base}/queues/anything`)
 
@@ -2217,10 +2337,11 @@ applications:
 // refusingConfigYAML is a deployment whose PHP refuses the capabilities command: the fixture and
 // Redis database of this smoke, under application and queue names of its own, one idle worker on
 // a queue nothing is dispatched to so it cannot take the work the cases above dispatch, and a
-// store file of its own. Three of them are configured, because a repair is one-way: `nocaps` is
+// store file of its own. Four of them are configured, because a repair is one-way: `nocaps` is
 // repaired on disk and read back by the service's own re-read, `admin` is repaired by the
-// administrator who presses the control, and `stuck` is repaired by nobody — it is where the
-// administrator's read finds a deployment that is still read-only.
+// administrator who presses the control on the workers screen, `failed` is repaired the same way
+// on the failed screen, and `stuck` is repaired by nobody — it is where the administrator's read
+// finds a deployment that is still read-only.
 // refusingWrapper is a PHP executable that refuses only `gohorizon:capabilities`, with the
 // reason the service is expected to publish; every other command reaches the fixture's own
 // interpreter.
