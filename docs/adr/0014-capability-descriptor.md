@@ -64,7 +64,17 @@ operator and a refusal would be the 503 the action returns.
    version the application reports; `failed_job_retry`, `failed_job_delete` and
    `restart_workers` follow `available`, because retry and delete run Laravel's own commands
    rather than that payload, and restarting is the supervisor's own action. Every withheld entry carries its reason in the service's words, so a control that
-   disappears says why instead of only disappearing.
+   disappears says why instead of only disappearing. The same derivation gates the reads:
+   `/api/v1/metrics`, `/api/v1/jobs` and `/api/v1/jobs/{id}` follow `telemetry` — a deployment
+   that reports no telemetry stream has no history to page through — and `/api/v1/failed` follows
+   `failed_jobs_list`, so a read whose operation the application's own answer withholds is
+   refused with the published reason (503) instead of running the command and serving an empty
+   page. The gate follows the reported fact rather than the read-only state: a descriptor that
+   could not be read says nothing about these commands, so they are still served, which keeps
+   the failed list — the operator's only view of what the application stored — readable on a
+   deployment that is missing only its capabilities command (decision 7). Nothing is recorded:
+   a read repeats on every poll, and an audit line per poll would describe a page rather than an
+   action.
 5. **An unavailable or unreadable adapter is a 200, not a 503.** "This deployment cannot do
    that" is the answer the caller asked for; a 503 would describe a failed read and invite a
    retry of a fact that does not change until the service restarts.
@@ -131,6 +141,18 @@ operator and a refusal would be the 503 the action returns.
   the same instant as `read_only_since`, so the dashboard's banner says how long the controls
   have been withheld from the payload it already gates them on, without a second poll to health
   for one number.
+- The reads are gated by the same rule, one fact at a time. `/api/v1/metrics`, `/api/v1/jobs`
+  and `/api/v1/jobs/{id}` answer 503 with the `telemetry` reason when the application reports no
+  stream, and `/api/v1/failed` answers 503 with the `failed_jobs_list` reason when its payload is
+  a version this service does not read, in both cases before the store or the command is touched.
+  A caller that never reads the descriptor therefore cannot be handed a page the deployment
+  cannot fill, and a caller that does read it is told the same sentence twice. The gate is not
+  the read-only state: a descriptor that could not be read is not a report about the failed
+  store or the history, so those reads are still served, and the read-only deployment the
+  controls are withheld from is still the one an operator can inspect while repairing it. The
+  refusal is not audited, unlike an action's, because a dashboard poll would write a line every
+  five seconds about nobody in particular; the refusal is in the response and in the reason the
+  descriptor publishes.
 - The refusal is the service's, not only the page's. `requireCapability` derives the same
   operations the descriptor publishes and answers 503 with the withheld entry's own reason (the
   descriptor's `error` when the whole descriptor could not be read) for

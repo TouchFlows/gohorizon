@@ -173,12 +173,17 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 				}
 				writeJSON(w, status, report)
 			})
-			r.Get("/metrics", metricsHistory(provider, log))
-			r.Get("/jobs", jobHistory(provider, log))
-			r.Get("/jobs/{id}", jobDetail(provider, log))
+			// The reads follow the facts the application reports about itself, the same ones the
+			// descriptor withholds operations for: a deployment with no telemetry stream has no
+			// history to page through, and a failed-list payload this service cannot read is not
+			// one to serve. The refusal is the descriptor's own reason, so a monitor that never
+			// asks it is told why instead of being handed an empty page (docs/adr/0014).
+			r.With(requireReadCapability(provider, "telemetry")).Get("/metrics", metricsHistory(provider, log))
+			r.With(requireReadCapability(provider, "telemetry")).Get("/jobs", jobHistory(provider, log))
+			r.With(requireReadCapability(provider, "telemetry")).Get("/jobs/{id}", jobDetail(provider, log))
 			// The failed store is read through the application, not from the history above,
 			// so the list and the two actions always name the same records.
-			r.Get("/failed", failedJobList(provider, log))
+			r.With(requireReadCapability(provider, "failed_jobs_list")).Get("/failed", failedJobList(provider, log))
 			// What the application supports, read-only and unprivileged: it decides which
 			// controls a client may draw, so every signed-in role has to be able to ask
 			// (docs/adr/0014).
@@ -343,6 +348,45 @@ func requireCSRF(store *auth.Store, action string, auditor *audit.Logger) func(h
 			writeError(w, http.StatusForbidden, "CSRF token missing or mismatched")
 		})
 	}
+}
+
+// requireReadCapability refuses a read whose operation the application's own answer withholds —
+// no telemetry stream, so there is no history to page through; a failed-list payload this service
+// does not read — with the reason the descriptor publishes for it. A caller that never asks the
+// descriptor is told the deployment cannot fill the page rather than served an empty one.
+//
+// It follows the reported facts rather than the whole-descriptor state on purpose: a descriptor
+// that could not be read says nothing about the other commands, which may still answer, so a
+// deployment missing only its capabilities command keeps its history and its failed list
+// (docs/adr/0014). Nothing is recorded: a read repeats on every poll, and an audit line per poll
+// would describe a page rather than somebody's action.
+func requireReadCapability(provider Provider, operation string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reason := reportedRefusal(provider, operation); reason != "" {
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusServiceUnavailable, reason)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// reportedRefusal is why the application's answer withholds operation, or "" when it offers it —
+// or when the descriptor could not be read at all, which is not a report about this command.
+func reportedRefusal(provider Provider, operation string) string {
+	caps, err := provider.Capabilities()
+	if err != nil || !caps.Supported() {
+		return ""
+	}
+	// The same derivation the descriptor publishes, so a caller refused here reads exactly what
+	// the dashboard would have said about the missing screen.
+	operations, reasons := capabilityOperations(caps, true, "")
+	if operations[operation] {
+		return ""
+	}
+	return reasons[operation]
 }
 
 // requireCapability refuses an action the published descriptor does not offer, with the

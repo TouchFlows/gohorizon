@@ -366,6 +366,80 @@ func TestUnreadableCapabilitiesRefuseTheActionsTheDashboardDrops(t *testing.T) {
 // application with no telemetry stream and a connection that runs jobs inline withholds exactly
 // those two and says why. Everything else stays offered, because withholding one screen must
 // not present a readable deployment as read-only (docs/adr/0014).
+// TestReadsFollowTheFactThatWithholdsThem is the read half of the capability gate. The descriptor
+// already withholds an operation when the application reports no telemetry stream or a payload
+// this service does not read; the read routes answer with that same reason instead of running a
+// read the deployment cannot fill, so a monitor or script that never asks the descriptor is told
+// why rather than handed an empty page (docs/adr/0014).
+//
+// An unreadable descriptor is not one of those facts: it says nothing about the other commands,
+// which may still answer, so the reads are still served — a deployment missing only its
+// capabilities command keeps its history and its failed list (docs/adr/0014).
+func TestReadsFollowTheFactThatWithholdsThem(t *testing.T) {
+	noStream := descriptor()
+	noStream.Telemetry.Stream = ""
+
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"the history", "/api/v1/metrics?queue=default"},
+		{"the job list", "/api/v1/jobs"},
+		{"one job", "/api/v1/jobs/u-e2"},
+	} {
+		provider := &stubProvider{caps: noStream}
+		recorder := get(t, provider, tc.target)
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status = %d, want 503 (body %s)", tc.name, recorder.Code, recorder.Body)
+		}
+		if body := recorder.Body.String(); !strings.Contains(body, "no telemetry stream") {
+			t.Errorf("%s: body = %s, want the reason the descriptor publishes", tc.name, body)
+		}
+		// Refused before it runs: nothing was asked of the store, which is the difference between
+		// a refusal and a read that happened to find nothing.
+		if provider.queue != "" || provider.jobQuery.Limit != 0 || provider.jobID != "" {
+			t.Errorf("%s: the read ran past the refusal (queue %q, query %+v, id %q)",
+				tc.name, provider.queue, provider.jobQuery, provider.jobID)
+		}
+	}
+
+	// The failed list has its own fact, and it withholds only that screen: the history beside it
+	// is still served, because one unreadable payload is not a deployment that cannot describe
+	// itself.
+	ahead := descriptor()
+	ahead.Payloads.FailedJobs = adapter.FailedJobsSchema + 1
+	failed := &stubProvider{caps: ahead}
+	recorder := get(t, failed, "/api/v1/failed")
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the failed list: status = %d, want 503 (body %s)", recorder.Code, recorder.Body)
+	}
+	if reason := ahead.FailedJobsPayloadRefusal(); !strings.Contains(recorder.Body.String(), reason) {
+		t.Errorf("the failed list: body = %s, want the operation's reason %q", recorder.Body, reason)
+	}
+	if failed.failedQuery != (adapter.FailedJobQuery{}) {
+		t.Errorf("the failed list was read with %+v, want the refusal to come before the command", failed.failedQuery)
+	}
+	if code := get(t, &stubProvider{caps: ahead}, "/api/v1/jobs").Code; code != http.StatusOK {
+		t.Errorf("the job list: status = %d, want 200 while only the failed payload is withheld", code)
+	}
+
+	// A descriptor that could not be read claims nothing about these commands, so the reads are
+	// served: the deployment loses its controls, not its history.
+	unreadable := &stubProvider{capsErr: errors.New("the package is not installed")}
+	for _, target := range []string{"/api/v1/failed", "/api/v1/jobs", "/api/v1/metrics?queue=default"} {
+		if code := get(t, unreadable, target).Code; code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200 for a descriptor that could not be read (docs/adr/0014)", target, code)
+		}
+	}
+
+	// And a deployment that reports everything it supports is served every read.
+	for _, target := range []string{"/api/v1/failed", "/api/v1/jobs", "/api/v1/jobs/u-e2", "/api/v1/metrics?queue=default"} {
+		if code := get(t, &stubProvider{caps: descriptor()}, target).Code; code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200 for an offered operation", target, code)
+		}
+	}
+}
+
 func TestCapabilitiesWithholdWhatThePayloadCannotSupport(t *testing.T) {
 	caps := descriptor()
 	caps.Telemetry.Stream = ""

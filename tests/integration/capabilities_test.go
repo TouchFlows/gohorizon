@@ -758,6 +758,40 @@ func TestCapabilitiesWithholdWhatTheDescriptorCannotSupport(t *testing.T) {
 			t.Errorf("operation_reasons[%q] = %q, want no reason for an offered operation", operation, reason)
 		}
 	}
+
+	// The reads follow that fact too: a deployment with no telemetry stream has no history to
+	// page through, so the history routes answer with the descriptor's own reason instead of
+	// running a read that cannot fill them. This is the real-binary half of the gate — the
+	// dashboard's pages and a monitoring script read the same refusal.
+	for _, target := range []string{"/api/v1/jobs", "/api/v1/metrics?queue=default"} {
+		resp, err := http.Get(base + target)
+		if err != nil {
+			t.Fatalf("GET %s: %v", target, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s = %d, want 503 (body %s)", target, resp.StatusCode, body)
+		}
+		if !strings.Contains(string(body), "no telemetry stream") {
+			t.Errorf("GET %s body = %s, want the reason the descriptor publishes", target, body)
+		}
+	}
+
+	// The failed list is a different fact and is not withheld by the missing stream, so it is
+	// still served: the deployment loses the screen it cannot fill, not every screen.
+	resp, err := http.Get(base + "/api/v1/failed")
+	if err != nil {
+		t.Fatalf("GET /api/v1/failed: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /api/v1/failed = %d, want 200 while only the telemetry-derived reads are withheld", resp.StatusCode)
+	}
 }
 
 // TestCapabilitiesWithholdOnlyThePayloadItCannotRead runs the real binary against an application
