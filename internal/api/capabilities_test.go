@@ -66,6 +66,8 @@ type capabilitiesAnswer struct {
 	} `json:"connections"`
 	Operations       map[string]bool   `json:"operations"`
 	OperationReasons map[string]string `json:"operation_reasons"`
+	// OperationConsequences is what an offered operation will do beyond its name.
+	OperationConsequences map[string]string `json:"operation_consequences"`
 	// ReadOnlySince is when the deployment went read-only, 0 while it is readable.
 	ReadOnlySince int64 `json:"read_only_since"`
 	// LastReadAt is when the loop last got an answer, 0 before the first one.
@@ -484,12 +486,13 @@ func TestCapabilitiesWithholdWhatThePayloadCannotSupport(t *testing.T) {
 	}
 }
 
-// TestCapabilitiesWithholdRestartWithoutPCNTL is the one runtime fact that gates an operation.
-// A restart is a graceful stop, and queue:work can only be graceful where PHP catches SIGTERM;
-// every other operation this service offers is an artisan command that needs no signal handling,
-// so the extension withholds the restart and nothing else, and the reason names both the job it
-// would end and the fix.
-func TestCapabilitiesWithholdRestartWithoutPCNTL(t *testing.T) {
+// TestCapabilitiesKeepTheRestartWithoutPCNTLAndPublishItsCost pins the decision not to withhold
+// the restart. Without pcntl the worker cannot trap SIGTERM, so the stop kills the job it is
+// running — but without it there is also no enforceable timeout, so that stop is the only
+// recovery a wedged worker has, and taking the control away would strand an operator who has no
+// other way to reach the pool. The control stays offered; the cost is published beside it, and
+// the action is not refused.
+func TestCapabilitiesKeepTheRestartWithoutPCNTLAndPublishItsCost(t *testing.T) {
 	caps := descriptor()
 	caps.Runtime.PCNTL = false
 	provider := &stubProvider{report: health.Report{
@@ -509,39 +512,41 @@ func TestCapabilitiesWithholdRestartWithoutPCNTL(t *testing.T) {
 	if answer.PCNTL {
 		t.Error("pcntl = true, want the application's own answer")
 	}
-	if answer.Operations["restart_workers"] {
-		t.Error("operations[restart_workers] = true although the application cannot catch SIGTERM")
+	if !answer.Operations["restart_workers"] {
+		t.Error("operations[restart_workers] = false although the restart is the only way to recover a worker with no timeout")
 	}
-	reason := answer.OperationReasons["restart_workers"]
-	for _, want := range []string{"pcntl", "SIGTERM"} {
-		if !strings.Contains(reason, want) {
-			t.Errorf("operation_reasons[restart_workers] = %q, want it to name %q", reason, want)
+	// An offered operation carries no reason: the control is not withheld, so there is nothing to
+	// explain away. What it does instead is the consequence.
+	if reason := answer.OperationReasons["restart_workers"]; reason != "" {
+		t.Errorf("operation_reasons[restart_workers] = %q for an offered operation", reason)
+	}
+	consequence := answer.OperationConsequences["restart_workers"]
+	for _, want := range []string{"pcntl", "SIGTERM", "lost"} {
+		if !strings.Contains(consequence, want) {
+			t.Errorf("operation_consequences[restart_workers] = %q, want it to name %q", consequence, want)
 		}
 	}
 
-	// Retry and delete run queue:retry and queue:forget, and the reads run other artisan
-	// commands, so a missing extension withholds none of them: a deployment that cannot stop a
-	// job gracefully can still inspect, replay and forget one.
-	for _, operation := range []string{"inspect_queues", "telemetry", "failed_jobs_list", "failed_job_retry", "failed_job_delete"} {
-		if !answer.Operations[operation] {
-			t.Errorf("operations[%q] = false, want only the restart withheld", operation)
-		}
+	// One fact has one consequence: the extension changes nothing else this service offers, so no
+	// other operation needs a sentence beside it.
+	if len(answer.OperationConsequences) != 1 {
+		t.Errorf("operation_consequences = %v, want only the restart's", answer.OperationConsequences)
 	}
 
-	// The fact gates the action as well as the control: a caller that kept the button is refused
-	// in the words the descriptor publishes, before the pool is asked to stop anything.
+	// The action is allowed, not refused: the descriptor offers it, and the supervisor does it.
 	handler, stub, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
 	session, csrf := signInForAdmin(t, handler)
-	if recorder := restart(handler, testWorkerUUID, csrf.Value, session, csrf); recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("restart = %d, want 503 (body %s)", recorder.Code, recorder.Body)
-	} else if !strings.Contains(recorder.Body.String(), "pcntl") {
-		t.Errorf("restart refusal = %s, want the reason the descriptor publishes", recorder.Body)
+	if recorder := restart(handler, testWorkerUUID, csrf.Value, session, csrf); recorder.Code != http.StatusAccepted {
+		t.Fatalf("restart = %d, want 202 (body %s)", recorder.Code, recorder.Body)
 	}
-	if len(stub.restarted) != 0 {
-		t.Errorf("restarted = %v, want the refusal before the supervisor was asked", stub.restarted)
+	if len(stub.restarted) != 1 || stub.restarted[0] != testWorkerUUID {
+		t.Errorf("restarted = %v, want [%s]", stub.restarted, testWorkerUUID)
 	}
-	if code := get(t, provider, "/api/v1/failed").Code; code != http.StatusOK {
-		t.Errorf("GET /api/v1/failed = %d, want 200: the extension withholds only the restart", code)
+
+	// A deployment that can trap the signal has nothing to say about the restart, so the field is
+	// absent rather than empty: a client drawing a warning must not draw one for every deployment.
+	if withPCNTL := readCapabilities(t, &stubProvider{caps: descriptor()}); len(withPCNTL.OperationConsequences) != 0 {
+		t.Errorf("operation_consequences = %v for an application with pcntl, want none", withPCNTL.OperationConsequences)
 	}
 }
 

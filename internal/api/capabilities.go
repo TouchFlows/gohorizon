@@ -71,7 +71,13 @@ type capabilitiesResponse struct {
 	// action returns. A false entry without one would be a control that disappears with no
 	// explanation, which is the failure the descriptor exists to avoid (docs/adr/0014).
 	OperationReasons map[string]string `json:"operation_reasons,omitempty"`
-	Error            string            `json:"error,omitempty"`
+	// OperationConsequences says how an operation this document offers will behave more bluntly
+	// than its name promises, in the same words. Such an entry is still offered: withholding it
+	// would take away the only recovery a deployment can offer for a worker it cannot bound, so
+	// the cost of pressing it is published beside the control instead of the control being
+	// withdrawn (docs/adr/0014).
+	OperationConsequences map[string]string `json:"operation_consequences,omitempty"`
+	Error                 string            `json:"error,omitempty"`
 }
 
 // payloadSchemas names the versions of the queue-inspection and failed-list payloads this
@@ -114,11 +120,9 @@ var capabilityOperationNames = []string{
 // A descriptor that cannot be read is read-only as a whole, restart included: the dashboard
 // must never offer an action beside an unexplained failure (docs/adr/0014). A descriptor that
 // can be read is still not a promise that everything works — an application with no telemetry
-// stream has no events to show, a connection whose driver runs jobs inline or drops them has no
-// queue to count, and an application whose PHP has no pcntl has workers that cannot finish the
-// job they are running before a restart — so those three follow the facts the payload carries.
-// The rest follow the descriptor being readable, because the payload does not describe anything
-// narrower.
+// stream has no events to show, and a connection whose driver runs jobs inline or drops them
+// has no queue to count — so those two follow the facts the payload carries. The rest follow
+// the descriptor being readable, because the payload does not describe anything narrower.
 func capabilityOperations(caps adapter.Capabilities, available bool, unavailable string) (map[string]bool, map[string]string) {
 	operations := make(map[string]bool, len(capabilityOperationNames))
 	reasons := make(map[string]string, len(capabilityOperationNames))
@@ -135,17 +139,13 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 		return operations, reasons
 	}
 
-	// Restarting is the supervisor's own action, but it is a graceful stop: SIGTERM first, and
-	// SIGKILL only after the grace period (docs/adr/0002). queue:work can only honour that where
-	// PHP can trap the signal, which is exactly what pcntl is, so without it a restart is a kill
-	// with a restart's name: the job in flight dies with the process. The payload cannot withhold
-	// the operation for anything else, which is why this is the one fact among its runtime fields
-	// that gates an action rather than only describing the deployment.
-	if !caps.Runtime.PCNTL {
-		withhold("restart_workers", "the application's PHP has no pcntl extension, so queue:work cannot catch SIGTERM and a restart would end whatever job it is running instead of letting it finish; install pcntl")
-	} else {
-		operations["restart_workers"] = true
-	}
+	// Restarting is the supervisor's own action, so the payload cannot withhold it. A restart
+	// is a graceful stop — SIGTERM first, SIGKILL only after the grace period (docs/adr/0002) —
+	// and queue:work can only honour SIGTERM where PHP can trap it, which is what pcntl is. That
+	// makes the action blunter without making it unavailable: a deployment without the extension
+	// also has no enforceable worker timeout, so a wedged worker's only recovery is exactly this
+	// restart. It is offered and its cost is published in the consequences instead.
+	operations["restart_workers"] = true
 
 	if caps.Telemetry.Stream == "" {
 		withhold("telemetry", "the application reports no telemetry stream, so there are no events to show")
@@ -177,6 +177,21 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 	operations["failed_job_delete"] = true
 
 	return operations, reasons
+}
+
+// capabilityConsequences says what an offered operation will do that its name does not promise,
+// in the same words the descriptor uses everywhere else. Only a restart is blunter than it
+// sounds: without pcntl the worker cannot trap SIGTERM, so the stop kills whatever job it is
+// running instead of letting it finish. The action stays offered because that kill is also the
+// only recovery a deployment with no enforceable timeout has, and a control removed for being
+// blunt would strand an operator whose worker is wedged (docs/adr/0014).
+func capabilityConsequences(caps adapter.Capabilities, available bool) map[string]string {
+	if !available || caps.Runtime.PCNTL {
+		return nil
+	}
+	return map[string]string{
+		"restart_workers": "the application's PHP has no pcntl extension, so queue:work cannot catch SIGTERM: the restart stops the worker at once and the job it is running is lost instead of finishing first",
+	}
 }
 
 // inspectableDrivers lists the drivers of the application's queue connections that have a queue
@@ -369,14 +384,15 @@ func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead) {
 	}
 	operations, reasons := capabilityOperations(caps, available, unavailable)
 	response := capabilitiesResponse{
-		Available:        available,
-		ReadOnlySince:    read.ReadOnlySince,
-		LastReadAt:       read.LastReadAt,
-		Contradiction:    read.Contradiction,
-		PayloadSchemas:   payloadSchemaVersions(),
-		Operations:       operations,
-		OperationReasons: reasons,
-		Error:            unavailable,
+		Available:             available,
+		ReadOnlySince:         read.ReadOnlySince,
+		LastReadAt:            read.LastReadAt,
+		Contradiction:         read.Contradiction,
+		PayloadSchemas:        payloadSchemaVersions(),
+		Operations:            operations,
+		OperationReasons:      reasons,
+		OperationConsequences: capabilityConsequences(caps, available),
+		Error:                 unavailable,
 	}
 	if available {
 		response.Schema = caps.Schema
