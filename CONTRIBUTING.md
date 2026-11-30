@@ -11,9 +11,11 @@ Thank you for considering a contribution. GoHorizon is intended to become a depe
 
 ## Development setup
 
-You need Go at the version in `go.mod`, Node 26 for the dashboard, PHP with `pcntl` and Composer for
+You need Go at the version in `go.mod`, Node for the dashboard, PHP with `pcntl` and Composer for
 the Laravel package and the acceptance suite, and a Redis instance on `127.0.0.1:6379` for the
-acceptance suite, which uses database 15. The commands below are the ones CI runs
+acceptance suite, which uses database 15. Run `nvm use` (from the repository root or `web/`) to pick
+up `.nvmrc`, which is also what CI reads; the dashboard's `engine-strict` setting makes `npm ci` fail
+rather than warn on a different Node. The commands below are the ones CI runs
 (`.github/workflows/ci.yml`), so a change that passes them locally should pass there.
 
 ### Control plane (Go)
