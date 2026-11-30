@@ -122,6 +122,79 @@ function unsupported(capabilities: Capabilities, operation: keyof CapabilityOper
   return since > 0 ? `Read-only for ${elapsedSince(since)}: ${detail}` : `Read-only: ${detail}`
 }
 
+// DescriptorFacts is what the application said about itself that no control is gated on
+// directly: the PHP and Laravel it runs, the events it emits, and the two payload versions a
+// withheld screen is explained by. A reason names the fact that withheld a control — "schema 2"
+// with nothing saying which schema is which — so the values are drawn beside the reason rather
+// than left to a curl (docs/adr/0014).
+export interface DescriptorFacts {
+  php: string
+  laravel: string
+  events: string
+  // payloads are the versions this service reads, applicationPayloads the ones the application
+  // says its own commands emit. A side that reports nothing says so rather than going blank.
+  payloads: string
+  applicationPayloads: string
+  // mismatch names the payload versions the two sides disagree about, "" when they agree or
+  // when one side reports nothing to compare.
+  mismatch: string
+}
+
+const notReported = 'not reported'
+
+// shortEvent is a class name without its namespace: the descriptor publishes what the application
+// listens for as fully qualified names, and ten of those on one line bury the card's other rows.
+// The last segment is the part an operator says out loud, and it is unique for the framework's own
+// events.
+function shortEvent(name: string): string {
+  const parts = name.split('\\')
+  return parts[parts.length - 1]
+}
+
+function payloadVersions(schemas: { inspect: number; failed_jobs: number } | undefined): string {
+  return schemas === undefined
+    ? notReported
+    : `inspect ${schemas.inspect}, failed jobs ${schemas.failed_jobs}`
+}
+
+// descriptorFacts reads those values, or null when there is nothing to read them from: a
+// descriptor the application could not answer publishes no PHP, no Laravel and no events, and the
+// banner already says why. The payload versions this service reads are published even then, but a
+// card of one row beside a reason that is already the whole story is noise, so the card waits for
+// an answer (docs/adr/0014).
+export function descriptorFacts(capabilities: Capabilities | null): DescriptorFacts | null {
+  if (capabilities === null || !capabilities.available) {
+    return null
+  }
+  const events = capabilities.events ?? []
+  const mine = capabilities.payload_schemas
+  const theirs = capabilities.application_payload_schemas
+  const mismatches: string[] = []
+  if (mine !== undefined && theirs !== undefined) {
+    if (mine.inspect !== theirs.inspect) {
+      mismatches.push(
+        `inspect: this service reads ${mine.inspect}, the application emits ${theirs.inspect}`,
+      )
+    }
+    if (mine.failed_jobs !== theirs.failed_jobs) {
+      mismatches.push(
+        `failed jobs: this service reads ${mine.failed_jobs}, the application emits ${theirs.failed_jobs}`,
+      )
+    }
+  }
+  return {
+    php: (capabilities.php ?? '').trim() === '' ? notReported : (capabilities.php ?? '').trim(),
+    laravel:
+      (capabilities.laravel ?? '').trim() === ''
+        ? notReported
+        : (capabilities.laravel ?? '').trim(),
+    events: events.length === 0 ? 'none reported' : events.map(shortEvent).join(', '),
+    payloads: payloadVersions(mine),
+    applicationPayloads: payloadVersions(theirs),
+    mismatch: mismatches.length === 0 ? '' : `Payload schema mismatch: ${mismatches.join('; ')}.`,
+  }
+}
+
 // descriptorStaleAfter is when the descriptor stops being trusted for freshness: the same
 // two-minute mark the stale-loop alert fires on, so the screen and the pager agree about what "not
 // re-read" means (deployments/prometheus/gohorizon.rules.yml).

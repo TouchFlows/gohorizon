@@ -8,6 +8,7 @@ import type { Trail } from '../jobs'
 import { useFailedJobs } from '../useFailedJobs'
 import FailedJobActions from '../components/FailedJobActions'
 import DescriptorState from '../components/DescriptorState'
+import DescriptorFacts from '../components/DescriptorFacts'
 import RereadCapabilities from '../components/RereadCapabilities'
 
 // canAct is whether this deployment has administrative routes at all: a service started
@@ -138,6 +139,10 @@ export default function Failed({
           same answer, so a contradiction or a stale read is worth saying here too
           (docs/adr/0014). */}
       <DescriptorState capabilities={capabilities} />
+
+      {/* The facts this page's reasons are about: which payload version withheld an action, on
+          which PHP, emitting which events (docs/adr/0014). */}
+      <DescriptorFacts capabilities={capabilities} />
 
       {/* Mounted whether or not a banner is drawn: a successful re-read removes the banner and has
           to leave its answer on screen (docs/adr/0014). */}

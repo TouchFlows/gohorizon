@@ -3,6 +3,7 @@ import { workerControls } from '../capabilities'
 import { buildWorkers, countNoun } from '../view'
 import RestartWorker from '../components/RestartWorker'
 import DescriptorState from '../components/DescriptorState'
+import DescriptorFacts from '../components/DescriptorFacts'
 import RereadCapabilities from '../components/RereadCapabilities'
 
 // canAct is whether this deployment has administrative routes at all: a service started
@@ -100,6 +101,10 @@ export default function Workers({
           refused, a document the loop stopped refreshing — drawn whether or not a control is
           withheld, because neither takes a control away (docs/adr/0014). */}
       <DescriptorState capabilities={capabilities} />
+
+      {/* What the application reported about itself, so a reason that names a schema or a
+          missing event can be read against its numbers instead of a curl (docs/adr/0014). */}
+      <DescriptorFacts capabilities={capabilities} />
 
       {/* Mounted whether or not a banner is drawn: a successful re-read removes the banner and has
           to leave its answer on screen (docs/adr/0014). */}

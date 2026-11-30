@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Capabilities } from './api'
 import {
+  descriptorFacts,
   descriptorNotice,
   elapsedSince,
   failedJobControls,
@@ -104,6 +105,67 @@ describe('elapsedSince', () => {
     // An instant from the future is a clock disagreement, not an age: the banner says the
     // shortest thing it can rather than a negative duration.
     expect(elapsedSince(start, start - 600)).toBe('less than a minute')
+  })
+})
+
+describe('descriptorFacts', () => {
+  it('reads the application’s own facts and both payload versions', () => {
+    const facts = descriptorFacts(
+      descriptor({
+        php: '8.4.0',
+        laravel: '13.0.0',
+        events: [
+          'Illuminate\\Queue\\Events\\JobProcessing',
+          'Illuminate\\Queue\\Events\\JobFailed',
+        ],
+        payload_schemas: { inspect: 1, failed_jobs: 1 },
+        application_payload_schemas: { inspect: 1, failed_jobs: 1 },
+      }),
+    )
+
+    expect(facts).toEqual({
+      php: '8.4.0',
+      laravel: '13.0.0',
+      events: 'JobProcessing, JobFailed',
+      payloads: 'inspect 1, failed jobs 1',
+      applicationPayloads: 'inspect 1, failed jobs 1',
+      mismatch: '',
+    })
+  })
+
+  it('says a side that reported nothing rather than leaving the row blank', () => {
+    // A package old enough to report no facts still publishes the versions this service reads:
+    // the card says what is missing instead of drawing a card of empty rows.
+    const facts = descriptorFacts(descriptor({ payload_schemas: { inspect: 1, failed_jobs: 1 } }))
+
+    expect(facts).toEqual({
+      php: 'not reported',
+      laravel: 'not reported',
+      events: 'none reported',
+      payloads: 'inspect 1, failed jobs 1',
+      applicationPayloads: 'not reported',
+      mismatch: '',
+    })
+  })
+
+  it('names the payload versions a withheld screen’s reason is about', () => {
+    // The reason a control is missing says "schema 2"; this is the number on each side that
+    // sentence leaves the reader to curl for.
+    const facts = descriptorFacts(
+      descriptor({
+        payload_schemas: { inspect: 1, failed_jobs: 1 },
+        application_payload_schemas: { inspect: 2, failed_jobs: 3 },
+      }),
+    )
+
+    expect(facts?.mismatch).toBe(
+      'Payload schema mismatch: inspect: this service reads 1, the application emits 2; failed jobs: this service reads 1, the application emits 3.',
+    )
+  })
+
+  it('draws nothing for a descriptor the application could not answer', () => {
+    expect(descriptorFacts(null)).toBeNull()
+    expect(descriptorFacts(descriptor({ available: false, error: 'artisan is missing' }))).toBeNull()
   })
 })
 
