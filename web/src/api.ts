@@ -112,6 +112,10 @@ export interface Capabilities {
   // Why a withheld operation is withheld, in the service's own words. A false entry without one
   // would be a control that disappears without saying why.
   operation_reasons?: Partial<Record<keyof CapabilityOperations, string>>
+  // What an operation this document offers will do beyond its name, in the service's own words:
+  // a restart without pcntl kills the running job instead of letting it finish. The operation is
+  // still offered, so this is drawn beside the control rather than gating it (docs/adr/0014).
+  operation_consequences?: Partial<Record<keyof CapabilityOperations, string>>
   // When the deployment was first presented as read-only, in unix seconds; absent or 0 while it
   // is readable. The error says why the controls are missing, this says how long they have been
   // (docs/adr/0014).

@@ -194,7 +194,36 @@ describe('the read-only banner', () => {
 
 describe('workerControls', () => {
   it('offers a restart when the service advertises it', () => {
-    expect(workerControls(descriptor(), true)).toEqual({ restart: true, reason: '' })
+    expect(workerControls(descriptor(), true)).toEqual({
+      restart: true,
+      consequence: '',
+      reason: '',
+    })
+  })
+
+  it('keeps the restart offered and repeats what it costs when the stop cannot be graceful', () => {
+    // Without pcntl the service does not withhold the control — the deployment has no
+    // enforceable timeout either, so that kill is the only recovery — it publishes the cost
+    // instead, and the screen says it beside the button rather than after the job is gone.
+    const consequence =
+      'the application’s PHP has no pcntl extension, so queue:work cannot catch SIGTERM: the restart stops the worker at once and the job it is running is lost instead of finishing first'
+    const caps = descriptor({ pcntl: false, operation_consequences: { restart_workers: consequence } })
+
+    expect(workerControls(caps, true)).toEqual({ restart: true, consequence, reason: '' })
+  })
+
+  it('draws no consequence for a restart the descriptor does not offer', () => {
+    // A consequence describes an offered control, so it is not allowed to outlive the gate: a
+    // withheld restart says why it is gone and nothing about what pressing it would cost.
+    const caps = descriptor({
+      operation_consequences: { restart_workers: 'the running job is lost' },
+    })
+    caps.operations.restart_workers = false
+
+    const controls = workerControls(caps, true)
+    expect(controls.restart).toBe(false)
+    expect(controls.consequence).toBe('')
+    expect(controls.reason).toContain('does not report support')
   })
 
   it('drops the restart and says why when the application cannot answer', () => {
@@ -219,7 +248,7 @@ describe('workerControls', () => {
 
   it('offers nothing without users, and leaves the descriptor alone until it arrives', () => {
     expect(workerControls(descriptor(), false).reason).toContain('without users')
-    expect(workerControls(null, true).restart).toBe(true)
+    expect(workerControls(null, true)).toEqual({ restart: true, consequence: '', reason: '' })
   })
 })
 

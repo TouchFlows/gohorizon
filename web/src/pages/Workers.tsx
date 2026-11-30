@@ -46,43 +46,52 @@ export default function Workers({
           {supervisor.workers.length === 0 ? (
             <p className="muted">This supervisor has no workers yet.</p>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Worker</th>
-                  <th>Queue</th>
-                  <th className="num">PID</th>
-                  <th>State</th>
-                  <th className="num">Restarts</th>
-                  <th>Last exit</th>
-                  {controls.restart && <th>Action</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {supervisor.workers.map((worker) => (
-                  <tr key={worker.uuid}>
-                    <td className="mono">{worker.uuid}</td>
-                    <td>{worker.queue}</td>
-                    <td className="num">{worker.pid}</td>
-                    <td>
-                      {worker.state}
-                      {worker.crashLooping && <span className="badge badge--bad">crash looping</span>}
-                      {worker.adopted && <span className="badge">adopted</span>}
-                    </td>
-                    <td className="num">{worker.restarts}</td>
-                    <td>
-                      {worker.lastExit}
-                      {worker.reason !== '' && <span className="muted"> {worker.reason}</span>}
-                    </td>
-                    {controls.restart && (
-                      <td className="workers__action">
-                        <RestartWorker uuid={worker.uuid} />
-                      </td>
-                    )}
+            <>
+              {/* What a restart costs when the descriptor offers it without a graceful stop, said
+                  above the buttons so it is read before one is pressed (docs/adr/0014). */}
+              {controls.restart && controls.consequence !== '' && (
+                <p className="notice notice--bad" role="status">
+                  {controls.consequence}
+                </p>
+              )}
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Worker</th>
+                    <th>Queue</th>
+                    <th className="num">PID</th>
+                    <th>State</th>
+                    <th className="num">Restarts</th>
+                    <th>Last exit</th>
+                    {controls.restart && <th>Action</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {supervisor.workers.map((worker) => (
+                    <tr key={worker.uuid}>
+                      <td className="mono">{worker.uuid}</td>
+                      <td>{worker.queue}</td>
+                      <td className="num">{worker.pid}</td>
+                      <td>
+                        {worker.state}
+                        {worker.crashLooping && <span className="badge badge--bad">crash looping</span>}
+                        {worker.adopted && <span className="badge">adopted</span>}
+                      </td>
+                      <td className="num">{worker.restarts}</td>
+                      <td>
+                        {worker.lastExit}
+                        {worker.reason !== '' && <span className="muted"> {worker.reason}</span>}
+                      </td>
+                      {controls.restart && (
+                        <td className="workers__action">
+                          <RestartWorker uuid={worker.uuid} />
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
           )}
         </section>
       ))}

@@ -13,6 +13,10 @@ export interface FailedJobControls {
 
 export interface WorkerControls {
   restart: boolean
+  // consequence is what an offered restart costs beyond its name, "" when it is the graceful stop
+  // the control promises. It is not a reason: the restart is offered, so nothing is withheld, and
+  // the page draws it beside the button rather than in place of it (docs/adr/0014).
+  consequence: string
   reason: string
 }
 
@@ -38,16 +42,24 @@ export function failedJobControls(capabilities: Capabilities | null, canAct: boo
 
 // workerControls gates the restart button. Restarting is the supervisor's own action, so it
 // outlives an application that cannot answer; the descriptor still decides, so a deployment
-// that later supervises workers elsewhere needs no new screen.
+// that later supervises workers elsewhere needs no new screen. An offered restart also carries
+// the consequence the descriptor publishes for it: without pcntl the stop kills the job the
+// worker is running, and that is worth saying before it is pressed rather than after.
 export function workerControls(capabilities: Capabilities | null, canAct: boolean): WorkerControls {
   if (!canAct) {
-    return { restart: false, reason: noUsers }
+    return { restart: false, consequence: '', reason: noUsers }
   }
   if (capabilities === null) {
-    return { restart: true, reason: '' }
+    return { restart: true, consequence: '', reason: '' }
   }
-  const restart = capabilities.operations.restart_workers
-  return { restart, reason: restart ? '' : unsupported(capabilities, 'restart_workers') }
+  if (!capabilities.operations.restart_workers) {
+    return { restart: false, consequence: '', reason: unsupported(capabilities, 'restart_workers') }
+  }
+  return {
+    restart: true,
+    consequence: capabilities.operation_consequences?.restart_workers ?? '',
+    reason: '',
+  }
 }
 
 // elapsedSince is how long ago an instant was, in the words a banner uses: how long a deployment
