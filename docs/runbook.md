@@ -11,10 +11,11 @@ words a refused action returns), `operation_reasons` in `GET /api/v1/capabilitie
 withheld and by what fact), and the `capability-change` audit lines in the service log (when the
 state changed and why it was then).
 
-The sections below are the alerts, in the order they can fire. The last two are not alerts: they are
-the procedures an operator is sent to from one — the first when the repair control answers that the
-deployment is still withheld, the second when a restart without `pcntl` has cost the job it was
-running.
+The sections below are the alerts, in the order they can fire, apart from two procedures that sit
+beside the states which send an operator to them: `Pressed Re-read and the descriptor is still
+read-only`, after the read-only entries whose repair it confirms, and `A job went missing after a
+restart without pcntl`, after that. Neither is a rule, and no alert annotation links to either: they
+are what to do once an operator is already in the state, not something that pages.
 
 ## GoHorizonCapabilitiesReadOnly
 
