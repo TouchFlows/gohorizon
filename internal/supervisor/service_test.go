@@ -551,11 +551,19 @@ func TestProbePublishesAContradictionTheLaunchWouldHaveRefused(t *testing.T) {
 			t.Errorf("contradiction = %q, want it to name %q", report.Capabilities.Contradiction, want)
 		}
 	}
+	// The descriptor carries the same sentence, so a page gated on it does not have to poll health
+	// to say what the launch would have refused (docs/adr/0014).
+	if got := service.CapabilityContradiction(); got != report.Capabilities.Contradiction {
+		t.Errorf("descriptor contradiction = %q, want the report's %q", got, report.Capabilities.Contradiction)
+	}
 
 	// The window widened again: the contradiction clears without a restart.
 	service.probeOnce(context.Background())
 	if report := service.Report(); report.Capabilities.Contradiction != "" {
 		t.Errorf("contradiction = %q, want it cleared by the next answer", report.Capabilities.Contradiction)
+	}
+	if got := service.CapabilityContradiction(); got != "" {
+		t.Errorf("descriptor contradiction = %q, want it cleared with the report's", got)
 	}
 }
 
@@ -710,6 +718,14 @@ func TestReportPublishesTheCapabilitiesState(t *testing.T) {
 	report := service.Report()
 	if !report.Capabilities.Available || report.Capabilities.Error != "" || report.Capabilities.Schema != adapter.SchemaVersion {
 		t.Fatalf("capabilities = %+v, want the readable descriptor", report.Capabilities)
+	}
+
+	// The descriptor dates its answer from the same state the report reads, so a client that only
+	// follows the descriptor is told the same age as a monitor (docs/adr/0014).
+	service.lastRead = time.Unix(1763600100, 0)
+	report = service.Report()
+	if got := service.CapabilityLastReadAt(); got != 1763600100 || got != report.Capabilities.LastReadAt {
+		t.Errorf("descriptor last_read_at = %d, want 1763600100 and the report's %d", got, report.Capabilities.LastReadAt)
 	}
 
 	// A run of failed re-reads is visible while the last answer is still published, which is the

@@ -24,6 +24,9 @@ type stubProvider struct {
 
 	// The instant the provider reports for a deployment it presents as read-only.
 	readOnlySince int64
+	// When the provider says the loop last got an answer, and what that answer contradicts.
+	lastReadAt    int64
+	contradiction string
 
 	// The last metrics query, so a test can check what the handler parsed.
 	resolution metrics.Resolution
@@ -71,6 +74,10 @@ func (s *stubProvider) Report() health.Report { return s.report }
 func (s *stubProvider) Capabilities() (adapter.Capabilities, error) { return s.caps, s.capsErr }
 
 func (s *stubProvider) CapabilityReadOnlySince() int64 { return s.readOnlySince }
+
+func (s *stubProvider) CapabilityLastReadAt() int64 { return s.lastReadAt }
+
+func (s *stubProvider) CapabilityContradiction() string { return s.contradiction }
 
 func (s *stubProvider) ReprobeCapabilities(context.Context) (adapter.Capabilities, error) {
 	s.reprobeReads++

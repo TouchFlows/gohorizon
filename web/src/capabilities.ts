@@ -50,11 +50,12 @@ export function workerControls(capabilities: Capabilities | null, canAct: boolea
   return { restart, reason: restart ? '' : unsupported(capabilities, 'restart_workers') }
 }
 
-// readOnlyFor is how long a read-only deployment has been read-only, in the words a banner uses.
-// Minutes are enough up to an hour and hours up to a day: the exact instant is `read_only_since`,
-// and a banner that ticked by the second would be noise on a screen that already refreshes. An
-// instant from the future reads as the shortest age rather than a negative one.
-export function readOnlyFor(since: number, now: number = Math.floor(Date.now() / 1000)): string {
+// elapsedSince is how long ago an instant was, in the words a banner uses: how long a deployment
+// has been read-only, or how old the descriptor's answer is. Minutes are enough up to an hour and
+// hours up to a day: the exact instant is published, and a line that ticked by the second would be
+// noise on a screen that already refreshes. An instant from the future reads as the shortest age
+// rather than a negative one.
+export function elapsedSince(since: number, now: number = Math.floor(Date.now() / 1000)): string {
   const seconds = now - since
   if (seconds < 60) {
     return 'less than a minute'
@@ -106,5 +107,44 @@ function unsupported(capabilities: Capabilities, operation: keyof CapabilityOper
   const detail =
     reason === '' ? 'the application does not report support for this action.' : reason
   const since = capabilities.read_only_since ?? 0
-  return since > 0 ? `Read-only for ${readOnlyFor(since)}: ${detail}` : `Read-only: ${detail}`
+  return since > 0 ? `Read-only for ${elapsedSince(since)}: ${detail}` : `Read-only: ${detail}`
+}
+
+// descriptorStaleAfter is when the descriptor stops being trusted for freshness: the same
+// two-minute mark the stale-loop alert fires on, so the screen and the pager agree about what "not
+// re-read" means (deployments/prometheus/gohorizon.rules.yml).
+export const descriptorStaleAfter = 120
+
+// DescriptorNotice is what the descriptor admits about itself rather than about the application.
+export interface DescriptorNotice {
+  // contradiction is the sentence the launch would have been refused with, "" when there is none.
+  contradiction: string
+  // stale says the answer is older than the loop should ever leave it, "" while it is current.
+  stale: string
+}
+
+// descriptorNotice reads the two facts the descriptor publishes about its own answer: what the
+// launch would have refused over (a retry_after under a worker's timeout, a --timeout without
+// pcntl), and when the loop last got an answer. Neither withholds a control — the pool is running
+// and the service will not stop it over either — so they are a line beside the controls rather
+// than another gate, and they are the same values health publishes so the page and a monitor
+// cannot tell two stories (docs/adr/0014).
+//
+// A read-only deployment draws no staleness line: its reads are failing by definition, so an old
+// instant is the state the banner already explains, and repeating it would read as a second
+// problem. Only a readable descriptor the loop stopped refreshing is worth saying out loud.
+export function descriptorNotice(
+  capabilities: Capabilities | null,
+  now: number = Math.floor(Date.now() / 1000),
+): DescriptorNotice {
+  if (capabilities === null || !capabilities.available) {
+    return { contradiction: '', stale: '' }
+  }
+  const contradiction = (capabilities.contradiction ?? '').trim()
+  const readAt = capabilities.last_read_at ?? 0
+  const stale =
+    readAt > 0 && now - readAt > descriptorStaleAfter
+      ? `This descriptor was read ${elapsedSince(readAt, now)} ago, so what this screen offers may be out of date.`
+      : ''
+  return { contradiction, stale }
 }

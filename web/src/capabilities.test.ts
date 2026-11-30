@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { Capabilities } from './api'
 import {
+  descriptorNotice,
+  elapsedSince,
   failedJobControls,
   mayReread,
-  readOnlyFor,
   readResult,
   workerControls,
 } from './capabilities'
@@ -88,21 +89,76 @@ describe('failedJobControls', () => {
   })
 })
 
-describe('readOnlyFor', () => {
+describe('elapsedSince', () => {
   it('counts minutes, hours and days, and never reports a negative age', () => {
     const start = 1_000_000
 
-    expect(readOnlyFor(start, start + 30)).toBe('less than a minute')
-    expect(readOnlyFor(start, start + 60)).toBe('1 minute')
-    expect(readOnlyFor(start, start + 600)).toBe('10 minutes')
-    expect(readOnlyFor(start, start + 3599)).toBe('59 minutes')
-    expect(readOnlyFor(start, start + 3600)).toBe('1 hour')
-    expect(readOnlyFor(start, start + 7200)).toBe('2 hours')
-    expect(readOnlyFor(start, start + 86_400)).toBe('1 day')
-    expect(readOnlyFor(start, start + 3 * 86_400)).toBe('3 days')
+    expect(elapsedSince(start, start + 30)).toBe('less than a minute')
+    expect(elapsedSince(start, start + 60)).toBe('1 minute')
+    expect(elapsedSince(start, start + 600)).toBe('10 minutes')
+    expect(elapsedSince(start, start + 3599)).toBe('59 minutes')
+    expect(elapsedSince(start, start + 3600)).toBe('1 hour')
+    expect(elapsedSince(start, start + 7200)).toBe('2 hours')
+    expect(elapsedSince(start, start + 86_400)).toBe('1 day')
+    expect(elapsedSince(start, start + 3 * 86_400)).toBe('3 days')
     // An instant from the future is a clock disagreement, not an age: the banner says the
     // shortest thing it can rather than a negative duration.
-    expect(readOnlyFor(start, start - 600)).toBe('less than a minute')
+    expect(elapsedSince(start, start - 600)).toBe('less than a minute')
+  })
+})
+
+describe('descriptorNotice', () => {
+  const contradiction =
+    "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
+
+  it('says nothing about a readable, current descriptor', () => {
+    const now = 1_000_000
+
+    expect(descriptorNotice(descriptor({ last_read_at: now - 20 }), now)).toEqual({
+      contradiction: '',
+      stale: '',
+    })
+  })
+
+  it('repeats the launch’s objection in the service’s own words', () => {
+    const notice = descriptorNotice(descriptor({ contradiction, last_read_at: 1_000_000 }), 1_000_000)
+
+    expect(notice.contradiction).toBe(contradiction)
+  })
+
+  it('calls a descriptor the loop stopped refreshing stale, and says how old', () => {
+    const now = 1_000_000
+    const notice = descriptorNotice(descriptor({ last_read_at: now - 300 }), now)
+
+    // Five minutes is past the two-minute mark the stale-loop alert fires on.
+    expect(notice.stale).toBe(
+      'This descriptor was read 5 minutes ago, so what this screen offers may be out of date.',
+    )
+  })
+
+  it('leaves a descriptor at the mark alone, so a slow tick is not a warning', () => {
+    const now = 1_000_000
+
+    expect(descriptorNotice(descriptor({ last_read_at: now - 120 }), now).stale).toBe('')
+    expect(descriptorNotice(descriptor({ last_read_at: now - 121 }), now).stale).not.toBe('')
+  })
+
+  it('says nothing it was not told', () => {
+    // A descriptor that does not date its answer, and no descriptor at all: neither is a stale
+    // read, and neither invents an instant to count from.
+    expect(descriptorNotice(descriptor(), 1_000_000).stale).toBe('')
+    expect(descriptorNotice(null, 1_000_000)).toEqual({ contradiction: '', stale: '' })
+  })
+
+  it('leaves the read-only state to the banner that explains it', () => {
+    // A read-only deployment's reads are failing by definition; its old instant is the state the
+    // banner already names, not a second problem.
+    const notice = descriptorNotice(
+      descriptor({ available: false, error: 'the package is not installed', last_read_at: 1_000_000, contradiction }),
+      1_000_000 + 3_600,
+    )
+
+    expect(notice).toEqual({ contradiction: '', stale: '' })
   })
 })
 

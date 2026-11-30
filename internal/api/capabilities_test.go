@@ -64,6 +64,10 @@ type capabilitiesAnswer struct {
 	OperationReasons map[string]string `json:"operation_reasons"`
 	// ReadOnlySince is when the deployment went read-only, 0 while it is readable.
 	ReadOnlySince int64 `json:"read_only_since"`
+	// LastReadAt is when the loop last got an answer, 0 before the first one.
+	LastReadAt int64 `json:"last_read_at"`
+	// Contradiction is what the answer contradicts in the launch configuration, "" when nothing.
+	Contradiction string `json:"contradiction"`
 	// ApplicationPayloadSchemas is what the application says its own commands emit.
 	ApplicationPayloadSchemas *struct {
 		Inspect    int `json:"inspect"`
@@ -146,6 +150,50 @@ func TestCapabilitiesPublishesWhenTheDeploymentWentReadOnly(t *testing.T) {
 	readable := readCapabilities(t, &stubProvider{caps: descriptor()})
 	if readable.ReadOnlySince != 0 {
 		t.Errorf("read_only_since = %d, want 0 for a readable deployment", readable.ReadOnlySince)
+	}
+}
+
+// TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection is the descriptor carrying the two
+// facts health already publishes: when the loop last got an answer, and what that answer
+// contradicts in the running configuration. The dashboard gates its controls on this document,
+// so a screen that only follows it can say that the answer is stale or that the pool is running a
+// configuration the launch would have refused — without a second poll, and without reading two
+// different sentences about one deployment (docs/adr/0014).
+func TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection(t *testing.T) {
+	const contradiction = "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
+	answer := readCapabilities(t, &stubProvider{
+		caps:          descriptor(),
+		lastReadAt:    1763600100,
+		contradiction: contradiction,
+	})
+
+	if answer.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the instant the loop answered", answer.LastReadAt)
+	}
+	// The sentence is the one health and a refused launch print, not a second wording.
+	if answer.Contradiction != contradiction {
+		t.Errorf("contradiction = %q, want %q", answer.Contradiction, contradiction)
+	}
+
+	// A read-only deployment still dates the read: the age of the last answer is how a client
+	// tells a loop that is trying from one that stopped, whatever the answer was worth.
+	readOnly := readCapabilities(t, &stubProvider{
+		capsErr:       errors.New("the package is not installed"),
+		lastReadAt:    1763600100,
+		readOnlySince: 1763600200,
+	})
+	if readOnly.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the last answer's instant beside the read-only state", readOnly.LastReadAt)
+	}
+
+	// A deployment whose loop has never answered publishes neither a zero instant nor an empty
+	// sentence: a client reads the fields' absence as "never read", not as "read in 1970"
+	// (docs/adr/0014).
+	never := get(t, &stubProvider{caps: descriptor()}, "/api/v1/capabilities")
+	for _, field := range []string{"\"last_read_at\"", "\"contradiction\""} {
+		if bytes.Contains(never.Body.Bytes(), []byte(field)) {
+			t.Errorf("the answer has a %s it never measured: %s", field, never.Body)
+		}
 	}
 }
 
@@ -602,13 +650,15 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 	withheld := descriptor()
 	withheld.Payloads.Inspect = adapter.InspectionSchema + 1
 
+	const contradiction = "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
 	cases := []struct {
 		name          string
 		caps          adapter.Capabilities
 		capsErr       error
 		readOnlySince int64
+		contradiction string
 	}{
-		{name: "a readable descriptor", caps: withheld},
+		{name: "a readable descriptor", caps: withheld, contradiction: contradiction},
 		{
 			name:          "a deployment that cannot answer",
 			capsErr:       errors.New("gohorizon/laravel adapter is unavailable: could not open input file: artisan"),
@@ -624,6 +674,8 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 				reprobed:      tc.caps,
 				reprobeErr:    tc.capsErr,
 				readOnlySince: tc.readOnlySince,
+				lastReadAt:    1763600100,
+				contradiction: tc.contradiction,
 			}
 			handler, _, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
 			session, csrf := signInForAdmin(t, handler)
@@ -650,12 +702,15 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 			if err := json.Unmarshal(refreshed.Body.Bytes(), &document); err != nil {
 				t.Fatalf("decode body: %v (%s)", err, refreshed.Body)
 			}
-			want := []string{"available", "payload_schemas", "operations", "operation_reasons", "pcntl"}
+			want := []string{"available", "payload_schemas", "operations", "operation_reasons", "pcntl", "last_read_at"}
 			if tc.capsErr == nil {
 				want = append(want,
 					"schema", "package", "package_version", "laravel", "php", "application",
 					"environment", "default_connection", "connections", "telemetry_stream",
 					"events", "application_payload_schemas")
+				if tc.contradiction != "" {
+					want = append(want, "contradiction")
+				}
 			} else {
 				want = append(want, "read_only_since", "error")
 			}

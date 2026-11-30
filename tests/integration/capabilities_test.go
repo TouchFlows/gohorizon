@@ -79,6 +79,10 @@ type capabilitiesAnswer struct {
 	OperationReasons map[string]string `json:"operation_reasons"`
 	// ReadOnlySince is when the deployment went read-only, 0 while it is readable.
 	ReadOnlySince int64 `json:"read_only_since"`
+	// LastReadAt is when the loop last got an answer, 0 before the first one.
+	LastReadAt int64 `json:"last_read_at"`
+	// Contradiction is what the answer contradicts in the launch configuration, "" when nothing.
+	Contradiction string `json:"contradiction"`
 	// ApplicationPayloadSchemas is what the application says its own commands emit.
 	ApplicationPayloadSchemas *struct {
 		Inspect    int `json:"inspect"`
@@ -321,6 +325,18 @@ func TestContradictionAppearsWhenTheApplicationLowersRetryAfter(t *testing.T) {
 		return nil
 	})
 
+	// The descriptor the dashboard gates on carries the same objection, so a screen that only
+	// follows it can say what the launch would have refused without polling health for it.
+	published := h.fetchCapabilities(t, base)
+	if published.LastReadAt <= 0 {
+		t.Errorf("last_read_at = %d, want the read that found the contradiction", published.LastReadAt)
+	}
+	for _, want := range []string{"retry_after", "worker.timeout"} {
+		if !strings.Contains(published.Contradiction, want) {
+			t.Errorf("descriptor contradiction = %q, want it to name %q", published.Contradiction, want)
+		}
+	}
+
 	// The scrape carries the same state, so an alert needs no log and no JSON field.
 	resp, err := http.Get(base + "/metrics")
 	if err != nil {
@@ -419,6 +435,15 @@ func TestCapabilitiesEndpointMatchesTheApplicationsPayload(t *testing.T) {
 
 	if !answer.Available || answer.Error != "" {
 		t.Fatalf("available=%t error=%q, want the application's descriptor", answer.Available, answer.Error)
+	}
+
+	// The document dates the read that published it, and a launch that approved this configuration
+	// has nothing to object to (docs/adr/0014).
+	if answer.LastReadAt <= 0 || answer.LastReadAt > time.Now().Unix() {
+		t.Errorf("last_read_at = %d, want the launch read's own instant", answer.LastReadAt)
+	}
+	if answer.Contradiction != "" {
+		t.Errorf("contradiction = %q, want none for a configuration the launch accepted", answer.Contradiction)
 	}
 
 	// Identifiers the application reports about itself.
@@ -1231,6 +1256,20 @@ func TestCapabilitiesRefreshPublishesTheSameDescriptorAsTheLaunchRead(t *testing
 	if err := json.Unmarshal([]byte(refreshBody), &got); err != nil {
 		t.Fatalf("decode the re-read document as a map: %v", err)
 	}
+	// The one field the two documents must not agree on: the forced read happened after the launch
+	// read, so it dates its answer later. Freshness is compared in order rather than for
+	// equality, and then removed from both so every other path is still compared.
+	launchRead, launchOK := want["last_read_at"].(float64)
+	refreshRead, refreshOK := got["last_read_at"].(float64)
+	if !launchOK || launchRead <= 0 {
+		t.Fatalf("launch last_read_at = %v, want the instant of the launch read", want["last_read_at"])
+	}
+	if !refreshOK || refreshRead < launchRead {
+		t.Fatalf("re-read last_read_at = %v, want no earlier than the launch read's %v", got["last_read_at"], launchRead)
+	}
+	delete(want, "last_read_at")
+	delete(got, "last_read_at")
+
 	if diffs := descriptorDifferences("descriptor", want, got); len(diffs) > 0 {
 		t.Errorf("the forced re-read published a document the launch read did not:\n%s", strings.Join(diffs, "\n"))
 	}

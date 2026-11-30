@@ -34,6 +34,16 @@ type Provider interface {
 	// seconds, 0 while it is readable. The descriptor publishes it beside the reason so a banner
 	// can say how long the controls have been missing, not only why (docs/adr/0014).
 	CapabilityReadOnlySince() int64
+	// CapabilityLastReadAt is when the re-read loop last got an answer, in unix seconds, 0 when it
+	// never has. The descriptor publishes it so a client that only follows the document can tell
+	// one the loop keeps current from one it stopped refreshing, without a second poll to health
+	// (docs/adr/0014).
+	CapabilityLastReadAt() int64
+	// CapabilityContradiction is what the published answer contradicts in the launch
+	// configuration — a retry_after under a worker's timeout, a --timeout without pcntl — in the
+	// words the preflight refuses with, "" when nothing does. The pool is already running, so the
+	// descriptor publishes it and nothing acts on it (docs/adr/0014).
+	CapabilityContradiction() string
 	// ReprobeCapabilities re-reads the descriptor now and publishes the answer, so a repair can
 	// be confirmed without waiting out the interval or restarting the service (docs/adr/0014).
 	ReprobeCapabilities(ctx context.Context) (adapter.Capabilities, error)

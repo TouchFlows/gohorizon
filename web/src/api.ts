@@ -111,12 +111,22 @@ export interface Capabilities {
   operations: CapabilityOperations
   // Why a withheld operation is withheld, in the service's own words. A false entry without one
   // would be a control that disappears without saying why.
-  	operation_reasons?: Partial<Record<keyof CapabilityOperations, string>>
-	// When the deployment was first presented as read-only, in unix seconds; absent or 0 while it
-	// is readable. The error says why the controls are missing, this says how long they have been
-	// (docs/adr/0014).
-	read_only_since?: number
-	error?: string
+  operation_reasons?: Partial<Record<keyof CapabilityOperations, string>>
+  // When the deployment was first presented as read-only, in unix seconds; absent or 0 while it
+  // is readable. The error says why the controls are missing, this says how long they have been
+  // (docs/adr/0014).
+  read_only_since?: number
+  // When the read loop last got an answer, in unix seconds; absent before the first one. Every
+  // other field describes that answer, so this is what says how old the document is — the age
+  // health publishes too, so a screen that only follows the descriptor is told the same one
+  // (docs/adr/0014).
+  last_read_at?: number
+  // What that answer contradicts in the launch configuration — a retry_after under a worker's
+  // timeout, a --timeout without pcntl — in the words the preflight refuses with; absent when
+  // nothing does. The pool is already running, so it is reported and never acted on
+  // (docs/adr/0014).
+  contradiction?: string
+  error?: string
 }
 
 // rereadCapabilities asks the service to read the descriptor again now instead of at its next

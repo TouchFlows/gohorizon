@@ -7,6 +7,7 @@ import { firstTrail, trailCursor, trailNewer, trailOlder } from '../jobs'
 import type { Trail } from '../jobs'
 import { useFailedJobs } from '../useFailedJobs'
 import FailedJobActions from '../components/FailedJobActions'
+import DescriptorState from '../components/DescriptorState'
 import RereadCapabilities from '../components/RereadCapabilities'
 
 // canAct is whether this deployment has administrative routes at all: a service started
@@ -128,6 +129,11 @@ export default function Failed({
           onStoreChanged={() => setRevision((current) => current + 1)}
         />
       )}
+
+      {/* The same descriptor facts the Workers screen draws: this page's actions are gated on the
+          same answer, so a contradiction or a stale read is worth saying here too
+          (docs/adr/0014). */}
+      <DescriptorState capabilities={capabilities} />
 
       {/* Mounted whether or not a banner is drawn: a successful re-read removes the banner and has
           to leave its answer on screen (docs/adr/0014). */}

@@ -30,6 +30,10 @@ func (idleProvider) Capabilities() (adapter.Capabilities, error) {
 
 func (idleProvider) CapabilityReadOnlySince() int64 { return 0 }
 
+func (idleProvider) CapabilityLastReadAt() int64 { return 0 }
+
+func (idleProvider) CapabilityContradiction() string { return "" }
+
 func (idleProvider) Buckets(context.Context, metrics.Resolution, string, time.Time, time.Time) ([]metrics.Bucket, error) {
 	return nil, nil
 }

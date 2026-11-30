@@ -42,7 +42,12 @@ operator and a refusal would be the 503 the action returns.
    `environment`, `default_connection`, `connections`, `pcntl`, `telemetry_stream`, `events`) are
    published unchanged when it is true and omitted when it is not: a field this service thinks
    it recognises is not meaningful in another schema. `retry_after` is null for a driver with no
-   reservation window, never an invented zero.
+   reservation window, never an invented zero. The document also dates itself and repeats the
+   launch's objection: `last_read_at` is when the loop last got an answer and `contradiction` is
+   what that answer contradicts in the running configuration, in the words the preflight refuses
+   with. Both describe the read rather than the application, so they are published whether or not
+   the descriptor could be read, and they are the two values health already publishes — a client
+   that only polls the descriptor is told the same age and the same sentence as a monitor.
 4. **`operations` is derived from what the descriptor says, and `operation_reasons` says why a
    withheld entry is withheld.** A descriptor that cannot be read is read-only as a whole:
    every entry false, restart included, because a deployment whose descriptor could not be read
@@ -207,6 +212,17 @@ operator and a refusal would be the 503 the action returns.
   any read that answers — an unknown schema included — resets the count, so an application that
   fails once in a while never loses its controls. The startup read has nothing to keep, so a
   failure there is still published as read-only immediately, exactly as before.
+- The descriptor dates its answer and repeats the launch's objection. `last_read_at` and
+  `contradiction` travel with the document the controls are gated on, so a screen that only polls
+  `/api/v1/capabilities` can say that its answer is five minutes old or that the pool is running a
+  configuration the launch would have refused — the two states health reports for a monitor,
+  without a second poll for either. The dashboard draws them above the re-read control as a notice
+  rather than a gate: neither withholds a control, because the pool keeps running either way. A
+  stale *readable* descriptor is the state worth saying out loud; a read-only one draws no
+  staleness line, since its reads are failing by definition and the banner already carries that
+  age. Freshness is also the one place the launch document and a forced re-read legitimately
+  differ: the contract test compares every other field and requires the re-read's instant to be no
+  older than the launch read's.
 - The endpoint publishes what the application reports about itself, including its Laravel and
   PHP versions and event list. It does not publish payloads, credentials or keys; the package
   already omits `has_password` values, and the probe ignores them.
@@ -240,8 +256,12 @@ operator and a refusal would be the 503 the action returns.
   already runs starts answering the probe — and asserts the controls come back on the page that
   was already open, which is the service's re-read plus the dashboard's refresh, with neither a
   restart nor a reload;   `internal/supervisor/service_test.go` covers the re-read, the loop that stops with the service
-  and the report's capabilities state;   `internal/api/prometheus_test.go` and
-  `internal/api/router_test.go` cover the gauge and the health field, and
+  and the report's capabilities state;     `internal/api/prometheus_test.go` and `internal/api/router_test.go` cover the gauge and the health field,
+  `TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection` covers the two fields the document
+  publishes about its own read (and their absence before a first answer), the service tests pin
+  the accessors to the report they belong to, and `web/src/capabilities.test.ts` covers
+  `descriptorNotice` — the contradiction, the two-minute mark, a descriptor that dates nothing and
+  a read-only deployment that leaves staleness to its banner — and
   `TestCapabilitiesWithholdWhatThePayloadCannotSupport` / `...WhenNoConnectionHasAQueue` cover
   the derivation and the invariant that every withheld entry has a reason;
   `internal/adapter/payload_schema_test.go` pins the refusal behind each published payload

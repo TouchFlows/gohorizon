@@ -47,7 +47,21 @@ type capabilitiesResponse struct {
 	// while it is readable. Error says why the controls are missing; this says how long they have
 	// been, which is what a banner has to show to be useful, and it is the same instant health
 	// publishes (docs/adr/0014).
-	ReadOnlySince int64           `json:"read_only_since,omitempty"`
+	ReadOnlySince int64 `json:"read_only_since,omitempty"`
+	// LastReadAt is when the loop last got an answer, in unix seconds, 0 when it never has. Every
+	// field above describes that answer, so a loop that stopped would publish a healthy document
+	// forever; this is what says how old it is, and it is the same instant health publishes
+	// (docs/adr/0014). It describes the read rather than the application, so it is published even
+	// when the descriptor could not be read: a deployment that is read-only already has the age
+	// of its state in `read_only_since`, and a client should not have to guess whether the last
+	// good answer was a minute or an hour ago.
+	LastReadAt int64 `json:"last_read_at,omitempty"`
+	// Contradiction is what the answer this document publishes contradicts in the launch
+	// configuration — a retry_after below a worker's timeout, a --timeout without pcntl — in the
+	// words the launch preflight refuses with, empty when nothing does. The pool is already
+	// running, so it is published and never enforced (docs/adr/0014). Like the freshness above,
+	// it is the same sentence health publishes, so the page and a monitor cannot read two.
+	Contradiction string          `json:"contradiction,omitempty"`
 	Operations    map[string]bool `json:"operations"`
 	// OperationReasons says why each withheld operation is withheld, in the words a refused
 	// action returns. A false entry without one would be a control that disappears with no
@@ -256,6 +270,8 @@ func writeDescriptor(w http.ResponseWriter, provider Provider, caps adapter.Capa
 	response := capabilitiesResponse{
 		Available:        available,
 		ReadOnlySince:    provider.CapabilityReadOnlySince(),
+		LastReadAt:       provider.CapabilityLastReadAt(),
+		Contradiction:    provider.CapabilityContradiction(),
 		PayloadSchemas:   payloadSchemaVersions(),
 		Operations:       operations,
 		OperationReasons: reasons,

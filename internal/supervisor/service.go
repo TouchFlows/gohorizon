@@ -399,6 +399,27 @@ func (s *Service) CapabilityReadOnlySince() int64 {
 	return unixSeconds(s.readOnlySince)
 }
 
+// CapabilityLastReadAt is when the loop last got an answer, 0 when it never has, read under the
+// same lock as the answer it belongs to. The descriptor publishes it beside the fields that
+// describe that answer, so a client following only the descriptor can tell how old it is, and a
+// loop that stopped is visible as an age rather than as a document that still looks healthy
+// (docs/adr/0014).
+func (s *Service) CapabilityLastReadAt() int64 {
+	s.capsMu.RLock()
+	defer s.capsMu.RUnlock()
+	return unixSeconds(s.lastRead)
+}
+
+// CapabilityContradiction is what the published answer contradicts in the launch configuration,
+// in the words the preflight refuses with, "" when nothing does. It is the sentence health and
+// the scrape already carry, published in the descriptor so the screen the controls are gated on
+// does not have to ask health for it (docs/adr/0014).
+func (s *Service) CapabilityContradiction() string {
+	s.capsMu.RLock()
+	defer s.capsMu.RUnlock()
+	return s.contradiction
+}
+
 // probeLoop keeps the published descriptor current, so a deployment repaired, upgraded or
 // broken while the service runs is presented as it is now without a restart. The endpoint
 // itself still starts no PHP: it reads the answer this loop published (docs/adr/0014).
