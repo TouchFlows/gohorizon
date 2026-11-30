@@ -1386,16 +1386,20 @@ test.describe('the dashboard against the real binary', () => {
 
   test('the failed screen says when the application cannot list its store', async ({ page }) => {
     // Unlike history, this read can fail on the application rather than on the metrics
-    // database: a 503 means the store could not be listed, any other status is the failure the
-    // page was answered with. Neither is an empty store, so neither may draw the empty line.
+    // database: a 503 means the service would not serve the list — the store could not be
+    // listed, or the application's answer withholds it — and any other status is the failure the
+    // page was answered with. The 503 carries the service's sentence, which is the half a screen
+    // could quietly replace with a guess about the failed store.
+    const refusal = 'the application\'s failed-list command emits schema 2; this GoHorizon reads schema 1'
     const failed = await dress(page, '**/api/v1/failed*')
-    failed.answer({ kind: 'status', status: 503 })
+    failed.answer({ kind: 'status', status: 503, reason: refusal })
 
     const unavailable = page.getByText('Failed jobs are unavailable:')
     const failure = page.getByText('Could not read failed jobs: /api/v1/failed returned 500')
 
     await page.goto(`${base}/#/failed`)
     await expect(unavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(failure).toHaveCount(0)
     await expect(page.getByText('No failed jobs are stored by the application.')).toHaveCount(0)
 
@@ -1406,6 +1410,7 @@ test.describe('the dashboard against the real binary', () => {
     await page.getByRole('link', { name: 'Failed', exact: true }).click()
     await expect(failure).toBeVisible()
     await expect(unavailable).toHaveCount(0)
+    await expect(page.getByText(refusal)).toHaveCount(0)
 
     // A read that answers again clears the line and draws the records it can now see.
     failed.answer({ kind: 'through' })

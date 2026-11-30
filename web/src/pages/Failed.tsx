@@ -75,14 +75,18 @@ export default function Failed({
         </div>
       </section>
 
-      {unavailable && (
+      {/* The service's own sentence: a 503 here is either a store the application could not list
+          or a read its answer withholds, and the page is not the one that knows which
+          (docs/adr/0014). */}
+      {unavailable !== '' && (
         <p className="banner">
-          Failed jobs are unavailable: the application could not list its failed store. The rest
-          of the dashboard keeps working.
+          Failed jobs are unavailable: {unavailable}. The rest of the dashboard keeps working.
         </p>
       )}
       {error !== null && <p className="banner">Could not read failed jobs: {error}</p>}
-      {page === null && !unavailable && error === null && <p className="muted">Reading failed jobs…</p>}
+      {page === null && unavailable === '' && error === null && (
+        <p className="muted">Reading failed jobs…</p>
+      )}
 
       {page !== null && (
         <table className="table">

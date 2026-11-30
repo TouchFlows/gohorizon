@@ -487,12 +487,19 @@ export interface FailedJobPage {
   next_before: string
 }
 
-// FailedJobsUnavailable is the 503 the service answers when the application could not list
-// its failed store. It is not an empty store, and the screen must not draw it as one.
+// FailedJobsUnavailable is the 503 the service answers when it will not serve the failed list:
+// the application could not list its store, or the application's own answer withholds the read (a
+// failed-list payload this service cannot read). `reason` is the service's sentence, so the screen
+// says what the service said instead of assuming which of those it was (docs/adr/0014). It is not
+// an empty store, and the screen must not draw it as one.
 export class FailedJobsUnavailable extends Error {
-  constructor() {
-    super('failed jobs are unavailable')
+  readonly reason: string
+
+  constructor(reason: string) {
+    const detail = reason.trim() === '' ? 'the service did not say why' : reason.trim()
+    super(detail)
     this.name = 'FailedJobsUnavailable'
+    this.reason = detail
   }
 }
 
@@ -504,12 +511,12 @@ export async function fetchFailedJobs(query: string, signal?: AbortSignal): Prom
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new FailedJobsUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/failed returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new FailedJobsUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/failed returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isFailedJobPage(payload)) {
     throw new Error('/api/v1/failed did not return a page of failed jobs')
