@@ -73,7 +73,10 @@ the service. It needs the administrator role and the token, because it starts a 
 the application's host, it is recorded under `capability-refresh` with what the read found
 (`readable: …` or `still read-only: …`), and it is deliberately not gated on the descriptor: the
 deployment presented as read-only is exactly the one worth re-reading. A read that fails is
-still a 200 with `available: false` and the reason (docs/adr/0014).
+still a 200 with `available: false` and the reason (docs/adr/0014). A press that arrives while a
+read is already running, or within ten seconds of the last answer, is refused with 429 (and
+`Retry-After` for the cooldown) instead of starting another command, and that refusal is recorded
+too: repeated presses cannot stack PHP runs behind the re-read loop.
 
 The dashboard draws that call as `Re-read now` beside the read-only banner on the workers and
 failed-jobs screens: an administrator sees it, it is disabled while the request is in flight,

@@ -181,7 +181,12 @@ operator and a refusal would be the 503 the action returns.
   published, so a contradiction found here is reported and never enforced. Reads are serialized,
   so the loop and the operator cannot publish each other's answer out of order, and a manual
   read counts as the loop's last answer because it is one: it updates
-  `gohorizon_capabilities_last_success_timestamp_seconds` when it gets an answer. The dashboard
+  `gohorizon_capabilities_last_success_timestamp_seconds` when it gets an answer. It is also
+  single-flight with a short cooldown: a press that arrives while a read is running is answered
+  429 without starting a command, and one that arrives within ten seconds of the last answer is
+  answered 429 with `Retry-After`, so repeated presses cannot stack PHP runs behind the loop's own
+  read or turn the control into a poll that competes with the interval. Both refusals are recorded
+  under `capability-refresh`, because the caller asked and nothing ran. The dashboard
   draws it as `Re-read now` beside the read-only banner, for the administrator role only,
   disabled while the request is in flight, and says what the read found (`Readable: schema 1,
   package gohorizon/laravel 0.1.0`, `Still read-only: …`, or the service's refusal). That answer

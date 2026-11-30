@@ -92,6 +92,9 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 	// One record per session action. It is written through the same logger the service
 	// already runs, so it ships and rotates with everything else (docs/adr/0010).
 	auditor := audit.New(log)
+	// One gate for the process: two presses must share it, or each would decide it is the only
+	// read (docs/adr/0014).
+	refreshGate := newCapabilityRefreshGate()
 
 	// The scrape path is the conventional one, outside the versioned API: a Prometheus
 	// configuration names it, not a client written against this service.
@@ -150,7 +153,7 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 				r.With(
 					requireRole(store, auth.RoleAdministrator, audit.ActionCapabilityRefresh, auditor),
 					requireCSRF(store, audit.ActionCapabilityRefresh, auditor),
-				).Post("/capabilities/refresh", refreshCapabilities(provider, store, auditor))
+				).Post("/capabilities/refresh", refreshCapabilities(provider, store, auditor, refreshGate))
 			})
 		}
 

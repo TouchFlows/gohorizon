@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
@@ -234,8 +237,13 @@ func capabilities(provider Provider) http.HandlerFunc {
 // The record says what the read found, not only that it happened: "was the repair confirmed" is
 // what an operator asks the log afterwards, and a line that named neither would leave them to
 // ask again.
-func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
+func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Logger, gate *capabilityRefreshGate) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if wait, ok := gate.begin(); !ok {
+			refuseCapabilityRefresh(w, r, store, auditor, wait)
+			return
+		}
+		defer gate.finish()
 		// The read the re-read published is the confirmation: the record and the document are
 		// both built from it, so what the read found and what the page is told cannot be two
 		// answers.
@@ -251,6 +259,79 @@ func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Lo
 		})
 		writeDescriptor(w, read)
 	}
+}
+
+// capabilityRefreshCooldown is how long after a re-read finishes another press is refused. It is
+// short on purpose: the control confirms a repair a human just made, and the cooldown's job is to
+// collapse a double press or an impatient client into one PHP run rather than to rate-limit an
+// operator. A third of the re-read interval keeps it from ever being the reason someone cannot
+// confirm a repair.
+const capabilityRefreshCooldown = 10 * time.Second
+
+// capabilityRefreshGate makes the forced re-read single-flight, with a short cooldown after it
+// answers. Every press starts PHP on the application's host and queues behind the loop's own
+// read, so two administrators pressing at once would run two commands and hold the loop for both:
+// the second is answered without touching the provider at all (docs/adr/0014).
+type capabilityRefreshGate struct {
+	mu       sync.Mutex
+	running  bool
+	finished time.Time
+	cooldown time.Duration
+	// now is time.Now in production. It is a field so a test can watch the cooldown expire
+	// without sleeping through it.
+	now func() time.Time
+}
+
+func newCapabilityRefreshGate() *capabilityRefreshGate {
+	return &capabilityRefreshGate{cooldown: capabilityRefreshCooldown, now: time.Now}
+}
+
+// begin reserves the next read. ok is false when one is already running or the last one finished
+// less than the cooldown ago, and wait is what is left of that cooldown — zero means a read is in
+// flight, whose wait is the command's timeout rather than a number this service knows.
+func (g *capabilityRefreshGate) begin() (wait time.Duration, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running {
+		return 0, false
+	}
+	if remaining := g.cooldown - g.now().Sub(g.finished); remaining > 0 {
+		return remaining, false
+	}
+	g.running = true
+	return 0, true
+}
+
+// finish releases the gate and starts the cooldown from the moment the answer was ready, so a
+// press that waited out a slow read still gets the pause after it.
+func (g *capabilityRefreshGate) finish() {
+	g.mu.Lock()
+	g.running = false
+	g.finished = g.now()
+	g.mu.Unlock()
+}
+
+// refuseCapabilityRefresh answers a press the gate turned away, before any command starts. The
+// refusal is recorded under the action like a missing role or token: the caller asked and nothing
+// happened, which is a question the log should answer.
+func refuseCapabilityRefresh(w http.ResponseWriter, r *http.Request, store *auth.Store, auditor *audit.Logger, wait time.Duration) {
+	reason := "a re-read is already running; wait for it to answer"
+	if wait > 0 {
+		seconds := int((wait + time.Second - 1) / time.Second)
+		reason = fmt.Sprintf("a re-read just finished; try again in %d seconds", seconds)
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	}
+	me, _ := store.Current(r)
+	auditor.Record(r, audit.Event{
+		Action:  audit.ActionCapabilityRefresh,
+		Outcome: audit.OutcomeRefused,
+		User:    me.Name,
+		Role:    me.Role,
+		Address: store.ClientAddress(r),
+		Detail:  reason,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeError(w, http.StatusTooManyRequests, reason)
 }
 
 // capabilityReadResult says what one read found, in the words the descriptor publishes: the

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
@@ -677,6 +681,131 @@ func TestCapabilitiesRefreshNeedsAnAdministratorAndTheToken(t *testing.T) {
 				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
 		})
+	}
+}
+
+// TestCapabilityRefreshGateIsSingleFlightAndCoolsDown pins the gate's two decisions directly, so
+// the cooldown's expiry is proved without a test that sleeps through it.
+func TestCapabilityRefreshGateIsSingleFlightAndCoolsDown(t *testing.T) {
+	now := time.Unix(1763600000, 0)
+	gate := &capabilityRefreshGate{cooldown: 10 * time.Second, now: func() time.Time { return now }}
+
+	if wait, ok := gate.begin(); !ok || wait != 0 {
+		t.Fatalf("first read = (%s, %t), want it admitted", wait, ok)
+	}
+	if _, ok := gate.begin(); ok {
+		t.Fatal("a second read was admitted while the first was running")
+	}
+
+	gate.finish()
+	if wait, ok := gate.begin(); ok {
+		t.Fatal("a read was admitted inside the cooldown")
+	} else if wait <= 0 || wait > 10*time.Second {
+		t.Errorf("cooldown wait = %s, want what is left of the gate's", wait)
+	}
+
+	now = now.Add(10 * time.Second)
+	if wait, ok := gate.begin(); !ok {
+		t.Fatalf("read = (%s, %t), want it admitted after the cooldown", wait, ok)
+	}
+}
+
+// gatedProvider is a provider whose forced re-read blocks until released, so two presses can be
+// inside the handler at once without a sleep deciding the test.
+type gatedProvider struct {
+	*stubProvider
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *gatedProvider) ReprobeCapabilities(ctx context.Context) health.CapabilityRead {
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return p.stubProvider.ReprobeCapabilities(ctx)
+}
+
+// TestCapabilitiesRefreshRunsOneReadAtATime is the single-flight guard: a press that arrives while
+// one is running is answered without starting a command on the application's host, so repeated
+// presses cannot queue PHP runs behind the loop's own re-read (docs/adr/0014).
+func TestCapabilitiesRefreshRunsOneReadAtATime(t *testing.T) {
+	provider := &gatedProvider{
+		stubProvider: &stubProvider{caps: descriptor(), reprobed: descriptor()},
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	handler, _, records := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	}()
+	<-provider.started
+
+	second := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second press = %d, want 429 while the first is running (body %s)", second.Code, second.Body)
+	}
+	if body := second.Body.String(); !strings.Contains(body, "already running") {
+		t.Errorf("body = %q, want the reason it was refused", body)
+	}
+	if cache := second.Header().Get("Cache-Control"); cache != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cache)
+	}
+
+	close(provider.release)
+	response := <-first
+	if response.Code != http.StatusOK {
+		t.Errorf("first press = %d, want 200 (body %s)", response.Code, response.Body)
+	}
+	if provider.reprobeReads != 1 {
+		t.Errorf("re-reads = %d, want one: the second press did not start a command", provider.reprobeReads)
+	}
+
+	// The refusal is recorded under the action it refused, like a missing role or token: the
+	// caller asked, and nothing started. It can sit before or after the first press's allowed
+	// line, since the two requests are finishing at the same time, so the record is found by its
+	// outcome rather than by its position.
+	var refused map[string]any
+	for _, event := range auditRecords(t, records) {
+		if event["action"] == audit.ActionCapabilityRefresh && event["outcome"] == audit.OutcomeRefused {
+			refused = event
+		}
+	}
+	if refused == nil {
+		t.Fatal("no refused capability-refresh was recorded")
+	}
+	if detail := fmt.Sprint(refused["detail"]); !strings.Contains(detail, "already running") {
+		t.Errorf("detail = %q, want why the press did nothing", detail)
+	}
+}
+
+// TestCapabilitiesRefreshCoolsDownAfterAnAnswer covers the other half: a press immediately after a
+// read finished is refused with how long to wait, so the control cannot be used as a poll that
+// competes with the loop's own interval (docs/adr/0014).
+func TestCapabilitiesRefreshCoolsDownAfterAnAnswer(t *testing.T) {
+	provider := &stubProvider{caps: descriptor(), reprobed: descriptor()}
+	handler, _, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+
+	if first := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf); first.Code != http.StatusOK {
+		t.Fatalf("first press = %d, want 200 (body %s)", first.Code, first.Body)
+	}
+
+	second := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second press = %d, want 429 inside the cooldown (body %s)", second.Code, second.Body)
+	}
+	retry := second.Header().Get("Retry-After")
+	if seconds, err := strconv.Atoi(retry); err != nil || seconds <= 0 || seconds > int(capabilityRefreshCooldown/time.Second) {
+		t.Errorf("Retry-After = %q, want the seconds left of the cooldown", retry)
+	}
+	if body := second.Body.String(); !strings.Contains(body, "try again in") {
+		t.Errorf("body = %q, want the wait the caller has left", body)
+	}
+	if provider.reprobeReads != 1 {
+		t.Errorf("re-reads = %d, want one: the cooldown refused before the provider was asked", provider.reprobeReads)
 	}
 }
 
