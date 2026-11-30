@@ -1323,6 +1323,41 @@ test.describe('the dashboard against the real binary', () => {
     }
   })
 
+  test('the queues and metrics screens draw what the descriptor reported', async ({ page }) => {
+    // The inspect and telemetry reasons name a schema and a missing event, and this card is the
+    // only place either side's numbers are shown: it is drawn on those two screens so a withheld
+    // control can be diagnosed there rather than against a curl. This pins its markup — a term
+    // and a definition per fact, in the order the card reads — and that both screens draw the same
+    // polled document rather than each reading one of their own.
+    await readHealth(page, `${base}/#/queues`)
+    await expect(page.getByRole('heading', { name: 'Queues' })).toBeVisible()
+
+    const card = page.getByRole('region', { name: 'Descriptor' })
+    await expect(card.getByRole('term')).toHaveText([
+      'PHP',
+      'Laravel',
+      'Events',
+      'Payloads read',
+      'Payloads emitted',
+    ])
+
+    // The values are the application's own answer, so only their shape is asserted: the fixture's
+    // versions come from what composer resolved, and the events from what the package registered.
+    const facts = await card.getByRole('definition').allInnerTexts()
+    expect(facts).toHaveLength(5)
+    expect(facts[0]).toMatch(/^\d+\.\d+/)
+    expect(facts[1]).toMatch(/^\d+\.\d+/)
+    expect(facts[2]).toContain('JobProcessed')
+    expect(facts[3]).toMatch(/^inspect \d+, failed jobs \d+$/)
+    expect(facts[4]).toMatch(/^inspect \d+, failed jobs \d+$/)
+
+    await page.goto(`${base}/#/metrics`)
+    await expect(page.getByRole('heading', { name: 'Metrics', exact: true })).toBeVisible()
+    await expect(
+      page.getByRole('region', { name: 'Descriptor' }).getByRole('definition'),
+    ).toHaveText(facts)
+  })
+
   test('a job row opens the detail its payload describes', async ({ page }) => {
     const payload = await readJobs(page, `${base}/#/jobs`)
     const job = payload.jobs.find((candidate) => candidate.class === 'App\\Jobs\\RecordMarker')

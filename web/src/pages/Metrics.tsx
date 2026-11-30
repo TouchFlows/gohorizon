@@ -1,13 +1,22 @@
 import { useMemo, useState } from 'react'
-import type { HealthReport, Resolution } from '../api'
+import type { Capabilities, HealthReport, Resolution } from '../api'
 import { buildChart, buildHistoryQuery, defaultRange, ranges } from '../history'
 import { useHistory } from '../useHistory'
 import DurationChart from '../components/DurationChart'
 import OutcomeChart from '../components/OutcomeChart'
+import DescriptorFacts from '../components/DescriptorFacts'
 
 const resolutions: Resolution[] = ['minute', 'hourly', 'daily']
 
-export default function Metrics({ report }: { report: HealthReport }) {
+// capabilities is what decides whether the history is offered at all: a missing telemetry stream
+// withholds it, and the events the card below lists are what that stream was for (docs/adr/0014).
+export default function Metrics({
+  report,
+  capabilities = null,
+}: {
+  report: HealthReport
+  capabilities?: Capabilities | null
+}) {
   const queues = (report.queues.depths ?? []).map((depth) => depth.queue)
   const [queue, setQueue] = useState('')
   const [resolution, setResolution] = useState<Resolution>('minute')
@@ -117,6 +126,10 @@ export default function Metrics({ report }: { report: HealthReport }) {
         columns rather than closing the gap. The lower chart is the average duration of an
         attempt in each of those columns.
       </p>
+
+      {/* The events a missing telemetry stream withheld, and the payload versions this page
+          reads, so the reason above can be checked against them (docs/adr/0014). */}
+      <DescriptorFacts capabilities={capabilities} />
     </>
   )
 }

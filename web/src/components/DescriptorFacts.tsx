@@ -13,8 +13,10 @@ export default function DescriptorFacts({ capabilities }: { capabilities: Capabi
   }
 
   return (
-    <section className="panel">
-      <h2>Descriptor</h2>
+    // Labelled by its own heading rather than by an aria-label, so the region a screen reader
+    // announces is the same words the heading shows.
+    <section className="panel" aria-labelledby="descriptor-facts">
+      <h2 id="descriptor-facts">Descriptor</h2>
       <dl className="detail__fields">
         <dt>PHP</dt>
         <dd>{facts.php}</dd>
