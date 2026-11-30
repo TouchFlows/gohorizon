@@ -46,25 +46,30 @@ jobs:
             tests/browser/package-lock.json
 
       # setup-node above reads .nvmrc, so that file is the single source of truth
-      # for CI and for `nvm use`. That leaves the dashboard's engines range as the
-      # one copy that can drift, so compare it here.
-      - name: Check the dashboard engine matches .nvmrc
+      # for CI and for `nvm use`. Both npm projects carry their own engines range,
+      # which is what engine-strict enforces locally, so check each against .nvmrc.
+      - name: Check the npm projects' engines match .nvmrc
         run: |
           set -euo pipefail
           nvmrc="$(tr -d '[:space:]' < .nvmrc)"
-          engines="$(node -p "require('./web/package.json').engines.node")"
-          if [ -z "$nvmrc" ] || [ -z "$engines" ]; then
-            echo "::error::could not read a Node version pin (.nvmrc='$nvmrc' engines='$engines')"
+          if [ -z "$nvmrc" ]; then
+            echo "::error::could not read .nvmrc"
             exit 1
           fi
           major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+).*/\1/'; }
           nvmrc_major="$(major "$nvmrc")"
-          engines_major="$(major "$engines")"
-          if [ "$nvmrc_major" != "$engines_major" ]; then
-            echo "::error::Node version pins disagree: .nvmrc=$nvmrc, web/package.json engines.node=$engines"
-            exit 1
-          fi
-          echo "Node $nvmrc_major is pinned consistently in .nvmrc ($nvmrc) and web/package.json ($engines)"
+          for project in web tests/browser; do
+            engines="$(node -p "require('./${project}/package.json').engines.node" 2>/dev/null || true)"
+            if [ -z "$engines" ]; then
+              echo "::error::${project}/package.json declares no engines.node"
+              exit 1
+            fi
+            if [ "$(major "$engines")" != "$nvmrc_major" ]; then
+              echo "::error::Node version pins disagree: .nvmrc=$nvmrc, ${project}/package.json engines.node=$engines"
+              exit 1
+            fi
+            echo "${project}: engines.node=$engines matches .nvmrc ($nvmrc)"
+          done
 
       - name: Install the dashboard
         working-directory: web

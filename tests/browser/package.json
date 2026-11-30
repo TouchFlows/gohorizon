@@ -2,6 +2,9 @@
   "name": "gohorizon-browser-smoke",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "description": "The one browser test: the real binary and a real store, driven by Playwright.",
   "scripts": {
     "test": "playwright test"
