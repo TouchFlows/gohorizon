@@ -63,9 +63,12 @@ then says which, the descriptor fields are omitted, and the answer is still a 20
 still supervises the pool: the deployment loses its controls, not its workers. `operations`
 names what this service can do: `inspect_queues`, `telemetry`, `failed_jobs_list`,
 `failed_job_retry` and `failed_job_delete` follow `available` because they run the package's
-commands, and so does `restart_workers`: a deployment whose descriptor cannot be read is
-presented as read-only until it is repaired. Any signed-in role may read it; it is read-only
-and not cached (docs/adr/0014).
+commands; `restart_workers` follows `available` and `pcntl`. A deployment whose descriptor
+cannot be read is presented as read-only until it is repaired, and one whose PHP has no pcntl
+offers no restart: `queue:work` cannot catch SIGTERM there, so the stop would kill the job it is
+running instead of letting it finish, and `operation_reasons.restart_workers` says so and names
+the extension to install. Any signed-in role may read it; it is read-only and not cached
+(docs/adr/0014).
 
 `POST /api/v1/capabilities/refresh` re-reads the descriptor now and answers with the same
 document, so a repair can be confirmed without waiting out the 30-second interval or restarting

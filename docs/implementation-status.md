@@ -63,9 +63,11 @@ Milestones 1 and 2 are implemented, and Milestone 3 is in progress — authentic
   not the only gate: the retry, delete and restart routes   answer 503 with that same reason when
   the descriptor is unavailable, so a caller that kept a control is refused it by the service.
   The map is derived from what the payload says, not only from whether it parsed: `telemetry`
-  follows the reported stream and `inspect_queues` follows the connections' drivers, and every
-  withheld entry carries its reason in `operation_reasons`, so a screen the deployment cannot
-  fill is withheld with the fact that withheld it rather than as a read-only deployment.
+  follows the reported stream, `inspect_queues` follows the connections' drivers, and
+  `restart_workers` follows `pcntl` — without it `queue:work` cannot catch SIGTERM, so a restart
+  would kill the job it is running instead of letting it finish. Every withheld entry carries its
+  reason in `operation_reasons`, so a screen the deployment cannot fill is withheld with the fact
+  that withheld it rather than as a read-only deployment.
   The state is also on `/api/v1/health` (`capabilities`) and in the scrape as
   `gohorizon_capabilities_available` / `gohorizon_capabilities_failed_reads`, so a read-only
   deployment is alertable without reading the log. The package reports the versions its

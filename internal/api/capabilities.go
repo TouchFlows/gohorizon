@@ -114,9 +114,11 @@ var capabilityOperationNames = []string{
 // A descriptor that cannot be read is read-only as a whole, restart included: the dashboard
 // must never offer an action beside an unexplained failure (docs/adr/0014). A descriptor that
 // can be read is still not a promise that everything works — an application with no telemetry
-// stream has no events to show, and a connection whose driver runs jobs inline or drops them
-// has no queue to count — so those two follow the facts the payload carries. The rest follow
-// the descriptor being readable, because the payload does not describe anything narrower.
+// stream has no events to show, a connection whose driver runs jobs inline or drops them has no
+// queue to count, and an application whose PHP has no pcntl has workers that cannot finish the
+// job they are running before a restart — so those three follow the facts the payload carries.
+// The rest follow the descriptor being readable, because the payload does not describe anything
+// narrower.
 func capabilityOperations(caps adapter.Capabilities, available bool, unavailable string) (map[string]bool, map[string]string) {
 	operations := make(map[string]bool, len(capabilityOperationNames))
 	reasons := make(map[string]string, len(capabilityOperationNames))
@@ -133,8 +135,17 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 		return operations, reasons
 	}
 
-	// Restarting is the supervisor's own action, so the payload cannot withhold it.
-	operations["restart_workers"] = true
+	// Restarting is the supervisor's own action, but it is a graceful stop: SIGTERM first, and
+	// SIGKILL only after the grace period (docs/adr/0002). queue:work can only honour that where
+	// PHP can trap the signal, which is exactly what pcntl is, so without it a restart is a kill
+	// with a restart's name: the job in flight dies with the process. The payload cannot withhold
+	// the operation for anything else, which is why this is the one fact among its runtime fields
+	// that gates an action rather than only describing the deployment.
+	if !caps.Runtime.PCNTL {
+		withhold("restart_workers", "the application's PHP has no pcntl extension, so queue:work cannot catch SIGTERM and a restart would end whatever job it is running instead of letting it finish; install pcntl")
+	} else {
+		operations["restart_workers"] = true
+	}
 
 	if caps.Telemetry.Stream == "" {
 		withhold("telemetry", "the application reports no telemetry stream, so there are no events to show")

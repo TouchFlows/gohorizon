@@ -484,6 +484,67 @@ func TestCapabilitiesWithholdWhatThePayloadCannotSupport(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesWithholdRestartWithoutPCNTL is the one runtime fact that gates an operation.
+// A restart is a graceful stop, and queue:work can only be graceful where PHP catches SIGTERM;
+// every other operation this service offers is an artisan command that needs no signal handling,
+// so the extension withholds the restart and nothing else, and the reason names both the job it
+// would end and the fix.
+func TestCapabilitiesWithholdRestartWithoutPCNTL(t *testing.T) {
+	caps := descriptor()
+	caps.Runtime.PCNTL = false
+	provider := &stubProvider{report: health.Report{
+		Status: "ok",
+		Supervisors: []health.Supervisor{{
+			ID:      "default",
+			Running: 1,
+			Workers: []health.Worker{{UUID: testWorkerUUID, Queue: "default", State: "running"}},
+		}},
+	}, caps: caps}
+
+	answer := readCapabilities(t, provider)
+
+	if !answer.Available {
+		t.Fatalf("available = false (%q), want the descriptor read", answer.Error)
+	}
+	if answer.PCNTL {
+		t.Error("pcntl = true, want the application's own answer")
+	}
+	if answer.Operations["restart_workers"] {
+		t.Error("operations[restart_workers] = true although the application cannot catch SIGTERM")
+	}
+	reason := answer.OperationReasons["restart_workers"]
+	for _, want := range []string{"pcntl", "SIGTERM"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("operation_reasons[restart_workers] = %q, want it to name %q", reason, want)
+		}
+	}
+
+	// Retry and delete run queue:retry and queue:forget, and the reads run other artisan
+	// commands, so a missing extension withholds none of them: a deployment that cannot stop a
+	// job gracefully can still inspect, replay and forget one.
+	for _, operation := range []string{"inspect_queues", "telemetry", "failed_jobs_list", "failed_job_retry", "failed_job_delete"} {
+		if !answer.Operations[operation] {
+			t.Errorf("operations[%q] = false, want only the restart withheld", operation)
+		}
+	}
+
+	// The fact gates the action as well as the control: a caller that kept the button is refused
+	// in the words the descriptor publishes, before the pool is asked to stop anything.
+	handler, stub, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+	if recorder := restart(handler, testWorkerUUID, csrf.Value, session, csrf); recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("restart = %d, want 503 (body %s)", recorder.Code, recorder.Body)
+	} else if !strings.Contains(recorder.Body.String(), "pcntl") {
+		t.Errorf("restart refusal = %s, want the reason the descriptor publishes", recorder.Body)
+	}
+	if len(stub.restarted) != 0 {
+		t.Errorf("restarted = %v, want the refusal before the supervisor was asked", stub.restarted)
+	}
+	if code := get(t, provider, "/api/v1/failed").Code; code != http.StatusOK {
+		t.Errorf("GET /api/v1/failed = %d, want 200: the extension withholds only the restart", code)
+	}
+}
+
 // TestCapabilitiesWithholdOnlyThePayloadItCannotRead is the version check the application's own
 // report makes possible: a package that bumped one payload withholds that screen, and nothing
 // else, so a new inspect payload does not take the failed store away with it.

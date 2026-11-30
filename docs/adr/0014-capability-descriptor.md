@@ -61,9 +61,14 @@ operator and a refusal would be the 503 the action returns.
    (`sync` runs a job inline and `null` drops it, so neither has a queue, a backlog or a depth;
    an unknown driver is assumed inspectable, because the inspect payload omits a count its
    driver cannot answer instead of inventing one). `failed_jobs_list` follows the failed-list
-   version the application reports; `failed_job_retry`, `failed_job_delete` and
-   `restart_workers` follow `available`, because retry and delete run Laravel's own commands
-   rather than that payload, and restarting is the supervisor's own action. Every withheld entry carries its reason in the service's words, so a control that
+   version the application reports; `failed_job_retry` and `failed_job_delete` follow
+   `available`, because they run Laravel's own commands rather than that payload.
+   `restart_workers` follows `available` and `runtime.pcntl`: a restart is a graceful stop —
+   SIGTERM, then SIGKILL only after the grace period (docs/adr/0002) — and `queue:work` can only
+   honour SIGTERM where PHP can trap the signal. Without pcntl the control would promise a stop
+   and deliver a kill, ending whatever job the worker was running, so the deployment offers no
+   restart and the reason says which job would be lost and which extension to install. Restarting
+   is the supervisor's own action, so no other field withholds it. Every withheld entry carries its reason in the service's words, so a control that
    disappears says why instead of only disappearing. The same derivation gates the reads:
    `/api/v1/metrics`, `/api/v1/jobs` and `/api/v1/jobs/{id}` follow `telemetry` — a deployment
    that reports no telemetry stream has no history to page through — and `/api/v1/failed` follows
@@ -118,11 +123,15 @@ operator and a refusal would be the 503 the action returns.
 - The screen and the service now agree about what exists: a deployment whose application cannot
   answer offers no failed-job actions and says why, and an operator installing or repairing the
   package sees the same message in the dashboard as in the service log.
-- `restart_workers` follows `available` rather than standing alone. The supervisor losing a
-  capability of its own would be wrong — it still owns the pool — but the dashboard's reading of
-  an unavailable descriptor is "this deployment is read-only, and here is what to repair", which
-  is only coherent if every control obeys it. The descriptor, not the screen, still decides,
-  which is the seam a later external-worker integration needs.
+- `restart_workers` follows `available` and the pcntl fact rather than standing alone. The
+  supervisor losing a capability of its own would be wrong — it still owns the pool — but the
+  dashboard's reading of an unavailable descriptor is "this deployment is read-only, and here is
+  what to repair", which is only coherent if every control obeys it. The pcntl gate is the one
+  place a readable descriptor withholds an action, and it withholds only the control that names
+  the graceful stop: without the extension the stop is a kill, so it is not offered under that
+  name, and the reason says what would be lost and how to fix it. The service's own restart of
+  the pool is unaffected — it is the same kill, and it is deliberate. The descriptor, not the
+  screen, still decides, which is the seam a later external-worker integration needs.
 - A withheld payload is also a read the service skips. `sampleQueues` publishes the reason as
   `queues.error` (and logs it once per change) instead of starting PHP to fail decoding on every
   tick, and `failedJobList` answers 503 with the reason before asking the application. Both
@@ -296,7 +305,10 @@ operator and a refusal would be the 503 the action returns.
   `descriptorNotice` — the contradiction, the two-minute mark, a descriptor that dates nothing and
   a read-only deployment that leaves staleness to its banner — and
   `TestCapabilitiesWithholdWhatThePayloadCannotSupport` / `...WhenNoConnectionHasAQueue` cover
-  the derivation and the invariant that every withheld entry has a reason;
+  the derivation and the invariant that every withheld entry has a reason, and
+  `TestCapabilitiesWithholdRestartWithoutPCNTL` covers the one runtime fact that gates an action —
+  the restart withheld with the job it would end, retry, delete and the reads still offered, and
+  the action refused with that reason before the pool is asked;
   `internal/adapter/payload_schema_test.go` pins the refusal behind each published payload
   schema, and the acceptance contract test compares `payload_schemas` with the schemas the
   fixture's `gohorizon:inspect` and `gohorizon:failed:list` actually print. The second broker
