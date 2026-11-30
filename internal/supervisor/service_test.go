@@ -553,7 +553,7 @@ func TestProbePublishesAContradictionTheLaunchWouldHaveRefused(t *testing.T) {
 	}
 	// The descriptor carries the same sentence, so a page gated on it does not have to poll health
 	// to say what the launch would have refused (docs/adr/0014).
-	if got := service.CapabilityContradiction(); got != report.Capabilities.Contradiction {
+	if got := service.CapabilityRead().Contradiction; got != report.Capabilities.Contradiction {
 		t.Errorf("descriptor contradiction = %q, want the report's %q", got, report.Capabilities.Contradiction)
 	}
 
@@ -562,7 +562,7 @@ func TestProbePublishesAContradictionTheLaunchWouldHaveRefused(t *testing.T) {
 	if report := service.Report(); report.Capabilities.Contradiction != "" {
 		t.Errorf("contradiction = %q, want it cleared by the next answer", report.Capabilities.Contradiction)
 	}
-	if got := service.CapabilityContradiction(); got != "" {
+	if got := service.CapabilityRead().Contradiction; got != "" {
 		t.Errorf("descriptor contradiction = %q, want it cleared with the report's", got)
 	}
 }
@@ -724,7 +724,7 @@ func TestReportPublishesTheCapabilitiesState(t *testing.T) {
 	// follows the descriptor is told the same age as a monitor (docs/adr/0014).
 	service.lastRead = time.Unix(1763600100, 0)
 	report = service.Report()
-	if got := service.CapabilityLastReadAt(); got != 1763600100 || got != report.Capabilities.LastReadAt {
+	if got := service.CapabilityRead().LastReadAt; got != 1763600100 || got != report.Capabilities.LastReadAt {
 		t.Errorf("descriptor last_read_at = %d, want 1763600100 and the report's %d", got, report.Capabilities.LastReadAt)
 	}
 
@@ -1644,28 +1644,33 @@ func TestReprobeCapabilitiesPublishesTheAnswerItReadNow(t *testing.T) {
 		auditor: audit.New(slog.New(slog.NewJSONHandler(records, nil))),
 	}
 
-	// The repair: one call, no interval waited, and the descriptor is readable again.
-	caps, err := service.ReprobeCapabilities(context.Background())
-	if err != nil || !caps.Supported() || caps.Package != "gohorizon/laravel" {
-		t.Fatalf("answer = %+v, %v; want the repaired answer", caps, err)
+	// The repair: one call, no interval waited, and the descriptor is readable again. The read
+	// carries the answer and the date it was taken, because a caller reading it is reading one
+	// snapshot rather than asking twice.
+	read := service.ReprobeCapabilities(context.Background())
+	if read.Err != nil || !read.Capabilities.Supported() || read.Capabilities.Package != "gohorizon/laravel" {
+		t.Fatalf("answer = %+v; want the repaired answer", read)
+	}
+	if read.LastReadAt == 0 {
+		t.Error("last_read_at = 0, want the instant this read answered")
 	}
 	if published, publishedErr := service.Capabilities(); publishedErr != nil || !published.Supported() {
 		t.Errorf("published = %+v, %v; want the answer the read produced", published, publishedErr)
 	}
-	if since := service.CapabilityReadOnlySince(); since != 0 {
+	if since := service.CapabilityRead().ReadOnlySince; since != 0 {
 		t.Errorf("read_only_since = %d, want it cleared by the repair", since)
 	}
 
 	// A forced read that fails is published at once, where a scheduled one would have kept the
 	// last answer: the caller asked what the deployment is now.
-	caps, err = service.ReprobeCapabilities(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "artisan") {
-		t.Fatalf("answer = %+v, %v; want the read's own failure", caps, err)
+	read = service.ReprobeCapabilities(context.Background())
+	if read.Err == nil || !strings.Contains(read.Err.Error(), "artisan") {
+		t.Fatalf("answer = %+v; want the read's own failure", read)
 	}
 	if published, publishedErr := service.Capabilities(); publishedErr == nil || published.Supported() {
 		t.Errorf("published = %+v, %v; want the forced read's failure", published, publishedErr)
 	}
-	if service.CapabilityReadOnlySince() == 0 {
+	if service.CapabilityRead().ReadOnlySince == 0 {
 		t.Error("read_only_since = 0, want the instant the forced read found the deployment unreadable")
 	}
 

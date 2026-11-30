@@ -609,6 +609,23 @@ func TestCapabilitiesIsReadOnly(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesBuildsTheDocumentFromOneRead pins the document's atomicity: the answer, the
+// instant it was taken, the read-only instant and the contradiction are one reading. Assembling
+// them from four calls would let a re-read publish between two of them and leave the page dating
+// an answer it is not printing, which is the mixed story the descriptor exists to avoid
+// (docs/adr/0014).
+func TestCapabilitiesBuildsTheDocumentFromOneRead(t *testing.T) {
+	provider := &stubProvider{caps: descriptor(), lastReadAt: 1763600100}
+	answer := readCapabilities(t, provider)
+
+	if provider.capabilityReads != 1 {
+		t.Errorf("descriptor reads = %d, want 1: the document is one snapshot", provider.capabilityReads)
+	}
+	if answer.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the instant the snapshot carries", answer.LastReadAt)
+	}
+}
+
 // TestCapabilitiesRefreshNeedsAnAdministratorAndTheToken gates the one route that starts PHP on
 // demand. A viewer or an operator can read the descriptor, but asking the deployment to account
 // for itself again is an administrator's call, and the token is the same double-submit check

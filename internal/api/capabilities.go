@@ -9,6 +9,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/auth"
+	"github.com/gohorizon/gohorizon/internal/health"
 )
 
 // capabilitiesResponse is GET /api/v1/capabilities: what the application said about itself at
@@ -217,8 +218,10 @@ func noInspectableQueue(caps adapter.Capabilities) string {
 // need not mean the same thing in another schema.
 func capabilities(provider Provider) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		caps, err := provider.Capabilities()
-		writeDescriptor(w, provider, caps, err)
+		// One snapshot for the whole document. Reading the four facts separately would let a
+		// re-read publish between them and leave the page dating an answer it is not printing
+		// (docs/adr/0014).
+		writeDescriptor(w, provider.CapabilityRead())
 	}
 }
 
@@ -233,7 +236,10 @@ func capabilities(provider Provider) http.HandlerFunc {
 // ask again.
 func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		caps, err := provider.ReprobeCapabilities(r.Context())
+		// The read the re-read published is the confirmation: the record and the document are
+		// both built from it, so what the read found and what the page is told cannot be two
+		// answers.
+		read := provider.ReprobeCapabilities(r.Context())
 		me, _ := store.Current(r)
 		auditor.Record(r, audit.Event{
 			Action:  audit.ActionCapabilityRefresh,
@@ -241,15 +247,16 @@ func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Lo
 			User:    me.Name,
 			Role:    me.Role,
 			Address: store.ClientAddress(r),
-			Detail:  capabilityReadResult(caps, err),
+			Detail:  capabilityReadResult(read),
 		})
-		writeDescriptor(w, provider, caps, err)
+		writeDescriptor(w, read)
 	}
 }
 
 // capabilityReadResult says what one read found, in the words the descriptor publishes: the
 // reason it is read-only, or what became readable.
-func capabilityReadResult(caps adapter.Capabilities, err error) string {
+func capabilityReadResult(read health.CapabilityRead) string {
+	caps, err := read.Capabilities, read.Err
 	if err != nil || !caps.Supported() {
 		return "still read-only: " + caps.Reason(err)
 	}
@@ -257,8 +264,10 @@ func capabilityReadResult(caps adapter.Capabilities, err error) string {
 }
 
 // writeDescriptor answers with the descriptor computed from one read, so the endpoint and the
-// forced re-read cannot publish two different documents about the same deployment.
-func writeDescriptor(w http.ResponseWriter, provider Provider, caps adapter.Capabilities, err error) {
+// forced re-read cannot publish two different documents about the same deployment — and every
+// field of this one, the dates included, comes from that single snapshot (docs/adr/0014).
+func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead) {
+	caps, err := read.Capabilities, read.Err
 	available := err == nil && caps.Supported()
 	// The same sentence the health report and a refused action publish, so a client cannot
 	// read two different stories about one deployment.
@@ -269,9 +278,9 @@ func writeDescriptor(w http.ResponseWriter, provider Provider, caps adapter.Capa
 	operations, reasons := capabilityOperations(caps, available, unavailable)
 	response := capabilitiesResponse{
 		Available:        available,
-		ReadOnlySince:    provider.CapabilityReadOnlySince(),
-		LastReadAt:       provider.CapabilityLastReadAt(),
-		Contradiction:    provider.CapabilityContradiction(),
+		ReadOnlySince:    read.ReadOnlySince,
+		LastReadAt:       read.LastReadAt,
+		Contradiction:    read.Contradiction,
 		PayloadSchemas:   payloadSchemaVersions(),
 		Operations:       operations,
 		OperationReasons: reasons,

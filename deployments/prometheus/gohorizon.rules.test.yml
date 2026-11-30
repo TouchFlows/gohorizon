@@ -40,6 +40,37 @@ tests:
               summary: "The deployment is presented as read-only: its capability descriptor cannot be read."
               runbook: "docs/runbook.md#gohorizoncapabilitiesreadonly"
 
+  # One failed read is the blip the debounce exists for: it keeps the last answer, so it is not a
+  # run however long it sits there, and nothing fires.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_capabilities_failed_reads
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonCapabilitiesReadsFailing
+        exp_alerts: []
+
+  # Two is the debounce's threshold: the answer on the wire is now the failure rather than the
+  # last good one. The hold says it kept failing instead of recovering on the next read, and the
+  # rule does not fire before it.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_capabilities_failed_reads
+        values: "2x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonCapabilitiesReadsFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonCapabilitiesReadsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The capabilities re-read has failed repeatedly: the deployment is read-only because the probe does not answer, not because it answered something this service cannot read."
+              runbook: "docs/runbook.md#gohorizoncapabilitiesreadsfailing"
+
   # last_success 0 is "never answered", not "answered long ago": the deployment is read-only, and
   # the stale alert must stay quiet rather than measure an age from a zero instant.
   - interval: 1m

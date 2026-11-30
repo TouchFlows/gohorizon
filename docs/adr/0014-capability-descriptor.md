@@ -205,12 +205,16 @@ operator and a refusal would be the 503 the action returns.
   rule can fire on how long a state has lasted rather than on a fact that was already true. The
   report status is not degraded by either: this service still supervises a pool it cannot
   describe, and a health check that restarted it over that would take healthy workers down
-  (docs/adr/0004 item 7). The failed-read streak is published so an alert can fire on a run of
-  failures before the debounce presents the deployment as read-only, and the reason is the same
-  sentence the endpoint and a refused action publish.
+  (docs/adr/0004 item 7). The failed-read streak is published so a run of failures is visible
+  rather than only its consequence: one failed read is the blip the debounce exists for, so the
+  shipped rule holds at the threshold itself and says the controls are withheld because the probe
+  does not answer, which the read-only alert cannot distinguish from an answer this service
+  cannot read (there `failed_reads` is 0). The reason is the same sentence the endpoint and a
+  refused action publish.
 - The rules ship with the metrics. `deployments/prometheus/gohorizon.rules.yml` holds one rule
-  per state this section describes — read-only, read-only for more than thirty minutes (from
-  `read_only_since`), the contradiction, and a stale loop — and each alert names a section of
+  per state this section describes — read-only, read-only because the probe keeps failing (from
+  `failed_reads`), read-only for more than thirty minutes (from `read_only_since`), the
+  contradiction, and a stale loop — and each alert names a section of
   `docs/runbook.md` that says what the state means and what to do. A test renders a scrape and
   checks every metric an expression names against the families the exporter writes, and checks
   every alert against its runbook section: a renamed sample or a retired alert fails the build
@@ -244,7 +248,9 @@ operator and a refusal would be the 503 the action returns.
   staleness line, since its reads are failing by definition and the banner already carries that
   age. Freshness is also the one place the launch document and a forced re-read legitimately
   differ: the contract test compares every other field and requires the re-read's instant to be no
-  older than the launch read's.
+  older than the launch read's. The document is built from one snapshot rather than from four
+  reads of the provider, so an answer and the dates printed beside it always describe the same
+  read even when a probe publishes while a client is being answered.
 - The endpoint publishes what the application reports about itself, including its Laravel and
   PHP versions and event list. It does not publish payloads, credentials or keys; the package
   already omits `has_password` values, and the probe ignores them.

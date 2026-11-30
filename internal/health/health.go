@@ -1,5 +1,7 @@
 package health
 
+import "github.com/gohorizon/gohorizon/internal/adapter"
+
 // Report is the /api/v1/health payload and the single source of truth for whether
 // GoHorizon is doing its job.
 type Report struct {
@@ -43,6 +45,19 @@ type Capabilities struct {
 	// instead of a log search, and a service that starts read-only stamps it at launch instead
 	// of waiting for a change that already happened (docs/adr/0014).
 	ReadOnlySince int64 `json:"read_only_since,omitempty"`
+}
+
+// CapabilityRead is one reading of the application's descriptor and the facts this service
+// publishes about that reading: the answer, the error that stopped it answering when it did not,
+// and the two instants the document dates itself with. The endpoint takes one from the provider
+// and builds the whole document from it, so an answer and the dates printed beside it always
+// describe the same read rather than two a probe happened to land between (docs/adr/0014).
+type CapabilityRead struct {
+	Capabilities  adapter.Capabilities
+	Err           error
+	LastReadAt    int64
+	ReadOnlySince int64
+	Contradiction string
 }
 
 type Lock struct {

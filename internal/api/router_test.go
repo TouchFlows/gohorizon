@@ -67,21 +67,32 @@ type stubProvider struct {
 	reprobed     adapter.Capabilities
 	reprobeErr   error
 	reprobeReads int
+	// capabilityReads counts the snapshots the descriptor handler asked for, so a document built
+	// from more than one read is a difference rather than a matter of inspection.
+	capabilityReads int
 }
 
 func (s *stubProvider) Report() health.Report { return s.report }
 
 func (s *stubProvider) Capabilities() (adapter.Capabilities, error) { return s.caps, s.capsErr }
 
-func (s *stubProvider) CapabilityReadOnlySince() int64 { return s.readOnlySince }
+func (s *stubProvider) CapabilityRead() health.CapabilityRead {
+	s.capabilityReads++
+	return health.CapabilityRead{
+		Capabilities:  s.caps,
+		Err:           s.capsErr,
+		LastReadAt:    s.lastReadAt,
+		ReadOnlySince: s.readOnlySince,
+		Contradiction: s.contradiction,
+	}
+}
 
-func (s *stubProvider) CapabilityLastReadAt() int64 { return s.lastReadAt }
-
-func (s *stubProvider) CapabilityContradiction() string { return s.contradiction }
-
-func (s *stubProvider) ReprobeCapabilities(context.Context) (adapter.Capabilities, error) {
+func (s *stubProvider) ReprobeCapabilities(context.Context) health.CapabilityRead {
 	s.reprobeReads++
-	return s.reprobed, s.reprobeErr
+	// A real re-read publishes what it read, so the stub does too: what follows is the document
+	// that read produced.
+	s.caps, s.capsErr = s.reprobed, s.reprobeErr
+	return s.CapabilityRead()
 }
 
 func (s *stubProvider) Buckets(_ context.Context, resolution metrics.Resolution, queue string, from, to time.Time) ([]metrics.Bucket, error) {

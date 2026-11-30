@@ -389,35 +389,28 @@ func (s *Service) Capabilities() (adapter.Capabilities, error) {
 	return s.probed, s.probeErr
 }
 
-// CapabilityReadOnlySince is when the deployment was first presented as read-only, 0 while it is
-// readable. It is read under the same lock as the answer it belongs to, and it is the instant
-// health publishes, so the descriptor's banner and a monitor cannot tell two ages for one state
+// CapabilityRead is the descriptor the service last read together with the facts the document
+// publishes about that read: when the loop got the answer, when the deployment went read-only,
+// and what the answer contradicts. They are taken under one lock, so the endpoint builds a
+// document from one read rather than from four that a probe may have landed between — an answer
+// printed beside another read's dates is the mixed story the descriptor exists to avoid
 // (docs/adr/0014).
-func (s *Service) CapabilityReadOnlySince() int64 {
+func (s *Service) CapabilityRead() health.CapabilityRead {
 	s.capsMu.RLock()
 	defer s.capsMu.RUnlock()
-	return unixSeconds(s.readOnlySince)
+	return s.capabilityReadLocked()
 }
 
-// CapabilityLastReadAt is when the loop last got an answer, 0 when it never has, read under the
-// same lock as the answer it belongs to. The descriptor publishes it beside the fields that
-// describe that answer, so a client following only the descriptor can tell how old it is, and a
-// loop that stopped is visible as an age rather than as a document that still looks healthy
-// (docs/adr/0014).
-func (s *Service) CapabilityLastReadAt() int64 {
-	s.capsMu.RLock()
-	defer s.capsMu.RUnlock()
-	return unixSeconds(s.lastRead)
-}
-
-// CapabilityContradiction is what the published answer contradicts in the launch configuration,
-// in the words the preflight refuses with, "" when nothing does. It is the sentence health and
-// the scrape already carry, published in the descriptor so the screen the controls are gated on
-// does not have to ask health for it (docs/adr/0014).
-func (s *Service) CapabilityContradiction() string {
-	s.capsMu.RLock()
-	defer s.capsMu.RUnlock()
-	return s.contradiction
+// capabilityReadLocked builds one read. The caller holds capsMu, which is what makes every field
+// of it describe the same answer.
+func (s *Service) capabilityReadLocked() health.CapabilityRead {
+	return health.CapabilityRead{
+		Capabilities:  s.probed,
+		Err:           s.probeErr,
+		LastReadAt:    unixSeconds(s.lastRead),
+		ReadOnlySince: unixSeconds(s.readOnlySince),
+		Contradiction: s.contradiction,
+	}
 }
 
 // probeLoop keeps the published descriptor current, so a deployment repaired, upgraded or
@@ -446,7 +439,7 @@ func (s *Service) probeLoop(ctx context.Context) {
 // asked for the state now and is looking at the result, so keeping the last answer would tell
 // them nothing, and a failure is exactly what they need to see. It is still only published: a
 // contradiction found here is reported, never enforced, like every other re-read.
-func (s *Service) ReprobeCapabilities(ctx context.Context) (adapter.Capabilities, error) {
+func (s *Service) ReprobeCapabilities(ctx context.Context) health.CapabilityRead {
 	return s.reprobe(ctx, true)
 }
 
@@ -467,7 +460,7 @@ func (s *Service) probeOnce(ctx context.Context) {
 // failures are the application failing to answer, and those are published as the read-only state
 // they are. A read that answers at all — including one with a schema this service does not know —
 // resets the count, because the application is answering.
-func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities, error) {
+func (s *Service) reprobe(ctx context.Context, force bool) health.CapabilityRead {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
@@ -508,12 +501,14 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 	after, afterErr := s.probed, s.probeErr
 	failures := s.probeFailures
 	contradiction := s.contradiction
+	// Built before the lock is released, so the answer and its dates are one reading.
+	read := s.capabilityReadLocked()
 	s.capsMu.Unlock()
 
 	if !publish {
 		s.log.Warn("application capabilities re-read failed; keeping the last answer",
 			"application", s.appID, "failures", failures, "threshold", probeFailureThreshold, "error", err)
-		return after, afterErr
+		return read
 	}
 	if detail := capabilityTransition(before, after, beforeErr, afterErr); detail != "" {
 		// No request and no user: the service noticed, and the line says what changed and why.
@@ -532,7 +527,7 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 		}
 	}
 	if sameCapabilityAnswer(before, beforeErr, after, afterErr) {
-		return after, afterErr
+		return read
 	}
 	switch {
 	case err != nil:
@@ -545,7 +540,7 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 		s.log.Info("application capabilities re-read; the controls follow the application",
 			"application", s.appID, "schema", caps.Schema, "package", caps.Package)
 	}
-	return after, afterErr
+	return read
 }
 
 // noteReadOnly stamps when the deployment was first presented as read-only and clears that

@@ -16,6 +16,11 @@ state changed and why it was then).
 **Means:** the application's capability descriptor cannot be read, so the dashboard offers no administrative action, restart included — a fact, not a stopped service.
 **Do:** read `capabilities.error` for the reason, then run `php artisan gohorizon:capabilities --json` in the application: a missing or unreadable package needs `composer require gohorizon/laravel`, a schema number this service does not understand needs one side upgraded, and a failed command needs the error it printed. After repairing it, `POST /api/v1/capabilities/refresh` as an administrator re-reads the descriptor at once and answers with what it found, so the repair is confirmed without waiting out the 30-second interval or restarting the service; the `capability-refresh` audit line says who asked and whether it is readable again.
 
+## GoHorizonCapabilitiesReadsFailing
+
+**Means:** the re-read is running and failing — `failed_reads` has stayed at the debounce's threshold or above — so the controls are withheld because the probe does not answer, not because the application answered something this service cannot read (that state also fires `GoHorizonCapabilitiesReadOnly`, with `failed_reads` at 0). A single failed read is not this: the debounce keeps the last answer over a blip.
+**Do:** read `capabilities.error` for the command's own sentence, then run `php artisan gohorizon:capabilities --json` in the application as the user the service runs it as, and fix what it prints — a package that is no longer installed, a PHP that cannot start the command, or a project path that moved. A repair is confirmed with `POST /api/v1/capabilities/refresh`; the alert clears on the first answer, which resets `failed_reads` to 0.
+
 ## GoHorizonCapabilitiesReadOnlyTooLong
 
 **Means:** the deployment has been read-only for more than 30 minutes — the age comes from `read_only_since`, so every control has been withheld since then and nobody repaired it.

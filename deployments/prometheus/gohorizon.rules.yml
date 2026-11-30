@@ -25,6 +25,19 @@ groups:
           summary: "The deployment is presented as read-only: its capability descriptor cannot be read."
           runbook: "docs/runbook.md#gohorizoncapabilitiesreadonly"
 
+      # A run of failed re-reads, not one: the debounce lets a single failure keep the last
+      # answer, so `failed_reads` at 2 is a read-only state produced by a probe that does not
+      # answer rather than by an answer this service cannot read. The read-only alert fires for
+      # both; this one says which, because its streak is zero when the command answers fine.
+      - alert: GoHorizonCapabilitiesReadsFailing
+        expr: gohorizon_capabilities_failed_reads >= 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The capabilities re-read has failed repeatedly: the deployment is read-only because the probe does not answer, not because it answered something this service cannot read."
+          runbook: "docs/runbook.md#gohorizoncapabilitiesreadsfailing"
+
       - alert: GoHorizonCapabilitiesReadOnlyTooLong
         expr: gohorizon_capabilities_read_only_since_timestamp_seconds > 0 and time() - gohorizon_capabilities_read_only_since_timestamp_seconds > 1800
         for: 5m

@@ -82,8 +82,9 @@ func exposition(report health.Report) string {
 		"1 when the application's capabilities are readable, 0 when the deployment is presented as read-only.")
 	writeSample(&b, metricCapsAvailable, available)
 
-	// The re-read is debounced, so a run of failures is what shows before the deployment goes
-	// read-only; an alert on this rising is earlier than one on the gauge above.
+	// The re-read is debounced, so the streak is what separates a probe that does not answer from
+	// an answer this service cannot read: the read-only gauge is 0 for both, this is above zero
+	// only for the first.
 	writeFamily(&b, metricCapsFailedReads, "gauge",
 		"Consecutive failed capabilities re-reads since the last one that answered.")
 	writeSample(&b, metricCapsFailedReads, report.Capabilities.FailedReads)

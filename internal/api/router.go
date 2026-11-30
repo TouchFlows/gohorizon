@@ -30,23 +30,16 @@ type Provider interface {
 	// answer when it did not. It is published read-only so a client can gate what it offers
 	// (docs/adr/0014).
 	Capabilities() (adapter.Capabilities, error)
-	// CapabilityReadOnlySince is when the deployment was first presented as read-only, in unix
-	// seconds, 0 while it is readable. The descriptor publishes it beside the reason so a banner
-	// can say how long the controls have been missing, not only why (docs/adr/0014).
-	CapabilityReadOnlySince() int64
-	// CapabilityLastReadAt is when the re-read loop last got an answer, in unix seconds, 0 when it
-	// never has. The descriptor publishes it so a client that only follows the document can tell
-	// one the loop keeps current from one it stopped refreshing, without a second poll to health
+	// CapabilityRead is the descriptor together with the facts the document publishes about its
+	// own read — when it was taken, when the deployment went read-only, what it contradicts —
+	// taken in one read, so a response cannot pair an answer with another read's dates
 	// (docs/adr/0014).
-	CapabilityLastReadAt() int64
-	// CapabilityContradiction is what the published answer contradicts in the launch
-	// configuration — a retry_after under a worker's timeout, a --timeout without pcntl — in the
-	// words the preflight refuses with, "" when nothing does. The pool is already running, so the
-	// descriptor publishes it and nothing acts on it (docs/adr/0014).
-	CapabilityContradiction() string
-	// ReprobeCapabilities re-reads the descriptor now and publishes the answer, so a repair can
-	// be confirmed without waiting out the interval or restarting the service (docs/adr/0014).
-	ReprobeCapabilities(ctx context.Context) (adapter.Capabilities, error)
+	CapabilityRead() health.CapabilityRead
+	// ReprobeCapabilities re-reads the descriptor now, publishes the answer and returns the read
+	// it published, so a repair can be confirmed without waiting out the interval or restarting
+	// the service — and the confirmation is the same read as the document answering with it
+	// (docs/adr/0014).
+	ReprobeCapabilities(ctx context.Context) health.CapabilityRead
 	Buckets(ctx context.Context, resolution metrics.Resolution, queue string, from, to time.Time) ([]metrics.Bucket, error)
 	Jobs(ctx context.Context, query metrics.JobQuery) ([]metrics.Job, error)
 	Job(ctx context.Context, jobID string) (metrics.Job, error)

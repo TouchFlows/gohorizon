@@ -122,6 +122,7 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 
 	want := map[string]bool{
 		"GoHorizonCapabilitiesReadOnly":        false,
+		"GoHorizonCapabilitiesReadsFailing":    false,
 		"GoHorizonCapabilitiesReadOnlyTooLong": false,
 		"GoHorizonCapabilitiesContradiction":   false,
 		"GoHorizonCapabilitiesLoopStale":       false,
@@ -129,7 +130,7 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 	for _, rule := range loadAlertingRules(t) {
 		seen, known := want[rule.Alert]
 		if !known {
-			t.Errorf("unexpected rule %q: the states are read-only, its age, the contradiction and a stale loop", rule.Alert)
+			t.Errorf("unexpected rule %q: the states are read-only, failing reads, its age, the contradiction and a stale loop", rule.Alert)
 			continue
 		}
 		if seen {
