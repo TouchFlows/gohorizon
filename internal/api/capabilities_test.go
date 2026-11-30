@@ -936,6 +936,13 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 	withheld := descriptor()
 	withheld.Payloads.Inspect = adapter.InspectionSchema + 1
 
+	// The same readable descriptor on a PHP that cannot trap SIGTERM. Nothing is withheld for it —
+	// every operation is offered — so what the document has to carry is the restart's cost, which
+	// is the field this contract otherwise never sees: without this case a refresh path that
+	// dropped the consequence would publish the same bytes as the read, since neither has it.
+	blunt := withheld
+	blunt.Runtime.PCNTL = false
+
 	const contradiction = "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
 	cases := []struct {
 		name          string
@@ -945,6 +952,7 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 		contradiction string
 	}{
 		{name: "a readable descriptor", caps: withheld, contradiction: contradiction},
+		{name: "a readable descriptor with no pcntl", caps: blunt},
 		{
 			name:          "a deployment that cannot answer",
 			capsErr:       errors.New("gohorizon/laravel adapter is unavailable: could not open input file: artisan"),
@@ -996,6 +1004,12 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 					"events", "application_payload_schemas")
 				if tc.contradiction != "" {
 					want = append(want, "contradiction")
+				}
+				// The restart is offered without pcntl, so the cost of pressing it travels with the
+				// document: a consequence is not a reason, and this is the case that proves the two
+				// are not folded together.
+				if !tc.caps.Runtime.PCNTL {
+					want = append(want, "operation_consequences")
 				}
 			} else {
 				want = append(want, "read_only_since", "error")
@@ -1059,8 +1073,9 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 			if sync := answer.Connections["sync"]; sync.Driver != "sync" || sync.RetryAfter != nil {
 				t.Errorf("connections[sync] = %+v, want the driver and no reservation window", sync)
 			}
-			// Telemetry and events decide whether there is a stream to watch at all.
-			if !answer.PCNTL || answer.TelemetryStream != tc.caps.Telemetry.Stream || len(answer.Events) != len(tc.caps.Events) {
+			// Telemetry and events decide whether there is a stream to watch at all. The extension is
+			// whatever the case's application reported, which is what the consequence hangs on.
+			if answer.PCNTL != tc.caps.Runtime.PCNTL || answer.TelemetryStream != tc.caps.Telemetry.Stream || len(answer.Events) != len(tc.caps.Events) {
 				t.Errorf("runtime/telemetry = %+v, want what the application reported", answer)
 			}
 			// The operations, and the reason the withheld one carries.
