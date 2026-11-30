@@ -81,28 +81,24 @@ const extraQueue = 'gohorizon-smoke-extra'
 // to the supervisor, which replaces it with a growing backoff until the streak is a loop.
 const crashy = 'crashy'
 const crashyQueue = 'gohorizon-smoke-crashy'
-// A fourth deployment, of the same fixture, whose PHP refuses the capabilities command: the
-// one case that reads an operator's dashboard beside a descriptor the application could not
-// answer. Its supervisor serves a queue nothing is dispatched to, so it cannot take work from
-// the service above.
+// A deployment of the same fixture whose PHP refuses the capabilities command: the one case
+// that reads an operator's dashboard beside a descriptor the application could not answer. Its
+// supervisor serves a queue nothing is dispatched to, so it cannot take work from the service
+// above.
 const nocapsApplication = 'gohorizon-smoke-nocaps'
 const nocapsQueue = 'gohorizon-smoke-nocaps'
 // What the wrapper PHP writes to stderr for the capabilities command. The service publishes it
 // as the descriptor's `error`, and both screens must repeat it rather than invent a reason.
 const nocapsReason = 'the gohorizon/laravel package is not installed in this deployment'
-// A third deployment, refusing the same way: the one a case repairs from the browser. A repair
-// is one-way, so the read-only state the administrator's case starts from cannot be the state
-// the case that repairs the second deployment leaves behind.
+// A second refusing deployment: the one a case repairs from the workers screen.
 const adminApplication = 'gohorizon-smoke-admin'
 const adminQueue = 'gohorizon-smoke-admin'
-// A fourth refusing deployment, which nothing repairs: the one whose answer to the administrator's
-// read is that it is still read-only. `admin` cannot be it, because the case that presses the
-// control there repairs it in place, and a repair is one-way.
+// A third refusing deployment, which no case repairs: the one whose answer to the administrator's
+// read is that it is still read-only.
 const stuckApplication = 'gohorizon-smoke-stuck'
 const stuckQueue = 'gohorizon-smoke-stuck'
-// Another refusing deployment the administrator repairs, kept apart from `admin` for the same
-// reason `admin` is kept apart from `nocaps`: the repair is one-way, and the failed screen's
-// case needs a deployment that is still read-only when it opens it.
+// A fourth refusing deployment, repaired from the failed screen. A repair is one-way, so every
+// case that repairs needs a deployment of its own to leave read-only for the next.
 const failedApplication = 'gohorizon-smoke-failed'
 const failedQueue = 'gohorizon-smoke-failed'
 const pollMs = 30_000
@@ -181,8 +177,8 @@ let nocapsWrapper = ''
 let adminBase = ''
 let adminService: ChildProcess | undefined
 let adminWrapper = ''
-// The deployment the failed screen's case repairs through its own re-read control, kept so the
-// case can rewrite the executable the running deployment already invokes.
+// The deployment the failed screen's case repairs through its own re-read control. Its wrapper is
+// kept so the case can rewrite the executable the running deployment already invokes.
 let failedBase = ''
 let failedService: ChildProcess | undefined
 let failedWrapper = ''
@@ -362,8 +358,6 @@ test.describe('the dashboard against the real binary', () => {
       return response.status === 401
     })
 
-    // The deployment the failed screen's case repairs. Same shape as the administrator's, and
-    // its own store and queue: what the case changes is the answer this one deployment gives.
     const failedPort = await freePort()
     failedBase = `http://127.0.0.1:${failedPort}`
     failedWrapper = path.join(dir, 'php-failed')
@@ -391,7 +385,7 @@ test.describe('the dashboard against the real binary', () => {
 
     // Listening is the 401 its session gate answers with; the case signs in there and repairs it
     // from the page it is looking at.
-    await waitFor('listen on the failed screen\'s deployment', async () => {
+    await waitFor("listen on the failed screen's deployment", async () => {
       const response = await fetch(`${failedBase}/api/v1/health`, {
         signal: AbortSignal.timeout(3_000),
       })
@@ -2154,9 +2148,7 @@ test.describe('the dashboard against the real binary', () => {
   }) => {
     // The failed screen carries the same control the workers screen does, and the same promise:
     // the repair is confirmed by the request the administrator makes, not by the next poll, and
-    // what the read found stays on screen once the banner it was drawn beside is gone. The
-    // deployment is one of its own, because the repair is one-way and this case needs a
-    // deployment still read-only when it opens the page.
+    // what the read found stays on screen once the banner it was drawn beside is gone.
     if (php === null) {
       throw new Error('php is not on PATH')
     }
@@ -2189,7 +2181,7 @@ test.describe('the dashboard against the real binary', () => {
 
     // The panel still describes the record; the two actions it would carry are gone, and the
     // reason the screen gives is the deployment's own sentence.
-    const detail = page.locator('.jobs__detail')
+    const detail = page.getByRole('region', { name: 'Failed job detail', exact: true })
     await expect(detail).toBeVisible()
     await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
     await expect(detail.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0)
@@ -2205,10 +2197,9 @@ test.describe('the dashboard against the real binary', () => {
     await reread.click()
 
     // The two controls return from the descriptor this read published, in the panel that was
-    // open when it was pressed, and the banner they were missing from is gone.
-    // Enabled, not merely drawn: a control the descriptor offers and a control the panel disables
-    // look the same in a visibility check, and it is the press that the repair is supposed to
-    // make possible.
+    // open when it was pressed, and the banner they were missing from is gone. Enabled rather
+    // than merely drawn, because a disabled and an offered control look alike in a visible
+    // check, and it is the press that the repair is supposed to make possible.
     await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled({
       timeout: 30_000,
     })

@@ -304,14 +304,20 @@ operator and a refusal would be the 503 the action returns.
   runs and confirms it with one call, and separately stops the application reporting a telemetry
   stream under an answer it can still read — where the refreshed document has to lose the stream,
   withhold `telemetry` with its reason, keep `read_only_since` at zero and leave the history route
-  answering 503 in the same words, so a re-read that only moved the availability bit would fail;   `tests/browser/smoke.spec.ts` repairs a refusing deployment in place — the executable it
+  answering 503 in the same words, so a re-read that only moved the availability bit would fail.
+
+  `tests/browser/smoke.spec.ts` repairs a refusing deployment in place — the executable it
   already runs starts answering the probe — and asserts the controls come back on the page that
   was already open, which is the service's re-read plus the dashboard's refresh, with neither a
   restart nor a reload. Two deployments are repaired there, because a repair is one-way: one on
   the workers screen, where the restart returns with its column, and one on the failed screen,
   where the open panel gains an enabled `Retry` and `Delete` and the read's answer outlives the
-  banner it replaced;   `internal/supervisor/service_test.go` covers the re-read, the loop that stops with the service
-  and the report's capabilities state;     `internal/api/prometheus_test.go` and `internal/api/router_test.go` cover the gauge and the health field,
+  banner it replaced.
+
+  `internal/supervisor/service_test.go` covers the re-read, the loop that stops with the service
+  and the report's capabilities state.
+
+  `internal/api/prometheus_test.go` and `internal/api/router_test.go` cover the gauge and the health field,
   `TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection` covers the two fields the document
   publishes about its own read (and their absence before a first answer), the service tests pin
   the accessors to the report they belong to, and `web/src/capabilities.test.ts` covers
