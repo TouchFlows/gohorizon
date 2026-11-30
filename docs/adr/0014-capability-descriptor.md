@@ -135,6 +135,10 @@ operator and a refusal would be the 503 the action returns.
   nothing here, even without pcntl: an offered action that costs more than its name says is a
   sentence beside the control (`operation_consequences`), not a withdrawal, because a deployment
   that cannot trap SIGTERM also cannot bound a job, and there the blunt stop is the recovery.
+  A consequence leaves no failed record — the failer writes a row only when a job throws, and a
+  killed worker never gets to — so the runbook carries the procedure for it: what will not be on
+  `Failed jobs`, what the worker row and the `worker-restart` line do say, and why the job is
+  usually re-delivered once `retry_after` expires rather than lost.
 - A withheld payload is also a read the service skips. `sampleQueues` publishes the reason as
   `queues.error` (and logs it once per change) instead of starting PHP to fail decoding on every
   tick, and `failedJobList` answers 503 with the reason before asking the application. Both

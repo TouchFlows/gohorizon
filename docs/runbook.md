@@ -11,9 +11,10 @@ words a refused action returns), `operation_reasons` in `GET /api/v1/capabilitie
 withheld and by what fact), and the `capability-change` audit lines in the service log (when the
 state changed and why it was then).
 
-The sections below are the alerts, in the order they can fire. The last one is not an alert: it is
-the procedure the read-only entries send an operator to when the repair control answers that the
-deployment is still withheld.
+The sections below are the alerts, in the order they can fire. The last two are not alerts: they are
+the procedures an operator is sent to from one — the first when the repair control answers that the
+deployment is still withheld, the second when a restart without `pcntl` has cost the job it was
+running.
 
 ## GoHorizonCapabilitiesReadOnly
 
@@ -34,6 +35,11 @@ deployment is still withheld.
 
 **Means:** `POST /api/v1/capabilities/refresh` (the dashboard's `Re-read now`) ran the command just now and the application still answered something this service cannot read. The control worked — the repair did not land, or it landed somewhere the service is not looking — so the banner is the answer, not a failure of the press.
 **Do:** work the reason the re-read printed back (`Still read-only: …`, the same sentence as `capabilities.error`) instead of pressing again. A missing package is `composer require gohorizon/laravel` in the application's own directory, a schema number is one side upgraded, and an artisan error is the command run by hand as the user the service runs it as. Two presses also rule the service out: every press is a `capability-refresh` audit line with its outcome and actor, and the loop's own read every 30 seconds writes `capability-change` when the state actually moves, so if neither shows an answer newer than the one you read, the service is reading a different `GOHORIZON_APPLICATION` or PHP than the shell you repaired in. A press within ten seconds of an answer, or one while a read is in flight, answers 429 with `Retry-After` and records `refused` — that is the gate, not the deployment; wait the stated seconds and press once more.
+
+## A job went missing after a restart without pcntl
+
+**Means:** a worker was restarted on a deployment whose PHP has no `pcntl` extension, so it could not trap SIGTERM and was stopped at once: the job it was running ceased where it stood. The dashboard said so before the press — `operation_consequences.restart_workers` is drawn beside the restart buttons — and the `worker-restart` audit line records who pressed it, the supervisor in `detail` and the worker in the request path. The job is not a failure the application knows about, which is the part that reads as data loss.
+**Do:** do not go looking for it on **Failed jobs**: the application's failer writes a row when a job throws, and a killed worker never gets to throw, so there is no record, no exception and no `Retry`/`Delete` for it. That page showing nothing is the expected outcome, not a broken read, and the history will not show the attempt either — no outcome was published for it. Read the worker row instead: `Last exit` carries the kill's exit code and `Restarts` counts the recycle. The job itself was usually not deleted: it sat in the queue's reserved set and, once the connection's `retry_after` expired (published as `connections.<name>.retry_after` in `GET /api/v1/capabilities`), another worker picked it up again — so expect a second attempt, and check whether the first one's side effects already landed, because idempotency is the job's business and this service cannot stop it running twice. Two cases are worse than a duplicate: a connection the descriptor publishes as `retry_after: null` has no reservation window to expire (`sync` runs inline, `null` drops), so there is nothing to re-deliver; and a worker whose queue is not draining at all needs the pool looked at rather than the job.
 
 ## GoHorizonCapabilitiesContradiction
 
