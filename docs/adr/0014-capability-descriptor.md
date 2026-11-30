@@ -297,7 +297,10 @@ operator and a refusal would be the 503 the action returns.
   role, the token, the answer it publishes and the record it writes),
   `internal/supervisor/service_test.go` (a forced read publishes its answer, a failure
   included) and `tests/integration`, which repairs the application's answer while the service
-  runs and confirms it with one call;   `tests/browser/smoke.spec.ts` repairs a refusing deployment in place — the executable it
+  runs and confirms it with one call, and separately stops the application reporting a telemetry
+  stream under an answer it can still read — where the refreshed document has to lose the stream,
+  withhold `telemetry` with its reason, keep `read_only_since` at zero and leave the history route
+  answering 503 in the same words, so a re-read that only moved the availability bit would fail;   `tests/browser/smoke.spec.ts` repairs a refusing deployment in place — the executable it
   already runs starts answering the probe — and asserts the controls come back on the page that
   was already open, which is the service's re-read plus the dashboard's refresh, with neither a
   restart nor a reload;   `internal/supervisor/service_test.go` covers the re-read, the loop that stops with the service

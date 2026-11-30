@@ -11,6 +11,10 @@ words a refused action returns), `operation_reasons` in `GET /api/v1/capabilitie
 withheld and by what fact), and the `capability-change` audit lines in the service log (when the
 state changed and why it was then).
 
+The sections below are the alerts, in the order they can fire. The last one is not an alert: it is
+the procedure the read-only entries send an operator to when the repair control answers that the
+deployment is still withheld.
+
 ## GoHorizonCapabilitiesReadOnly
 
 **Means:** the application's capability descriptor cannot be read, so the dashboard offers no administrative action, restart included — a fact, not a stopped service.
@@ -25,6 +29,11 @@ state changed and why it was then).
 
 **Means:** the deployment has been read-only for more than 30 minutes — the age comes from `read_only_since`, so every control has been withheld since then and nobody repaired it.
 **Do:** treat it as an outage of the dashboard rather than of the queue (the workers are still supervised), and fix the descriptor as for `GoHorizonCapabilitiesReadOnly`; the age resets the moment a re-read answers, so no restart is needed to confirm the repair.
+
+## Pressed Re-read and the descriptor is still read-only
+
+**Means:** `POST /api/v1/capabilities/refresh` (the dashboard's `Re-read now`) ran the command just now and the application still answered something this service cannot read. The control worked — the repair did not land, or it landed somewhere the service is not looking — so the banner is the answer, not a failure of the press.
+**Do:** work the reason the re-read printed back (`Still read-only: …`, the same sentence as `capabilities.error`) instead of pressing again. A missing package is `composer require gohorizon/laravel` in the application's own directory, a schema number is one side upgraded, and an artisan error is the command run by hand as the user the service runs it as. Two presses also rule the service out: every press is a `capability-refresh` audit line with its outcome and actor, and the loop's own read every 30 seconds writes `capability-change` when the state actually moves, so if neither shows an answer newer than the one you read, the service is reading a different `GOHORIZON_APPLICATION` or PHP than the shell you repaired in. A press within ten seconds of an answer, or one while a read is in flight, answers 429 with `Retry-After` and records `refused` — that is the gate, not the deployment; wait the stated seconds and press once more.
 
 ## GoHorizonCapabilitiesContradiction
 

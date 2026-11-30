@@ -241,9 +241,16 @@ func lastSuccessTimestamp(t *testing.T, body []byte) int64 {
 // pcntl present so the retry_after is the only thing the preflight can object to, and this
 // package version so a test can make an upgrade visible.
 func capabilitiesAnswerFor(retryAfter int, packageVersion string) string {
+	return capabilitiesAnswerWithStream(retryAfter, packageVersion, "gohorizon:events")
+}
+
+// capabilitiesAnswerWithStream is that descriptor with the telemetry stream named, so a test can
+// have the application stop reporting one while the rest of its answer stays readable: one field
+// changing under a running service, rather than the whole answer failing.
+func capabilitiesAnswerWithStream(retryAfter int, packageVersion, stream string) string {
 	return fmt.Sprintf(`{"schema":1,"package":"gohorizon/laravel","package_version":"%s","laravel":"13.0.0","php":"8.4.0",`+
 		`"queue":{"connections":{"redis":{"driver":"redis","retry_after":%d}}},`+
-		`"runtime":{"pcntl":true},"telemetry":{"stream":"gohorizon:events"},"events":[]}`, packageVersion, retryAfter)
+		`"runtime":{"pcntl":true},"telemetry":{"stream":"%s"},"events":[]}`, packageVersion, retryAfter, stream)
 }
 
 // auditRecord returns the first audit line for action whose detail contains fragment, once it is
@@ -1103,6 +1110,87 @@ func TestCapabilitiesRefreshConfirmsARepairWithoutWaitingForTheTick(t *testing.T
 	}
 	if record["user"] != testOperator || record["role"] != auth.RoleAdministrator {
 		t.Errorf("record = %v, want %s as administrator", record, testOperator)
+	}
+}
+
+// TestCapabilitiesRefreshPublishesAFieldThatChangedWhileTheServiceRan is the other half of the
+// re-read's promise. The test above repairs an answer this service could not read, so it can only
+// prove that availability moves; this one changes a field under an answer it can read. The
+// application stops reporting a telemetry stream while still describing itself, so the new
+// document is not "readable again" but a narrower deployment — and the operations derived from
+// that field have to narrow with it, or the refresh would publish a page still offering a
+// history the deployment no longer has (docs/adr/0014).
+func TestCapabilitiesRefreshPublishesAFieldThatChangedWhileTheServiceRan(t *testing.T) {
+	h := newHarness(t)
+	answerPath := filepath.Join(h.dir, "capabilities.json")
+
+	if err := os.WriteFile(answerPath, []byte(capabilitiesAnswerWithStream(90, "0.1.0", "gohorizon:events")), 0o644); err != nil {
+		t.Fatalf("write the application's answer: %v", err)
+	}
+	hash, err := auth.HashPassword(testOperatorPassword)
+	if err != nil {
+		t.Fatalf("hash the test password: %v", err)
+	}
+	configPath, base := h.writeConfigWithRole(h.fileAnsweringPHP(answerPath), hash, auth.RoleAdministrator)
+	h.startBinary(h.buildBinary(), configPath)
+	cookies := h.signIn(t, base, testOperator, testOperatorPassword)
+	awaitRunning(h, base, cookies...)
+
+	before := h.fetchCapabilities(t, base, cookies...)
+	if !before.Available || before.TelemetryStream != "gohorizon:events" || !before.Operations["telemetry"] {
+		t.Fatalf("launch descriptor = %+v, want a readable deployment with the stream it reports", before)
+	}
+	if status, body := h.call(t, base, http.MethodGet, "/api/v1/metrics?queue=default", cookies); status != http.StatusOK {
+		t.Fatalf("GET /api/v1/metrics = %d before the change, want 200 (body %s)", status, body)
+	}
+
+	// The one change. The command still answers a payload this service reads, so nothing about
+	// this is the missing-package failure the other test repairs.
+	if err := os.WriteFile(answerPath, []byte(capabilitiesAnswerWithStream(90, "0.1.0", "")), 0o644); err != nil {
+		t.Fatalf("rewrite the application's answer: %v", err)
+	}
+
+	status, body := h.call(t, base, http.MethodPost, "/api/v1/capabilities/refresh", cookies)
+	if status != http.StatusOK {
+		t.Fatalf("POST /api/v1/capabilities/refresh = %d, want 200 (body %s)", status, body)
+	}
+	var refreshed capabilitiesAnswer
+	if err := json.Unmarshal([]byte(body), &refreshed); err != nil {
+		t.Fatalf("decode the refresh answer: %v (%s)", err, body)
+	}
+	if !refreshed.Available {
+		t.Fatalf("available = false for a readable answer, want the changed field published (error %q)", refreshed.Error)
+	}
+	if refreshed.TelemetryStream != "" {
+		t.Errorf("telemetry_stream = %q, want the empty stream the application now reports", refreshed.TelemetryStream)
+	}
+	if refreshed.Operations["telemetry"] {
+		t.Error("operations[telemetry] = true, want the missing stream to withhold it")
+	}
+	if reason := refreshed.OperationReasons["telemetry"]; !strings.Contains(reason, "telemetry stream") {
+		t.Errorf("operation_reasons[telemetry] = %q, want the reason the stream is missing", reason)
+	}
+	// Readable is still readable: the change narrowed one screen rather than making the
+	// deployment one this service cannot describe.
+	if refreshed.ReadOnlySince != 0 {
+		t.Errorf("read_only_since = %d, want 0 while the descriptor still answers", refreshed.ReadOnlySince)
+	}
+	if !refreshed.Operations["restart_workers"] || !refreshed.Operations["failed_jobs_list"] {
+		t.Errorf("operations = %v, want the screens the descriptor still fills", refreshed.Operations)
+	}
+
+	// The published state moved with the answer, and the read the field withholds is refused by
+	// the service in the same sentence — the page and the route gate on one document.
+	published := h.fetchCapabilities(t, base, cookies...)
+	if published.TelemetryStream != "" || published.Operations["telemetry"] {
+		t.Errorf("published = %+v, want the refreshed document", published)
+	}
+	status, body = h.call(t, base, http.MethodGet, "/api/v1/metrics?queue=default", cookies)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/v1/metrics = %d after the change, want 503 (body %s)", status, body)
+	}
+	if !strings.Contains(body, "telemetry stream") {
+		t.Errorf("/api/v1/metrics = %s, want the reason the descriptor publishes", body)
 	}
 }
 
