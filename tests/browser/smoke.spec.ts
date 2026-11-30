@@ -837,21 +837,25 @@ test.describe('the dashboard against the real binary', () => {
 
   test('the jobs and metrics screens say when their history cannot be read', async ({ page }) => {
     // Both screens read their own endpoint, so one knob decides what each of them is told: 503
-    // is the answer for a service started without its metrics database, any other failure is
-    // the one that names the status. Neither needs the store to break, which is why both
-    // lines are read here rather than only in the models that word them.
+    // is the answer for a service that will not serve the read — no metrics database, or an
+    // application whose answer withholds it — and any other failure is the one that names the
+    // status. Neither needs the store to break, which is why both lines are read here rather
+    // than only in the models that word them. The 503 carries the service's sentence, which is
+    // the half a screen could quietly drop.
+    const refusal = 'the application reports no telemetry stream, so there are no events to show'
     const history = await dress(page, '**/api/v1/jobs*', '**/api/v1/metrics*')
-    history.answer({ kind: 'status', status: 503 })
+    history.answer({ kind: 'status', status: 503, reason: refusal })
 
     const jobUnavailable = page.getByText('Job history is unavailable:')
     const jobFailure = page.getByText('Could not read job history: /api/v1/jobs returned 500')
     const historyUnavailable = page.getByText('History is unavailable:')
     const historyFailure = page.getByText('Could not read history: /api/v1/metrics returned 500')
 
-    // A 503 is not an error: the screen says the service was started without the database the
-    // history lives in and keeps working around it, without claiming a failed read.
+    // A 503 is not an error: the screen repeats the service's reason and keeps working around
+    // it, without claiming a failed read.
     await page.goto(`${base}/#/jobs`)
     await expect(jobUnavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(jobFailure).toHaveCount(0)
 
     // Any other status is a failure, and the line carries the status the page was answered
@@ -869,9 +873,10 @@ test.describe('the dashboard against the real binary', () => {
     await expect(historyFailure).toBeVisible()
     await expect(historyUnavailable).toHaveCount(0)
 
-    history.answer({ kind: 'status', status: 503 })
+    history.answer({ kind: 'status', status: 503, reason: refusal })
     await page.getByRole('button', { name: 'hourly', exact: true }).click()
     await expect(historyUnavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(historyFailure).toHaveCount(0)
 
     // A read that answers again clears the line rather than leaving it behind, and the jobs
@@ -2581,7 +2586,8 @@ async function readHistory(page: Page, url: string, queueName: string): Promise<
 type Gate = { until?: Promise<void> }
 type Answer =
   | (Gate & { kind: 'through' })
-  | (Gate & { kind: 'status'; status: number })
+  // reason is the service's own sentence, which a screen that reports a refusal has to repeat.
+  | (Gate & { kind: 'status'; status: number; reason?: string })
   | (Gate & { kind: 'report'; edit: (report: HealthReport) => HealthReport; status?: number })
 
 // dress answers every endpoint it is given from one knob, so a case reads as the answers it
@@ -2615,7 +2621,7 @@ async function dress(page: Page, ...endpoints: string[]) {
         await route.fulfill({
           status: answering.status,
           contentType: 'application/json',
-          body: '{}',
+          body: answering.reason === undefined ? '{}' : JSON.stringify({ error: answering.reason }),
         })
         return
       }

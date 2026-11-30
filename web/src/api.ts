@@ -318,12 +318,18 @@ export interface History {
   buckets: Bucket[]
 }
 
-// HistoryUnavailable is the 503 the service answers when its metrics database was never
-// opened. The page shows it as "history is unavailable" and keeps working around it.
+// HistoryUnavailable is the 503 the service answers when it will not serve a history read: its
+// metrics database was never opened, or the application's own answer withholds the read (no
+// telemetry stream, a payload this service cannot read). `reason` is the service's sentence, so a
+// screen says what the service said instead of assuming which of those it was (docs/adr/0014).
 export class HistoryUnavailable extends Error {
-  constructor() {
-    super('history is unavailable')
+  readonly reason: string
+
+  constructor(reason: string) {
+    const detail = reason.trim() === '' ? 'the service did not say why' : reason.trim()
+    super(detail)
     this.name = 'HistoryUnavailable'
+    this.reason = detail
   }
 }
 
@@ -335,12 +341,12 @@ export async function fetchHistory(query: string, signal?: AbortSignal): Promise
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new HistoryUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/metrics returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new HistoryUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/metrics returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isHistory(payload)) {
     throw new Error('/api/v1/metrics did not return a history')
@@ -413,12 +419,12 @@ export async function fetchJobs(query: string, signal?: AbortSignal): Promise<Jo
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new HistoryUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/jobs returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new HistoryUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/jobs returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isJobPage(payload)) {
     throw new Error('/api/v1/jobs did not return a page of jobs')

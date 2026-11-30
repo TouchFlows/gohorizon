@@ -105,14 +105,18 @@ export default function Jobs({ report }: { report: HealthReport }) {
         </div>
       </section>
 
-      {unavailable && (
+      {/* The service's own sentence: a 503 here is either a store it never opened or a read the
+          application's answer withholds, and the page is not the one that knows which
+          (docs/adr/0014). */}
+      {unavailable !== '' && (
         <p className="banner">
-          Job history is unavailable: the service was started without its metrics database. The
-          rest of the dashboard keeps working.
+          Job history is unavailable: {unavailable}. The rest of the dashboard keeps working.
         </p>
       )}
       {error !== null && <p className="banner">Could not read job history: {error}</p>}
-      {page === null && !unavailable && error === null && <p className="muted">Reading job history…</p>}
+      {page === null && unavailable === '' && error === null && (
+        <p className="muted">Reading job history…</p>
+      )}
 
       {page !== null && <JobTable jobs={page.jobs} onSelect={(job) => setSelected(job)} />}
 

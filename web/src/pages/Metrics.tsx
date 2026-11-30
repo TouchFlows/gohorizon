@@ -87,15 +87,16 @@ export default function Metrics({ report }: { report: HealthReport }) {
       </section>
 
       {queues.length === 0 && <p className="muted">No queue has been sampled yet, so there is no history to chart.</p>}
-      {unavailable && (
+      {/* The service's own sentence, which is either a store it never opened or a read the
+          application's answer withholds — the page does not guess which (docs/adr/0014). */}
+      {unavailable !== '' && (
         <p className="banner">
-          History is unavailable: the service was started without its metrics database. The rest of the
-          dashboard keeps working.
+          History is unavailable: {unavailable}. The rest of the dashboard keeps working.
         </p>
       )}
       {error !== null && <p className="banner">Could not read history: {error}</p>}
 
-      {model !== null && !unavailable && error === null && (
+      {model !== null && unavailable === '' && error === null && (
         model.empty ? (
           <p className="muted">No data in this window.</p>
         ) : (
@@ -106,7 +107,7 @@ export default function Metrics({ report }: { report: HealthReport }) {
         )
       )}
 
-      {model === null && !unavailable && error === null && chosenQueue !== '' && (
+      {model === null && unavailable === '' && error === null && chosenQueue !== '' && (
         <p className="muted">Reading history…</p>
       )}
 
