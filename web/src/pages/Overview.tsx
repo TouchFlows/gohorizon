@@ -2,6 +2,7 @@ import type { HealthReport } from '../api'
 import { routeHref } from '../routes'
 import { buildOverview, supervisorSummary } from '../view'
 import QueueTable from '../components/QueueTable'
+import QueueSampleLine from '../components/QueueSampleLine'
 
 export default function Overview({ report, degraded }: { report: HealthReport; degraded: boolean }) {
   const model = buildOverview(report, Date.now())
@@ -45,6 +46,7 @@ export default function Overview({ report, degraded }: { report: HealthReport; d
         {model.queueError !== null && (
           <p className="banner">Queue inspection failed: {model.queueError}</p>
         )}
+        <QueueSampleLine sample={model.queueSample} />
         <QueueTable rows={model.queues} />
         <p>
           <a href={routeHref('queues')}>All queues</a>

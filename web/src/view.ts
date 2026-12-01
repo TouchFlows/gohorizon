@@ -70,6 +70,9 @@ export interface OverviewModel {
   supervisors: SupervisorTally
   queues: QueueRow[]
   queueError: string | null
+  // The sample's age and streak, drawn beside the same table the Queues page shows: a stale
+  // sample would otherwise look like a current one on both screens.
+  queueSample: QueueSample
 }
 
 export function queueRows(depths: QueueDepth[] | null, nowMilliseconds: number): QueueRow[] {
@@ -193,6 +196,7 @@ export function buildOverview(report: HealthReport, nowMilliseconds: number): Ov
     },
     queues: queueRows(report.queues.depths, nowMilliseconds),
     queueError: queueError(report.queues),
+    queueSample: queueSample(report.queues, nowMilliseconds),
   }
 }
 

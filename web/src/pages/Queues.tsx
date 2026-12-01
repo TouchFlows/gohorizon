@@ -1,6 +1,7 @@
 import type { Capabilities, HealthReport } from '../api'
 import { queueError, queueRows, queueSample } from '../view'
 import QueueTable from '../components/QueueTable'
+import QueueSampleLine from '../components/QueueSampleLine'
 import DescriptorFacts from '../components/DescriptorFacts'
 
 // capabilities gates nothing here: the card is drawn because the service withholds inspection
@@ -24,11 +25,7 @@ export default function Queues({
         <p className="muted">Inspected through the {report.queues.connection} connection.</p>
       )}
       {error !== null && <p className="banner">Queue inspection failed: {error}</p>}
-      <p className={sample.stale || sample.failing ? 'banner' : 'muted'}>
-        {sample.line}
-        {sample.stale && ' The sampling loop has gone quiet, so every depth below may be out of date.'}
-        {sample.failing && ' Inspection has failed repeatedly, so the counts are the ones the reason replaced.'}
-      </p>
+      <QueueSampleLine sample={sample} />
       <section className="panel">
         <QueueTable rows={rows} />
       </section>

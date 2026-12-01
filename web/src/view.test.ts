@@ -270,6 +270,27 @@ describe('buildOverview', () => {
     expect(model.telemetryFailure).toBe('redis is down')
   })
 
+  it('carries the queue sample, so a stale one is not drawn as current', () => {
+    const now = 1_763_000_000_000
+    const model = buildOverview(
+      report({
+        queues: {
+          connection: 'redis',
+          sampled_at: Math.floor(now / 1000) - 400,
+          failed_samples: 1,
+          depths: [],
+        },
+      }),
+      now,
+    )
+
+    expect(model.queueSample).toEqual({
+      line: 'Depths sampled 6m ago. 1 inspection since then has failed.',
+      stale: true,
+      failing: false,
+    })
+  })
+
   it('surfaces a failed inspection instead of an empty queue list that looks healthy', () => {
     const model = buildOverview(
       report({ queues: { error: 'goHorizon:inspect failed', depths: null } }),
