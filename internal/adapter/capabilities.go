@@ -108,7 +108,7 @@ func (c Capabilities) Supported() bool { return c.Schema == SchemaVersion }
 // can be used, and the caller decides whether it can (Supported).
 func (c Capabilities) Reason(err error) string {
 	if err != nil {
-		return err.Error()
+		return clipReason(err.Error())
 	}
 	return fmt.Sprintf("the application reports capabilities schema %d; this GoHorizon understands schema %d",
 		c.Schema, SchemaVersion)
@@ -213,6 +213,26 @@ func summarise(s string) string {
 		s = s[:200] + "…"
 	}
 	return s
+}
+
+// reasonLimit bounds the sentence this service publishes for an answer it cannot use. That
+// sentence is forwarded everywhere the descriptor is read — the endpoint, the health report, a
+// refused action and the audit — so an application that failed with a whole stack trace must not
+// be reprinted whole on every screen. summarise already bounds a command's own output; this
+// bounds the reason itself, because the error the caller holds may have been wrapped, or produced
+// by something other than a command, and what is published here is this service's promise rather
+// than the application's own text (docs/adr/0014).
+const reasonLimit = 300
+
+// clipReason cuts s to reasonLimit runes and marks the cut, so a truncated reason reads as
+// truncated instead of as the whole of what the application said. Runes rather than bytes: a
+// reason that ends mid-character is a broken payload for every client that prints it.
+func clipReason(s string) string {
+	runes := []rune(s)
+	if len(runes) <= reasonLimit {
+		return s
+	}
+	return string(runes[:reasonLimit]) + "…"
 }
 
 // Check compares the capabilities the application reports with the configured worker

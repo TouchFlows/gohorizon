@@ -159,6 +159,38 @@ func TestCapabilitiesPublishesWhenTheDeploymentWentReadOnly(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesClipsTheReasonItRepublishes is the document's side of the same bound: the
+// reason a read failed is forwarded to every screen and to a refused action, so a noisy failure
+// is cut rather than reprinted whole, and the operations withheld for it carry that same clipped
+// sentence instead of a second, longer copy (docs/adr/0014).
+func TestCapabilitiesClipsTheReasonItRepublishes(t *testing.T) {
+	noisy := "gohorizon/laravel adapter is unavailable: exit status 1: " +
+		strings.Repeat("PHP Fatal error: something went wrong in the application. ", 40) +
+		"the end of the trace"
+	answer := readCapabilities(t, &stubProvider{capsErr: errors.New(noisy)})
+
+	if answer.Available {
+		t.Fatal("available = true for a read that failed")
+	}
+	if !strings.HasSuffix(answer.Error, "…") {
+		t.Errorf("error = %q, want a reason that reads as clipped", answer.Error)
+	}
+	if len(answer.Error) >= len(noisy) {
+		t.Errorf("error is %d bytes for a %d-byte failure, want it clipped", len(answer.Error), len(noisy))
+	}
+	if strings.Contains(answer.Error, "the end of the trace") {
+		t.Errorf("error = %q, want the tail of a long failure left out", answer.Error)
+	}
+	if len(answer.OperationReasons) == 0 {
+		t.Fatal("no operation reasons, want every withheld operation to say why")
+	}
+	for operation, reason := range answer.OperationReasons {
+		if reason != answer.Error {
+			t.Errorf("operation_reasons[%q] = %q, want the clipped reason the document publishes", operation, reason)
+		}
+	}
+}
+
 // TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection is the descriptor carrying the two
 // facts health already publishes: when the loop last got an answer, and what that answer
 // contradicts in the running configuration. The dashboard gates its controls on this document,

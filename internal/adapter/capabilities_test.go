@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gohorizon/gohorizon/internal/config"
 )
@@ -121,6 +122,45 @@ func TestProbeReportsAnUnavailableAdapter(t *testing.T) {
 			t.Fatalf("error = %v, want errUnavailable", err)
 		}
 	})
+}
+
+// TestReasonClipsANoisyFailure is the bound on what an unusable answer publishes. The reason is
+// reprinted by the endpoint, the health report and every refused action, so a command that
+// failed noisily must not land whole there; a reason that fits is published untouched, because
+// the bound is there for the pathological failure, not to change the ordinary one
+// (docs/adr/0014).
+func TestReasonClipsANoisyFailure(t *testing.T) {
+	noisy := strings.Repeat("PHP Fatal error: something went wrong.\n", 40) + "the end of the trace"
+	got := Capabilities{}.Reason(errors.New(noisy))
+
+	if want := string([]rune(noisy)[:reasonLimit]) + "…"; got != want {
+		t.Errorf("reason = %q, want the first %d runes and an ellipsis", got, reasonLimit)
+	}
+	if strings.Contains(got, "the end of the trace") {
+		t.Errorf("reason = %q, want the tail of a long failure left out", got)
+	}
+
+	// The cut is at a character boundary: a reason that ends mid-rune is a broken payload for
+	// every client that prints it.
+	wide := strings.Repeat("é", reasonLimit+10)
+	clipped := Capabilities{}.Reason(errors.New(wide))
+	if !utf8.ValidString(clipped) {
+		t.Errorf("reason = %q, want valid UTF-8 after the cut", clipped)
+	}
+	if runes := []rune(clipped); len(runes) != reasonLimit+1 || runes[reasonLimit] != '…' {
+		t.Errorf("clipped reason = %d runes, want %d and an ellipsis", len(runes), reasonLimit+1)
+	}
+
+	// A short failure and a schema mismatch are published as they are: the bound must not
+	// rewrite the sentence an operator acts on.
+	short := "gohorizon/laravel adapter is unavailable: exit status 1: Could not open input file: artisan"
+	if got := (Capabilities{}).Reason(errors.New(short)); got != short {
+		t.Errorf("reason = %q, want the failure unchanged", got)
+	}
+	unsupported := Capabilities{Schema: SchemaVersion + 1}.Reason(nil)
+	if !strings.Contains(unsupported, "schema 2") || !strings.HasSuffix(unsupported, "schema 1") {
+		t.Errorf("reason = %q, want the two schema numbers unchanged", unsupported)
+	}
 }
 
 func checkApp(timeout int) *config.Application {
