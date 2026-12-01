@@ -60,6 +60,13 @@ const (
 	// read, which is the same reason the dashboard keeps the last descriptor it was given
 	// (docs/adr/0014).
 	probeFailureThreshold = 2
+
+	// queueFailureThreshold is how many consecutive failed queue samples replace the last good
+	// sample with the failure. One is a blip — the inspection command runs PHP on the
+	// application's host, so a busy machine can time it out — and blanking every depth for an
+	// interval over that is worse than waiting for the next sample, which is the same rule the
+	// descriptor's re-read already follows (probeFailureThreshold, docs/adr/0014).
+	queueFailureThreshold = 2
 )
 
 // ErrLocked is returned when another instance owns the supervisor lock. Startup
@@ -169,6 +176,10 @@ type Service struct {
 	lockHeld   bool
 	lockErr    string
 	queueDepth health.Queues
+	// queueFailures counts the failed samples since the last one that answered, so a single
+	// blip cannot blank the queue screen while it is still the only evidence that the loop is
+	// running. Written under mu with the sample it belongs to.
+	queueFailures int
 }
 
 func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, error) {
@@ -772,7 +783,7 @@ func (s *Service) sampleQueues(ctx context.Context) {
 
 	inspection, err := s.inspector.Queues(ctx, s.cfg.Application().RedisConnection, s.queues)
 	if err != nil {
-		s.publishQueueError(err, "queue depth unavailable; the application's inspection command failed")
+		s.noteSampleFailure(err, "queue depth unavailable; the application's inspection command failed")
 		return
 	}
 
@@ -796,7 +807,15 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	}
 	s.mu.Lock()
 	recovered := s.queueDepth.Error != ""
-	s.queueDepth = health.Queues{Connection: inspection.Connection, Depths: depths}
+	s.queueFailures = 0
+	s.queueDepth = health.Queues{
+		Connection: inspection.Connection,
+		Depths:     depths,
+		// The instant the counts were read is part of the sample: without it a loop that
+		// stopped publishes its last observation as if it were current, and the depth a
+		// stalled queue is judged by is exactly the one nobody can date (docs/adr/0014).
+		SampledAt: unixSeconds(time.Now()),
+	}
 	s.mu.Unlock()
 	if recovered {
 		s.log.Info("queue depth inspection recovered")
@@ -817,13 +836,52 @@ func (s *Service) inspectRefusal() string {
 // loop runs every few seconds, so an unchanged reason is not news. The reason is kept bounded
 // because health publishes it, and an artisan failure that arrives with a whole command's output
 // behind it must not be reprinted whole on the queue screen (see errtext).
+//
+// A withheld read is a fact about the deployment rather than a blip — the descriptor already says
+// not to run the command — so it is published at once, and it clears the sample as well as the
+// streak.
 func (s *Service) publishQueueError(err error, message string) {
 	reason := errtext.Clip(err.Error())
 	s.mu.Lock()
 	changed := s.queueDepth.Error != reason
+	s.queueFailures = 0
 	s.queueDepth = health.Queues{Error: reason}
 	s.mu.Unlock()
 	if changed {
+		s.log.Warn(message, "error", err)
+	}
+}
+
+// noteSampleFailure records a failed inspection. One failure keeps the last sample and its
+// instant, with the failure counted beside it: the depth the operator was looking at a moment ago
+// is still the best answer the deployment has, and replacing it with a blank screen over one
+// interval is worse than saying it is one sample old (docs/adr/0014 has the same rule for the
+// descriptor). queueFailureThreshold consecutive failures publish the reason and drop the sample,
+// because a depth nobody can refresh is not a current answer — and keeping its age next to the
+// failure would invite exactly the reading the field exists to prevent.
+func (s *Service) noteSampleFailure(err error, message string) {
+	reason := errtext.Clip(err.Error())
+	s.mu.Lock()
+	s.queueFailures++
+	failures := s.queueFailures
+	// Only a sample that answered is worth protecting, and only until the run is confirmed: a
+	// service that has never sampled publishes its first failure immediately, exactly as the
+	// launch read does.
+	keep := s.queueDepth.Error == "" && s.queueDepth.SampledAt != 0 && failures < queueFailureThreshold
+	published := false
+	if keep {
+		s.queueDepth.FailedSamples = failures
+	} else {
+		published = s.queueDepth.Error != reason
+		s.queueDepth = health.Queues{Error: reason, FailedSamples: failures}
+	}
+	s.mu.Unlock()
+	if keep {
+		s.log.Warn("queue depth sample failed; keeping the last one",
+			"failures", failures, "threshold", queueFailureThreshold, "error", err)
+		return
+	}
+	if published {
 		s.log.Warn(message, "error", err)
 	}
 }

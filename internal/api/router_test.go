@@ -289,6 +289,11 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 		Status: "ok",
 		Queues: health.Queues{
 			Connection: "redis",
+			// A kept sample with one failed attempt behind it: the counts, the instant they were
+			// taken and the streak all travel, so a client can say how old the answer is without
+			// asking health twice.
+			SampledAt:     1763600060,
+			FailedSamples: 1,
 			Depths: []health.QueueDepth{
 				{Queue: "default", Pending: &pending, Reserved: &reserved, Delayed: &delayed, OldestPendingAt: &oldest},
 				{Queue: "sync-only", OldestPendingError: "RedisException"},
@@ -302,9 +307,11 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 
 	var payload struct {
 		Queues struct {
-			Connection string `json:"connection"`
-			Error      string `json:"error"`
-			Depths     []struct {
+			Connection    string `json:"connection"`
+			Error         string `json:"error"`
+			SampledAt     int64  `json:"sampled_at"`
+			FailedSamples int    `json:"failed_samples"`
+			Depths        []struct {
 				Queue              string `json:"queue"`
 				Pending            *int   `json:"pending"`
 				Reserved           *int   `json:"reserved"`
@@ -319,6 +326,9 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 	}
 	if payload.Queues.Connection != "redis" || payload.Queues.Error != "" {
 		t.Errorf("queues = %+v, want the inspection's connection and no error", payload.Queues)
+	}
+	if payload.Queues.SampledAt != 1763600060 || payload.Queues.FailedSamples != 1 {
+		t.Errorf("queues = %+v, want the sample's instant and the streak beside it", payload.Queues)
 	}
 	if len(payload.Queues.Depths) != 2 {
 		t.Fatalf("depths = %+v, want both queues", payload.Queues.Depths)

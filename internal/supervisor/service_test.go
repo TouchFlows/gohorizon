@@ -836,6 +836,78 @@ func TestHealthReportsQueueDepthFromTheAdapter(t *testing.T) {
 	}
 }
 
+// TestABlipKeepsTheQueueSampleAndAStreakReplacesIt is the queue report's freshness rule: one failed
+// inspection is a blip, so the last depths and the instant they were taken survive it with the
+// failure counted beside them; a second consecutive failure publishes the reason and drops the
+// sample, and the next sample that answers clears both. Without the kept instant a stopped loop
+// publishes its last observation as if it were current, and without the debounce one slow artisan
+// call blanks every queue (docs/adr/0014).
+func TestABlipKeepsTheQueueSampleAndAStreakReplacesIt(t *testing.T) {
+	pending := 7
+	inspector := &stubInspector{inspection: adapter.Inspection{
+		Connection: "redis",
+		Queues:     []adapter.QueueDepth{{Queue: "default", Pending: &pending}},
+	}}
+	service := queueTestService(t, inspector)
+
+	service.sampleQueues(context.Background())
+
+	first := service.Report().Queues
+	if first.SampledAt == 0 || len(first.Depths) != 1 || first.Error != "" {
+		t.Fatalf("queues = %+v, want the sample it just took", first)
+	}
+	if first.FailedSamples != 0 {
+		t.Errorf("failed_samples = %d, want none on a sample that answered", first.FailedSamples)
+	}
+
+	// One failed sample keeps the last answer, dated as the last answer.
+	inspector.err = errors.New("gohorizon:inspect timed out")
+	service.sampleQueues(context.Background())
+
+	blip := service.Report().Queues
+	if blip.Error != "" {
+		t.Errorf("queues.error = %q, want a single blip kept out of the body", blip.Error)
+	}
+	if blip.SampledAt != first.SampledAt {
+		t.Errorf("sampled_at = %d, want the kept sample's instant %d", blip.SampledAt, first.SampledAt)
+	}
+	if blip.FailedSamples != 1 {
+		t.Errorf("failed_samples = %d, want the streak against the kept sample", blip.FailedSamples)
+	}
+	if len(blip.Depths) != 1 || blip.Depths[0].Pending == nil || *blip.Depths[0].Pending != pending {
+		t.Errorf("depths = %+v, want the kept counts", blip.Depths)
+	}
+	// The blip is body-only: the pool is still supervised, so the status is untouched.
+	if status := service.Report().Status; status != "ok" {
+		t.Errorf("status = %q, want ok while one sample is failing", status)
+	}
+
+	// A second consecutive failure is a deployment that cannot read its queues: the reason
+	// replaces the counts and the sample carries no instant, since 0 is what says "nothing here
+	// was read".
+	service.sampleQueues(context.Background())
+
+	failed := service.Report().Queues
+	if failed.Error == "" || len(failed.Depths) != 0 || failed.SampledAt != 0 {
+		t.Errorf("queues = %+v, want the reason without a sample", failed)
+	}
+	if failed.FailedSamples != 2 {
+		t.Errorf("failed_samples = %d, want the confirmed streak", failed.FailedSamples)
+	}
+
+	// The next sample that answers clears the reason and the streak, and dates itself.
+	inspector.err = nil
+	service.sampleQueues(context.Background())
+
+	recovered := service.Report().Queues
+	if recovered.Error != "" || recovered.FailedSamples != 0 || len(recovered.Depths) != 1 {
+		t.Errorf("queues = %+v, want the recovered sample", recovered)
+	}
+	if recovered.SampledAt == 0 || recovered.SampledAt < first.SampledAt {
+		t.Errorf("sampled_at = %d, want the instant of the new sample", recovered.SampledAt)
+	}
+}
+
 // TestQueueDepthBoundsTheOldestPendingError covers the third error string health publishes: the
 // age a queue could not report comes straight from the application's inspect payload, so it is
 // clipped where it is copied into the report instead of being forwarded unbounded.

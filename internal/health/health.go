@@ -85,9 +85,21 @@ type Telemetry struct {
 //
 // A count the driver cannot report is null rather than zero.
 type Queues struct {
-	Connection string       `json:"connection,omitempty"`
-	Error      string       `json:"error,omitempty"`
-	Depths     []QueueDepth `json:"depths"`
+	Connection string `json:"connection,omitempty"`
+	Error      string `json:"error,omitempty"`
+	// SampledAt is when the depths below were read, in unix seconds, 0 when nothing has been
+	// sampled. Counts are observations, and an observation needs an age: a sampling loop that
+	// stopped would otherwise publish its last sample forever with nothing to tell it from a
+	// current one, which is the failure Capabilities.LastReadAt exists to expose too
+	// (docs/adr/0014). It dates the sample that answered, so a sample kept through a blip keeps
+	// its instant rather than being redated as if it had just been read.
+	SampledAt int64 `json:"sampled_at,omitempty"`
+	// FailedSamples counts the consecutive samples that could not answer since the last one
+	// that did, against whatever object this is: the depths kept through a blip, or the reason
+	// that replaced them once the run is long enough to publish. Any sample that answers resets
+	// it, so a single failure is visible without taking the queue screen down with it.
+	FailedSamples int          `json:"failed_samples"`
+	Depths        []QueueDepth `json:"depths"`
 }
 
 type QueueDepth struct {

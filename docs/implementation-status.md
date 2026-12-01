@@ -42,7 +42,13 @@ Milestones 1 and 2 are implemented, and Milestone 3 is in progress — authentic
   `oldest_pending_error` when the driver could not answer that. Counts a driver cannot
   report are `null`, and a missing package or failing command only fills in
   `queues.error` — the status stays `ok`, so a health check cannot restart healthy
-  workers over a failed inspection.
+  workers over a failed inspection. The counts are a dated sample: `sampled_at` is when
+  they were read, so a sampling loop that stopped is visible instead of publishing its
+  last observation as if it were current, and `failed_samples` counts the consecutive
+  samples that could not answer. One failure is a blip and keeps the last sample with
+  its instant; a second publishes the reason and drops the counts, because a depth
+  nobody can refresh is not a current answer (docs/adr/0014 has the same rule for the
+  descriptor).
 - Failed jobs: `php artisan gohorizon:failed:list --json` reads the application's own
   failed store through its configured failer, and `GET /api/v1/failed` pages it newest first,
   so the screen and the retry/delete actions name the same records (docs/adr/0013). A database
