@@ -61,9 +61,22 @@ type CapabilityRead struct {
 }
 
 type Lock struct {
-	Held      bool   `json:"held"`
-	Degraded  bool   `json:"degraded"`
-	LastError string `json:"last_error,omitempty"`
+	Held     bool `json:"held"`
+	Degraded bool `json:"degraded"`
+	// LastConfirmedAt is when this instance last acquired the ownership lock or had a renewal
+	// confirmed, in unix seconds, 0 when it never has. A lock that cannot be confirmed is not
+	// lost yet: the fence waits one TTL plus slack, and stopping the workers is what the
+	// allowance is for. The age of this instant is that window, which is the only part of a
+	// lock loss an operator can act in (docs/adr/0004).
+	LastConfirmedAt int64 `json:"last_confirmed_at,omitempty"`
+	// UnconfirmedRenewals counts the consecutive renewals that did not confirm ownership since
+	// the last one that did. One is a Redis hiccup the next renewal usually clears; two is an
+	// ownership this instance can no longer prove, with the fence allowance left to run. It is
+	// the streak rather than a hold time that is alertable here, because the state ends — by
+	// confirmation or by the instance stopping its workers and exiting — before any hold a rule
+	// would use could elapse.
+	UnconfirmedRenewals int    `json:"unconfirmed_renewals"`
+	LastError           string `json:"last_error,omitempty"`
 }
 
 // Telemetry is the ingestion path: counters since start plus whether it is failing

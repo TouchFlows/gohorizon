@@ -113,17 +113,35 @@ groups:
   # the crash-looping gauge says a slot is being replaced without ever doing work.
   - name: gohorizon-pool
     rules:
-      # The one state this service already calls degraded. A scraper that gets an answer with a
-      # zero here is talking to an instance that supervises nothing: it lost the lock and is
-      # draining, or it never acquired it and is still up for some reason. A minute of hold keeps
-      # a single renewal miss (which is an outage, not a loss) out of it.
+      # The lock rules have no hold, deliberately: a hold is longer than the state. A lost lock
+      # stops the workers through the normal graceful path and then exits, and an unconfirmed one
+      # fences after 45s, so `for: 1m` (or any hold near it) is a rule that cannot fire. What a
+      # hold would buy is bought by the state instead: the timestamp is 0 until this instance has
+      # owned the pool once (so a scrape in the startup window, where the HTTP server and the
+      # acquisition start together, is not a loss), and the streak needs two renewals.
+      #
+      # The one lock state with a window to act in: two consecutive renewals that did not confirm
+      # ownership (they run every 10s), which is Redis that cannot be reached rather than a blip
+      # the next renewal clears. The fence stops the workers at 45s unconfirmed, so this fires
+      # with about half a minute to spare -- the alert that is actually catchable, and the reason
+      # the streak is exported at all.
+      - alert: GoHorizonSupervisorLockUnconfirmed
+        expr: gohorizon_lock_unconfirmed_renewals >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "The supervisor lock has not been confirmed for two renewals, so this instance cannot prove it still owns the pool and will stop its workers when the allowance runs out."
+          runbook: "docs/runbook.md#gohorizonsupervisorlockunconfirmed"
+
+      # The one state this service already calls degraded: an instance that answered before and
+      # now does not hold the pool, so it is draining (`LockLost` is stamped at the fence). The
+      # timestamp guard keeps the startup window, before the first acquisition, out of it.
       - alert: GoHorizonSupervisorLockLost
-        expr: gohorizon_lock_held == 0
-        for: 1m
+        expr: gohorizon_lock_held == 0 and gohorizon_lock_last_confirmed_timestamp_seconds > 0
         labels:
           severity: critical
         annotations:
-          summary: "This instance answers but does not hold the supervisor lock, so it supervises no workers and the pool may have no owner."
+          summary: "This instance has stopped owning the supervisor lock, so it is draining its workers and the pool belongs to another instance or to nobody."
           runbook: "docs/runbook.md#gohorizonsupervisorlocklost"
 
       # A count compared to a number: the running gauge has no sample for a state nobody is in,

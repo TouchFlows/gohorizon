@@ -51,6 +51,10 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
 		"# TYPE gohorizon_lock_held gauge\ngohorizon_lock_held 1\n",
+		// The lock's freshness, not only its held state: the two numbers an alert on a lock
+		// loss is written against, because the loss itself ends in seconds.
+		"# TYPE gohorizon_lock_last_confirmed_timestamp_seconds gauge\ngohorizon_lock_last_confirmed_timestamp_seconds 0\n",
+		"# TYPE gohorizon_lock_unconfirmed_renewals gauge\ngohorizon_lock_unconfirmed_renewals 0\n",
 		"# TYPE gohorizon_capabilities_available gauge\ngohorizon_capabilities_available 1\n",
 		"# TYPE gohorizon_capabilities_failed_reads gauge\ngohorizon_capabilities_failed_reads 0\n",
 		"# TYPE gohorizon_capabilities_contradiction gauge\ngohorizon_capabilities_contradiction 0\n",
@@ -252,6 +256,30 @@ func TestMetricsExpositionReportsALostLock(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "gohorizon_lock_held 0\n") {
 		t.Errorf("body = %s, want a zero lock gauge", recorder.Body.String())
+	}
+}
+
+// TestMetricsExpositionDatesTheLastProvenOwnership is the half the held gauge cannot carry: the
+// loss ends with the instance draining and exiting, so the age of the last confirmation and the
+// streak of renewals since it are what a rule can actually see.
+func TestMetricsExpositionDatesTheLastProvenOwnership(t *testing.T) {
+	provider := &stubProvider{report: health.Report{Lock: health.Lock{
+		Degraded:            true,
+		LastConfirmedAt:     1763600000,
+		UnconfirmedRenewals: 2,
+		LastError:           "redis: i/o timeout",
+	}}}
+
+	body := get(t, provider, "/metrics").Body.String()
+
+	for _, want := range []string{
+		"\ngohorizon_lock_held 0\n",
+		"\ngohorizon_lock_last_confirmed_timestamp_seconds 1763600000\n",
+		"\ngohorizon_lock_unconfirmed_renewals 2\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
+		}
 	}
 }
 

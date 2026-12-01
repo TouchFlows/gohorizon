@@ -976,6 +976,64 @@ func TestWorkerExitReasonIsBounded(t *testing.T) {
 	}
 }
 
+// TestLockPublishesItsConfirmationAgeAndStreak covers the two numbers an alert on a lock loss is
+// written against. A lock loss is shorter than any hold a rule would use — the instance drains and
+// exits, or fences at the allowance — so the age of the last confirmation and the streak of
+// renewals since it are what is published; a single failed renewal must not move the instant,
+// because its age is the window the fence allowance measures (docs/adr/0004).
+func TestLockPublishesItsConfirmationAgeAndStreak(t *testing.T) {
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+	}
+
+	service.confirmLock()
+
+	owned := service.Report().Lock
+	if !owned.Held || owned.Degraded || owned.LastError != "" {
+		t.Errorf("lock = %+v, want an owned lock with no error", owned)
+	}
+	if owned.LastConfirmedAt == 0 {
+		t.Error("last_confirmed_at = 0, want the instant ownership was proven")
+	}
+	if owned.UnconfirmedRenewals != 0 {
+		t.Errorf("unconfirmed_renewals = %d, want none while renewals confirm", owned.UnconfirmedRenewals)
+	}
+
+	service.noteUnconfirmedLock(errors.New("redis: i/o timeout"))
+
+	blip := service.Report().Lock
+	if blip.Held || blip.LastError != "redis: i/o timeout" {
+		t.Errorf("lock = %+v, want the unconfirmed renewal published", blip)
+	}
+	if blip.UnconfirmedRenewals != 1 {
+		t.Errorf("unconfirmed_renewals = %d, want one", blip.UnconfirmedRenewals)
+	}
+	// The instant is not re-stamped by a failure: its age is how long ago ownership was proven,
+	// which is what says how much of the fence allowance is left.
+	if blip.LastConfirmedAt != owned.LastConfirmedAt {
+		t.Errorf("last_confirmed_at = %d, want the confirmation's %d kept through the failure", blip.LastConfirmedAt, owned.LastConfirmedAt)
+	}
+
+	service.noteUnconfirmedLock(errors.New("redis: i/o timeout"))
+	if streak := service.Report().Lock.UnconfirmedRenewals; streak != 2 {
+		t.Errorf("unconfirmed_renewals = %d, want the second failure counted", streak)
+	}
+
+	// One answer clears the streak and dates the proof again, so a repaired Redis needs no
+	// restart to clear the alert.
+	service.confirmLock()
+	recovered := service.Report().Lock
+	if !recovered.Held || recovered.UnconfirmedRenewals != 0 || recovered.LastError != "" {
+		t.Errorf("lock = %+v, want the streak cleared by a confirmation", recovered)
+	}
+	if recovered.LastConfirmedAt < owned.LastConfirmedAt {
+		t.Errorf("last_confirmed_at = %d, want it no older than %d", recovered.LastConfirmedAt, owned.LastConfirmedAt)
+	}
+}
+
 func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	inspector := &stubInspector{err: errors.New("gohorizon:inspect produced no output")}
 	service := queueTestService(t, inspector)

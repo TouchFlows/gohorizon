@@ -15,6 +15,11 @@
 #
 # The promtool version is pinned in CI, so an expression that only a newer Prometheus accepts
 # fails the build rather than an operator's rule load.
+#
+# `x` counts repeats AFTER the first sample, not samples: `0x1` is two zeros, and `0x2 1x2 0x20`
+# is three zeros, three ones, then twenty-one zeros. An off-by-one here does not fail to parse; it
+# silently shifts every series a minute later, so a case that should fire reads as one that must
+# not. Read every `values` below with that in mind before changing one.
 rule_files:
   - gohorizon.rules.yml
 
@@ -265,13 +270,16 @@ tests:
               summary: "The oldest waiting job in a queue has been waiting more than 15 minutes, which a small depth can hide."
               runbook: "docs/runbook.md#gohorizonqueuebacklogstale"
 
-  # The lock is held at first and lost at the third minute. The alert is pending from that
-  # evaluation, not firing: one minute of hold means an instance that lost and regained the lock
-  # between two scrapes never pages anyone, and the lost state itself is confirmed at 5m.
+  # A lost lock fires on the scrape that sees it, with no hold: the instance drains in seconds and
+  # then exits, so a hold would outlive the state it describes. The confirmation timestamp is what
+  # separates this from the startup window, where the HTTP server is already listening and the
+  # acquisition is still in flight.
   - interval: 1m
     input_series:
       - series: gohorizon_lock_held
-        values: "1x3 0x25"
+        values: "0x1 1x1 0x24"
+      - series: gohorizon_lock_last_confirmed_timestamp_seconds
+        values: "0x1 1x25"
     alert_rule_test:
       - eval_time: 2m
         alertname: GoHorizonSupervisorLockLost
@@ -285,8 +293,64 @@ tests:
           - exp_labels:
               severity: critical
             exp_annotations:
-              summary: "This instance answers but does not hold the supervisor lock, so it supervises no workers and the pool may have no owner."
+              summary: "This instance has stopped owning the supervisor lock, so it is draining its workers and the pool belongs to another instance or to nobody."
               runbook: "docs/runbook.md#gohorizonsupervisorlocklost"
+
+  # Before the first acquisition the lock gauge is 0 as well, and that is not a loss: the
+  # confirmation timestamp is 0 until this instance has owned the pool once, so the startup window
+  # never pages. Without that guard this case would fire on every launch.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_lock_held
+        values: "0x20"
+      - series: gohorizon_lock_last_confirmed_timestamp_seconds
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonSupervisorLockLost
+        exp_alerts: []
+
+  # One failed renewal is the hiccup the next one usually clears: the streak is the debounce, so a
+  # single unconfirmed renewal never pages however long the state lasts.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_lock_unconfirmed_renewals
+        values: "0x3 1x25"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonSupervisorLockUnconfirmed
+        exp_alerts: []
+
+  # Two consecutive unconfirmed renewals fire at once, because the state they describe has an end:
+  # the fence stops the workers at 45s unconfirmed, so waiting out a hold would mean reporting it
+  # after the instance had already stopped its workers and exited.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_lock_unconfirmed_renewals
+        values: "0x1 1x2 2x25"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: GoHorizonSupervisorLockUnconfirmed
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonSupervisorLockUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The supervisor lock has not been confirmed for two renewals, so this instance cannot prove it still owns the pool and will stop its workers when the allowance runs out."
+              runbook: "docs/runbook.md#gohorizonsupervisorlockunconfirmed"
+
+  # A lock that keeps being confirmed is never unconfirmed, and its streak going back to 0 clears
+  # whatever an earlier run of failures had raised.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_lock_unconfirmed_renewals
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonSupervisorLockUnconfirmed
+        exp_alerts: []
 
   # A pool configured for two workers and running one: the shortfall is pending from the third
   # minute and fires once five minutes of it have passed, so a recycle that takes a moment to

@@ -172,10 +172,16 @@ type Service struct {
 	// warning about a state, not a record an operator can select on (docs/adr/0014).
 	auditor *audit.Logger
 
-	mu         sync.Mutex
-	lockHeld   bool
-	lockErr    string
-	queueDepth health.Queues
+	mu       sync.Mutex
+	lockHeld bool
+	lockErr  string
+	// lockConfirmed is when ownership was last acquired or a renewal confirmed, and
+	// lockUnconfirmed the renewals since then that could not. A lost lock is a fact about
+	// ownership; an unconfirmed renewal is the window before the fence, which is the only part
+	// of it an operator can act in (docs/adr/0004).
+	lockConfirmed   time.Time
+	lockUnconfirmed int
+	queueDepth      health.Queues
 	// queueFailures counts the failed samples since the last one that answered, so a single
 	// blip cannot blank the queue screen while it is still the only evidence that the loop is
 	// running. Written under mu with the sample it belongs to.
@@ -927,7 +933,7 @@ func (s *Service) Run(ctx context.Context) error {
 		return fmt.Errorf("%w (owner %q)", ErrLocked, holder)
 	}
 	acquiredAt := time.Now()
-	s.setLock(true, "")
+	s.confirmLock()
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), lockTimeout)
 		defer cancel()
@@ -1067,7 +1073,7 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 					return
 				}
 				s.log.Warn("supervisor lock renewal failed; supervision continues, telemetry is degraded", "error", err)
-				s.setLock(false, err.Error())
+				s.noteUnconfirmedLock(err)
 			case !held:
 				reason := errLockKeyGone
 				if holder != "" {
@@ -1077,7 +1083,7 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 				return
 			default:
 				confirmedAt = now
-				s.setLock(true, "")
+				s.confirmLock()
 			}
 		}
 	}
@@ -1112,6 +1118,30 @@ func (s *Service) setLock(held bool, lastErr string) {
 	s.lockErr = errtext.Clip(lastErr)
 }
 
+// confirmLock records that this instance owns the pool: the acquisition, or a renewal Redis
+// answered. It stamps the instant so the age of the last proof is published, and clears the
+// streak, because one answer is what makes every failed renewal before it history.
+func (s *Service) confirmLock() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockHeld = true
+	s.lockErr = ""
+	s.lockConfirmed = time.Now()
+	s.lockUnconfirmed = 0
+}
+
+// noteUnconfirmedLock records a renewal that did not confirm ownership. It is not a loss yet —
+// the fence stops the workers only once the allowance has run out — so the confirmation instant
+// stays where it was: its age is what measures the window left, and re-stamping it here would
+// make a lock that has not been confirmed for a minute look a second old.
+func (s *Service) noteUnconfirmedLock(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockHeld = false
+	s.lockErr = errtext.Clip(err.Error())
+	s.lockUnconfirmed++
+}
+
 // unservedQueues returns the queues that get no worker slot. A manager assigns
 // queues[slot % len(queues)], so slots 0..workers-1 cover the first workers queues and the
 // rest are only reached once the pool is at least as long as the list.
@@ -1144,6 +1174,7 @@ func warnIfShortPool(log *slog.Logger, sup *config.Supervisor) {
 func (s *Service) Report() health.Report {
 	s.mu.Lock()
 	held, lockErr := s.lockHeld, s.lockErr
+	confirmed, unconfirmed := s.lockConfirmed, s.lockUnconfirmed
 	queues := s.queueDepth
 	s.mu.Unlock()
 
@@ -1162,8 +1193,14 @@ func (s *Service) Report() health.Report {
 		Status:        "ok",
 		Version:       version.Version,
 		UptimeSeconds: int64(time.Since(s.started).Seconds()),
-		Lock:          health.Lock{Held: held, Degraded: lockErr != "", LastError: lockErr},
-		Queues:        queues,
+		Lock: health.Lock{
+			Held:                held,
+			Degraded:            lockErr != "",
+			LastConfirmedAt:     unixSeconds(confirmed),
+			UnconfirmedRenewals: unconfirmed,
+			LastError:           lockErr,
+		},
+		Queues: queues,
 		Capabilities: health.Capabilities{
 			Available:     capsErr == nil && caps.Supported(),
 			Schema:        caps.Schema,

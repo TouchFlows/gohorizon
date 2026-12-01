@@ -120,6 +120,14 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 	runbook := readRunbook(t)
 	sections := runbookSections(runbook)
 
+	// The two rules whose state is shorter than a hold: an instance that lost the lock drains and
+	// exits, and one that cannot confirm it stops its workers at the fence allowance. See the check
+	// below for what replaces the hold.
+	noHold := map[string]bool{
+		"GoHorizonSupervisorLockLost":        true,
+		"GoHorizonSupervisorLockUnconfirmed": true,
+	}
+
 	want := map[string]bool{
 		"GoHorizonCapabilitiesReadOnly":        false,
 		"GoHorizonCapabilitiesReadsFailing":    false,
@@ -129,6 +137,7 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		"GoHorizonQueuesLoopStale":             false,
 		"GoHorizonQueuesSamplesFailing":        false,
 		"GoHorizonQueueBacklogStale":           false,
+		"GoHorizonSupervisorLockUnconfirmed":   false,
 		"GoHorizonSupervisorLockLost":          false,
 		"GoHorizonPoolBelowDesired":            false,
 		"GoHorizonWorkersCrashLooping":         false,
@@ -144,7 +153,16 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		}
 		want[rule.Alert] = true
 
-		if hold, err := time.ParseDuration(rule.For); err != nil || hold < time.Minute {
+		// A minute of hold is what keeps a single slow read out of an alert. The lock is the one
+		// exception and it is stated rather than implied: the state it describes ends by itself,
+		// so a hold would outlive it and the rule could never fire. Its debounce is in the state
+		// instead -- a confirmation before the loss can fire, two renewals before the streak can
+		// -- and each is pinned by a promtool case of its own.
+		if hold, err := time.ParseDuration(rule.For); noHold[rule.Alert] {
+			if rule.For != "" {
+				t.Errorf("%s: for = %q, want none: the state lasts seconds, so a hold would outlive it", rule.Alert, rule.For)
+			}
+		} else if err != nil || hold < time.Minute {
 			t.Errorf("%s: for = %q, want at least a minute so a single slow read cannot fire it", rule.Alert, rule.For)
 		}
 		if rule.Severity != "warning" && rule.Severity != "critical" {

@@ -19,10 +19,16 @@ const prometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
 // The metric names are part of the contract an alerting rule or a panel is written
 // against, so they are fixed and renamed only as a breaking change.
 const (
-	metricUp              = "gohorizon_up"
-	metricLockHeld        = "gohorizon_lock_held"
-	metricCapsAvailable   = "gohorizon_capabilities_available"
-	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
+	metricUp       = "gohorizon_up"
+	metricLockHeld = "gohorizon_lock_held"
+	// metricLockLastConfirmed dates the last proof of ownership. A lock loss ends with the
+	// instance stopping its workers and exiting, which is shorter than any hold a rule would use,
+	// so the state is exported in a form an alert can be written against immediately: the age of
+	// the last answer and the streak of renewals since it.
+	metricLockLastConfirmed = "gohorizon_lock_last_confirmed_timestamp_seconds"
+	metricLockUnconfirmed   = "gohorizon_lock_unconfirmed_renewals"
+	metricCapsAvailable     = "gohorizon_capabilities_available"
+	metricCapsFailedReads   = "gohorizon_capabilities_failed_reads"
 	// metricCapsContradiction is the late version of the launch preflight: 1 when the
 	// application's current answer contradicts the running configuration.
 	metricCapsContradiction = "gohorizon_capabilities_contradiction"
@@ -89,6 +95,15 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricLockHeld, "gauge",
 		"1 when this instance holds the supervisor lock, 0 when it has lost it or cannot confirm it.")
 	writeSample(&b, metricLockHeld, held)
+
+	// Both are written before the first confirmation, as zero: the rules read the zero as "this
+	// instance has never owned the pool", which is the startup window rather than a loss.
+	writeFamily(&b, metricLockLastConfirmed, "gauge",
+		"Unix seconds when the supervisor lock was last acquired or a renewal confirmed, 0 when it never has been.")
+	writeSample(&b, metricLockLastConfirmed, int(report.Lock.LastConfirmedAt))
+	writeFamily(&b, metricLockUnconfirmed, "gauge",
+		"Consecutive lock renewals that could not confirm ownership since the last one that did.")
+	writeSample(&b, metricLockUnconfirmed, report.Lock.UnconfirmedRenewals)
 
 	// A read-only deployment is a state to alert on, not a failed scrape: the service still
 	// supervises its pool, so this is the gauge rather than the health status (docs/adr/0014).

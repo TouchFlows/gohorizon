@@ -264,14 +264,24 @@ operator and a refusal would be the 503 the action returns.
   gauge: the state counts only exist for states somebody is in, so a pool of none has no sample at
   all and no comparison can see it — the desired number is what makes "one short" a question, and
   the shortfall expression folds a zero series in beside the sum so an empty pool is a shortfall
-  rather than an absent metric. The other two need no new sample: `gohorizon_lock_held == 0` is
-  the one condition that already degrades `status` (the instance still answers after it stopped
-  supervising, which is the window a target-down alert cannot cover), and
-  `gohorizon_crash_looping_workers > 0` is a worker the manager already declared looping after
-  three premature exits. Their holds are what a hold is for: a minute for the lock, so one
-  unrenewed moment is not a loss (an unconfirmed renewal is an outage, not a fence), five minutes
-  for a shortfall so a graceful recycle and its replacement pass, and ten for a crash loop so a
-  worker that recovers on its fourth attempt never pages anyone.
+  rather than an absent metric. The shortfall holds for five minutes so a graceful recycle and its
+  replacement pass, and `gohorizon_crash_looping_workers > 0` — a worker the manager already
+  declared looping after three premature exits — for ten, so a worker that recovers on its fourth
+  attempt never pages anyone.
+- The lock needed more than a hold, which is the reason this section changed. `gohorizon_lock_held
+  == 0` alone cannot be alerted on with one: a fenced instance stops its workers through the
+  normal graceful path and exits, and an unconfirmed renewal is fenced at 45 seconds, so a hold of
+  a minute — the floor the rule tests keep for every other alert — outlives the state and the rule
+  never fires. The lock's freshness is therefore published the way the two read loops publish
+  theirs: `lock.last_confirmed_at` (`gohorizon_lock_last_confirmed_timestamp_seconds`) is when
+  ownership was last acquired or a renewal confirmed, and `lock.unconfirmed_renewals`
+  (`gohorizon_lock_unconfirmed_renewals`) is the streak of renewals since that did not. The streak
+  is the alert with a window to act in — two renewals, twenty seconds, roughly half the fence
+  allowance — and the held gauge, guarded by the timestamp so the startup window before the first
+  acquisition is not a loss, reports the drain itself. Both rules drop the hold deliberately; the
+  debounce a hold would provide is in the state instead, and a rule-file test pins that the two
+  lock rules are the only ones allowed to carry no hold, so a third silent exception cannot
+  appear.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the
