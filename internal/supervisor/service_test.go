@@ -20,6 +20,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
@@ -868,6 +869,46 @@ func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	}
 	if len(report.Queues.Depths) != 1 || report.Queues.Depths[0].Pending != nil {
 		t.Errorf("depths = %+v, want the queue with its unreported counts left nil", report.Queues.Depths)
+	}
+}
+
+// TestReportBoundsTheErrorsItPublishes is the health report's half of the bound the capabilities
+// reason got: lock loss and a failed inspection are reported on the dashboard and read by a
+// monitor, so a Redis or artisan failure that arrives with a whole command's output behind it is
+// clipped where it is kept instead of reprinted whole (see errtext).
+func TestReportBoundsTheErrorsItPublishes(t *testing.T) {
+	noisy := "redis: " + strings.Repeat("WRONGTYPE Operation against a key holding the wrong kind of value; ", 30) + "the end of the trace"
+
+	service := queueTestService(t, &stubInspector{err: errors.New(noisy)})
+	service.sampleQueues(context.Background())
+	service.setLock(false, noisy)
+
+	report := service.Report()
+	if !report.Lock.Degraded {
+		t.Errorf("lock.degraded = false, want the lost lock still reported as degraded")
+	}
+	if runes := []rune(report.Lock.LastError); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("lock.last_error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(report.Lock.LastError, "the end of the trace") {
+		t.Errorf("lock.last_error = %q, want the tail of a long failure left out", report.Lock.LastError)
+	}
+	if runes := []rune(report.Queues.Error); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("queues.error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(report.Queues.Error, "the end of the trace") {
+		t.Errorf("queues.error = %q, want the tail of a long failure left out", report.Queues.Error)
+	}
+
+	// A reason that fits is published untouched: the bound is for the pathological failure, not
+	// a rewrite of the sentence an operator acts on.
+	short := queueTestService(t, &stubInspector{err: errors.New("gohorizon:inspect produced no output")})
+	short.sampleQueues(context.Background())
+	short.setLock(false, "renewal has not confirmed ownership for 45s")
+	plain := short.Report()
+	if plain.Lock.LastError != "renewal has not confirmed ownership for 45s" ||
+		plain.Queues.Error != "gohorizon:inspect produced no output" {
+		t.Errorf("report = %+v, want the short failures unchanged", plain)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
 )
 
 // TestCapabilitiesHelperProcess stands in for `php artisan`: it prints
@@ -133,8 +134,8 @@ func TestReasonClipsANoisyFailure(t *testing.T) {
 	noisy := strings.Repeat("PHP Fatal error: something went wrong.\n", 40) + "the end of the trace"
 	got := Capabilities{}.Reason(errors.New(noisy))
 
-	if want := string([]rune(noisy)[:reasonLimit]) + "…"; got != want {
-		t.Errorf("reason = %q, want the first %d runes and an ellipsis", got, reasonLimit)
+	if want := string([]rune(noisy)[:errtext.Limit]) + "…"; got != want {
+		t.Errorf("reason = %q, want the first %d runes and an ellipsis", got, errtext.Limit)
 	}
 	if strings.Contains(got, "the end of the trace") {
 		t.Errorf("reason = %q, want the tail of a long failure left out", got)
@@ -142,13 +143,13 @@ func TestReasonClipsANoisyFailure(t *testing.T) {
 
 	// The cut is at a character boundary: a reason that ends mid-rune is a broken payload for
 	// every client that prints it.
-	wide := strings.Repeat("é", reasonLimit+10)
+	wide := strings.Repeat("é", errtext.Limit+10)
 	clipped := Capabilities{}.Reason(errors.New(wide))
 	if !utf8.ValidString(clipped) {
 		t.Errorf("reason = %q, want valid UTF-8 after the cut", clipped)
 	}
-	if runes := []rune(clipped); len(runes) != reasonLimit+1 || runes[reasonLimit] != '…' {
-		t.Errorf("clipped reason = %d runes, want %d and an ellipsis", len(runes), reasonLimit+1)
+	if runes := []rune(clipped); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("clipped reason = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
 	}
 
 	// A short failure and a schema mismatch are published as they are: the bound must not

@@ -15,6 +15,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/health"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
@@ -810,11 +811,14 @@ func (s *Service) inspectRefusal() string {
 }
 
 // publishQueueError records why there is no depth to publish, and logs it once per change: the
-// loop runs every few seconds, so an unchanged reason is not news.
+// loop runs every few seconds, so an unchanged reason is not news. The reason is kept bounded
+// because health publishes it, and an artisan failure that arrives with a whole command's output
+// behind it must not be reprinted whole on the queue screen (see errtext).
 func (s *Service) publishQueueError(err error, message string) {
+	reason := errtext.Clip(err.Error())
 	s.mu.Lock()
-	changed := s.queueDepth.Error != err.Error()
-	s.queueDepth = health.Queues{Error: err.Error()}
+	changed := s.queueDepth.Error != reason
+	s.queueDepth = health.Queues{Error: reason}
 	s.mu.Unlock()
 	if changed {
 		s.log.Warn(message, "error", err)
@@ -1037,11 +1041,14 @@ func shouldFence(confirmedAt, now time.Time, allowance time.Duration) bool {
 	return !now.Before(confirmedAt.Add(allowance))
 }
 
+// setLock records ownership and, when it is lost, why. The reason is kept bounded because health
+// publishes it: a Redis failure can arrive with a whole command and its reply in the message, and
+// the dashboard would reprint all of it (see errtext).
 func (s *Service) setLock(held bool, lastErr string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lockHeld = held
-	s.lockErr = lastErr
+	s.lockErr = errtext.Clip(lastErr)
 }
 
 // unservedQueues returns the queues that get no worker slot. A manager assigns
