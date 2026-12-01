@@ -1,11 +1,8 @@
 import type { Capabilities } from '../api'
 import { descriptorFacts } from '../capabilities'
 
-// DescriptorFacts draws what the descriptor publishes about the application that no control is
-// gated on directly: the PHP and Laravel it runs, the events it emits, and the two payload
-// versions a withheld screen's reason is about. The reason says which fact withheld a control;
-// this card is that fact with its numbers, so diagnosing one does not mean curling the API
-// (docs/adr/0014).
+// DescriptorFacts draws what the descriptor published, so a reason that names a schema or a
+// missing stream can be checked against its numbers instead of a curl (docs/adr/0014).
 export default function DescriptorFacts({ capabilities }: { capabilities: Capabilities | null }) {
   const facts = descriptorFacts(capabilities)
   if (facts === null) {
@@ -13,8 +10,7 @@ export default function DescriptorFacts({ capabilities }: { capabilities: Capabi
   }
 
   return (
-    // Labelled by its own heading rather than by an aria-label, so the region a screen reader
-    // announces is the same words the heading shows.
+    // Named by its own heading, so the region a screen reader announces is the words shown.
     <section className="panel" aria-labelledby="descriptor-facts">
       <h2 id="descriptor-facts">Descriptor</h2>
       <dl className="detail__fields">

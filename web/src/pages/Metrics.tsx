@@ -8,8 +8,8 @@ import DescriptorFacts from '../components/DescriptorFacts'
 
 const resolutions: Resolution[] = ['minute', 'hourly', 'daily']
 
-// capabilities is what decides whether the history is offered at all: a missing telemetry stream
-// withholds it, and the events the card below lists are what that stream was for (docs/adr/0014).
+// capabilities gates nothing here: the card is drawn because the service withholds history over
+// a missing telemetry stream, whose events it lists.
 export default function Metrics({
   report,
   capabilities = null,
@@ -127,8 +127,6 @@ export default function Metrics({
         attempt in each of those columns.
       </p>
 
-      {/* The events a missing telemetry stream withheld, and the payload versions this page
-          reads, so the reason above can be checked against them (docs/adr/0014). */}
       <DescriptorFacts capabilities={capabilities} />
     </>
   )

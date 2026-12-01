@@ -122,11 +122,7 @@ function unsupported(capabilities: Capabilities, operation: keyof CapabilityOper
   return since > 0 ? `Read-only for ${elapsedSince(since)}: ${detail}` : `Read-only: ${detail}`
 }
 
-// DescriptorFacts is what the application said about itself that no control is gated on
-// directly: the PHP and Laravel it runs, the events it emits, and the two payload versions a
-// withheld screen is explained by. A reason names the fact that withheld a control — "schema 2"
-// with nothing saying which schema is which — so the values are drawn beside the reason rather
-// than left to a curl (docs/adr/0014).
+// DescriptorFacts is what the card draws, worded for it.
 export interface DescriptorFacts {
   php: string
   laravel: string

@@ -3,9 +3,8 @@ import { queueError, queueRows } from '../view'
 import QueueTable from '../components/QueueTable'
 import DescriptorFacts from '../components/DescriptorFacts'
 
-// capabilities is what decides whether depth is offered at all: a payload this service cannot read
-// withholds the inspection, and the reason names a schema the card below carries the numbers of
-// (docs/adr/0014).
+// capabilities gates nothing here: the card is drawn because the service withholds inspection
+// over payload schemas, which is what it carries.
 export default function Queues({
   report,
   capabilities = null,
@@ -31,8 +30,6 @@ export default function Queues({
         pending age is measured against this browser's clock.
       </p>
 
-      {/* The schema a withheld inspection names, on both sides, so the reason can be read here
-          rather than against a curl (docs/adr/0014). */}
       <DescriptorFacts capabilities={capabilities} />
     </>
   )
