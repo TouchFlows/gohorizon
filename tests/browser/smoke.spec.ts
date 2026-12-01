@@ -37,8 +37,9 @@ import { expect, test, type BrowserContext, type Page, type Route } from '@playw
 // What follows is where the work lives, not where it ends.
 //
 // A state that needs the store itself to break is dressed in the browser: a health answer is
-// rewritten on its way through, /api/v1/jobs, /api/v1/failed and /api/v1/metrics are answered
-// on the way through, and the answers the two history screens wait on are held at the socket
+// rewritten on its way through, /api/v1/jobs, /api/v1/failed, /api/v1/metrics and
+// /api/v1/capabilities are answered on the way through, and the answers the two history screens
+// wait on are held at the socket
 // until the line they stand in for has been read. The pills, banners and waiting lines below
 // are read against payloads this file wrote rather than phrases the page carries. The failed
 // screen's waiting line is drawn and not read; its unavailable and failure lines are. All of it goes through
@@ -1356,6 +1357,45 @@ test.describe('the dashboard against the real binary', () => {
     await expect(card.getByRole('definition')).toHaveText(facts)
   })
 
+  test('a descriptor whose payload schemas disagree says so in the card', async ({ page }) => {
+    // The fixture emits what this service reads, so a disagreement is a state only the answer can
+    // reach: the capabilities read is dressed with the application emitting the next schema of
+    // each payload, and the card is read for the badge and the sentence that names both sides.
+    const descriptor = (await getJSON(`${base}/api/v1/capabilities`)) as Descriptor
+    const reads = descriptor.payload_schemas
+    if (reads === undefined) {
+      throw new Error('the descriptor does not publish the payload schemas this service reads')
+    }
+    const emits = { inspect: reads.inspect + 1, failed_jobs: reads.failed_jobs + 2 }
+
+    const capabilities = await dress(page, '**/api/v1/capabilities')
+    capabilities.answer({
+      kind: 'descriptor',
+      edit: (body) => ({ ...body, application_payload_schemas: emits }),
+    })
+
+    await page.goto(`${base}/#/workers`)
+    await expect(page.getByRole('heading', { name: 'Workers', exact: true })).toBeVisible()
+
+    const card = page.getByRole('region', { name: 'Descriptor' })
+    const facts = card.getByRole('definition')
+    // The side this service reads is drawn as published; the emitted side carries the application's
+    // own numbers and the badge that says they are not the same.
+    await expect(facts.nth(3)).toHaveText(`inspect ${reads.inspect}, failed jobs ${reads.failed_jobs}`)
+    await expect(facts.nth(4)).toContainText(
+      `inspect ${emits.inspect}, failed jobs ${emits.failed_jobs}`,
+    )
+    await expect(facts.nth(4).getByText('mismatch', { exact: true })).toBeVisible()
+
+    // One clause per payload, each naming both sides. The notice is a status so a screen reader
+    // hears it when the dressed read lands rather than on the next visit.
+    await expect(card.getByRole('status')).toHaveText(
+      `Payload schema mismatch: inspect: this service reads ${reads.inspect}, the application emits ` +
+        `${emits.inspect}; failed jobs: this service reads ${reads.failed_jobs}, the application ` +
+        `emits ${emits.failed_jobs}.`,
+    )
+  })
+
   test('a job row opens the detail its payload describes', async ({ page }) => {
     const payload = await readJobs(page, `${base}/#/jobs`)
     const job = payload.jobs.find((candidate) => candidate.class === 'App\\Jobs\\RecordMarker')
@@ -2613,6 +2653,18 @@ interface WorkerReport {
   crash_looping: boolean
 }
 
+// Descriptor is the part of the capabilities document the card is read against, in the shape the
+// API sends it; every other field travels through an edited answer untouched.
+interface Descriptor {
+  payload_schemas?: PayloadSchemas
+  application_payload_schemas?: PayloadSchemas
+}
+
+interface PayloadSchemas {
+  inspect: number
+  failed_jobs: number
+}
+
 // JobsPayload is a page of job history as the API sends it: the page turns it into rows and
 // a detail pane, and so does this file.
 interface JobsPayload {
@@ -2729,6 +2781,10 @@ async function readHistory(page: Page, url: string, queueName: string): Promise<
 //   report  — the service's own report with these edits, so only what the case names differs on
 //             screen. A degraded lock answers 503 with its report still in the body, so that
 //             status is the answer's, not the body's.
+//   descriptor — the service's own capabilities document with these edits, for a disagreement
+//             the healthy fixture never produces because it emits what it reads.
+//   descriptor — the service's own capabilities document with these edits, for a disagreement
+//             the healthy fixture never produces because it emits what it reads.
 // until holds any of them at the socket, because some states only last while a read is in
 // flight. A held request must be released while the page that asked for it is still mounted:
 // leaving a screen aborts its read. While a request is parked the helper says so, which is how
@@ -2739,6 +2795,8 @@ type Answer =
   // reason is the service's own sentence, which a screen that reports a refusal has to repeat.
   | (Gate & { kind: 'status'; status: number; reason?: string })
   | (Gate & { kind: 'report'; edit: (report: HealthReport) => HealthReport; status?: number })
+  | (Gate & { kind: 'descriptor'; edit: (descriptor: Descriptor) => Descriptor })
+  | (Gate & { kind: 'descriptor'; edit: (descriptor: Descriptor) => Descriptor })
 
 // dress answers every endpoint it is given from one knob, so a case reads as the answers it
 // turns through rather than as route plumbing, and a state that lasts until the case says it
@@ -2775,14 +2833,21 @@ async function dress(page: Page, ...endpoints: string[]) {
         })
         return
       }
-      // The service's own report, so nothing but what the case edits changes on screen.
-      const response = await route.fetch()
-      const report = (await response.json()) as HealthReport
-      await route.fulfill({
-        status: answering.status ?? 200,
-        contentType: 'application/json',
-        body: JSON.stringify(answering.edit(report)),
-      })
+      // The service's own answer, edited as the case asked, so nothing but what it edits changes
+      // on screen.
+      const edited = async <T>(edit: (body: T) => T, status = 200) => {
+        const response = await route.fetch()
+        await route.fulfill({
+          status,
+          contentType: 'application/json',
+          body: JSON.stringify(edit((await response.json()) as T)),
+        })
+      }
+      if (answering.kind === 'report') {
+        await edited(answering.edit, answering.status)
+        return
+      }
+      await edited(answering.edit)
     })
   }
   return {
