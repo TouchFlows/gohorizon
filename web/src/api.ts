@@ -31,6 +31,14 @@ export interface Telemetry {
 export interface Queues {
   connection?: string
   error?: string
+  // When the depths below were read, in unix seconds; 0 or absent before the first sample. The
+  // counts are an observation, so the screen needs its age: a loop that stopped would otherwise
+  // show its last sample forever with nothing to tell it from a current one.
+  sampled_at?: number
+  // The consecutive samples that could not answer since the last one that did. One failure keeps
+  // the counts and only counts here, so the streak is what says how close the sample is to being
+  // replaced by the reason (docs/adr/0014).
+  failed_samples?: number
   depths: QueueDepth[] | null
 }
 

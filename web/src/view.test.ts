@@ -9,6 +9,8 @@ import {
   formatSpan,
   queueError,
   queueRows,
+  queueSample,
+  queueStaleAfterSeconds,
   supervisorSummary,
 } from './view'
 
@@ -119,6 +121,61 @@ describe('queueError', () => {
   it('reports nothing when the inspection answered', () => {
     expect(queueError({ depths: [] })).toBeNull()
     expect(queueError({ error: '', depths: [] })).toBeNull()
+  })
+})
+
+// The page has to say what the alerts fire on: a sample the loop stopped refreshing, and a run of
+// inspections that could not answer. Both thresholds are the rules' own numbers.
+describe('queueSample', () => {
+  const now = 1_763_000_000_000
+  const nowSeconds = Math.floor(now / 1000)
+
+  it('dates a sample that answered and carries no streak', () => {
+    const sample = queueSample({ sampled_at: nowSeconds - 4, failed_samples: 0, depths: [] }, now)
+
+    expect(sample).toEqual({ line: 'Depths sampled just now.', stale: false, failing: false })
+  })
+
+  it('marks a sample older than the stale alert without inventing one for a missing timestamp', () => {
+    const fresh = queueSample(
+      { sampled_at: nowSeconds - queueStaleAfterSeconds, depths: [] },
+      now,
+    )
+    const stale = queueSample(
+      { sampled_at: nowSeconds - queueStaleAfterSeconds - 1, depths: [] },
+      now,
+    )
+
+    expect(fresh.stale).toBe(false)
+    expect(stale).toEqual({
+      line: 'Depths sampled 2m ago.',
+      stale: true,
+      failing: false,
+    })
+  })
+
+  it('keeps a blip beside the sample it kept, and calls the confirmed streak failing', () => {
+    const blip = queueSample({ sampled_at: nowSeconds - 300, failed_samples: 1, depths: [] }, now)
+    const failing = queueSample({ sampled_at: 0, failed_samples: 2, depths: null }, now)
+
+    expect(blip).toEqual({
+      line: 'Depths sampled 5m ago. 1 inspection since then has failed.',
+      stale: true,
+      failing: false,
+    })
+    expect(failing).toEqual({
+      line: 'No current sample. 2 inspections in a row have failed.',
+      stale: false,
+      failing: true,
+    })
+  })
+
+  it('says nothing was ever sampled when neither a sample nor a failure exists', () => {
+    expect(queueSample({ depths: null }, now)).toEqual({
+      line: 'No queue sample has been taken yet.',
+      stale: false,
+      failing: false,
+    })
   })
 })
 

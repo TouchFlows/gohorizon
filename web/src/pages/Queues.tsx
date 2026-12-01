@@ -1,5 +1,5 @@
 import type { Capabilities, HealthReport } from '../api'
-import { queueError, queueRows } from '../view'
+import { queueError, queueRows, queueSample } from '../view'
 import QueueTable from '../components/QueueTable'
 import DescriptorFacts from '../components/DescriptorFacts'
 
@@ -12,8 +12,10 @@ export default function Queues({
   report: HealthReport
   capabilities?: Capabilities | null
 }) {
-  const rows = queueRows(report.queues.depths, Date.now())
+  const now = Date.now()
+  const rows = queueRows(report.queues.depths, now)
   const error = queueError(report.queues)
+  const sample = queueSample(report.queues, now)
 
   return (
     <>
@@ -22,6 +24,11 @@ export default function Queues({
         <p className="muted">Inspected through the {report.queues.connection} connection.</p>
       )}
       {error !== null && <p className="banner">Queue inspection failed: {error}</p>}
+      <p className={sample.stale || sample.failing ? 'banner' : 'muted'}>
+        {sample.line}
+        {sample.stale && ' The sampling loop has gone quiet, so every depth below may be out of date.'}
+        {sample.failing && ' Inspection has failed repeatedly, so the counts are the ones the reason replaced.'}
+      </p>
       <section className="panel">
         <QueueTable rows={rows} />
       </section>
