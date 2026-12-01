@@ -46,7 +46,12 @@ const (
 	// small depth hides. Health publishes the instant; this is the age a rule compares.
 	metricQueueBacklogAge = "gohorizon_queue_oldest_pending_age_seconds"
 	metricWorkers         = "gohorizon_workers"
-	metricCrashLooping    = "gohorizon_crash_looping_workers"
+	// metricSupervisorDesired is the slots a supervisor was configured for. The worker gauge
+	// only counts states that exist, so without this a pool running one worker short is
+	// indistinguishable from a pool whose desired count is the one it has -- and an alert
+	// cannot compare a count to a number that is not in the scrape.
+	metricSupervisorDesired = "gohorizon_supervisor_desired"
+	metricCrashLooping      = "gohorizon_crash_looping_workers"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -55,7 +60,7 @@ const (
 var labelValueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // metricsExposition serves the state /api/v1/health reports in the Prometheus text
-// format. There is no client library: the body is six fixed families, fewer lines than the
+// format. There is no client library: the body is a fixed set of families, fewer lines than the
 // dependency would add. Like health it is read-only and unauthenticated, and it reads no
 // store, so a disabled database changes nothing here.
 func metricsExposition(provider Provider) http.HandlerFunc {
@@ -176,6 +181,14 @@ func exposition(report health.Report, now time.Time) string {
 		}
 		age := max(now.Unix()-*depth.OldestPendingAt, 0)
 		writeSample(&b, metricQueueBacklogAge, int(age), "queue", depth.Queue)
+	}
+
+	// Written for every supervisor, before its workers: a pool with no workers at all has no
+	// sample in the family below, and the shortfall rule reads this one to say so.
+	writeFamily(&b, metricSupervisorDesired, "gauge",
+		"Worker slots the supervisor was configured for, per supervisor.")
+	for _, supervisor := range report.Supervisors {
+		writeSample(&b, metricSupervisorDesired, supervisor.Desired, "supervisor", supervisor.ID)
 	}
 
 	writeFamily(&b, metricWorkers, "gauge", "Workers a supervisor has in each state.")

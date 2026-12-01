@@ -26,7 +26,8 @@ func prometheusReport() health.Report {
 			},
 		},
 		Supervisors: []health.Supervisor{{
-			ID: "default",
+			ID:      "default",
+			Desired: 3,
 			Workers: []health.Worker{
 				{UUID: "a", State: "running"},
 				{UUID: "b", State: "crashed", CrashLooping: true},
@@ -67,6 +68,9 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 		// A known zero is a fact, so a count the driver did report is written.
 		"gohorizon_queue_jobs{queue=\"default\",state=\"reserved\"} 0\n",
 		"gohorizon_queue_jobs{queue=\"reports\",state=\"pending\"} 5\n",
+		// The desired count is its own sample: the state counts below cannot say a pool is
+		// short, because a state nobody is in produces no sample at all.
+		"# TYPE gohorizon_supervisor_desired gauge\ngohorizon_supervisor_desired{supervisor=\"default\"} 3\n",
 		"# TYPE gohorizon_workers gauge\n",
 		"gohorizon_workers{supervisor=\"default\",state=\"crashed\"} 1\n",
 		"gohorizon_workers{supervisor=\"default\",state=\"running\"} 2\n",
@@ -268,7 +272,7 @@ func TestMetricsExpositionBeforeAnySample(t *testing.T) {
 			t.Errorf("body has no %q\n%s", want, body)
 		}
 	}
-	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_queue_oldest_pending_age_seconds{", "gohorizon_workers{", "gohorizon_crash_looping_workers{"} {
+	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_queue_oldest_pending_age_seconds{", "gohorizon_workers{", "gohorizon_supervisor_desired{", "gohorizon_crash_looping_workers{"} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("body invents %s before anything was sampled:\n%s", unwanted, body)
 		}

@@ -264,3 +264,126 @@ tests:
             exp_annotations:
               summary: "The oldest waiting job in a queue has been waiting more than 15 minutes, which a small depth can hide."
               runbook: "docs/runbook.md#gohorizonqueuebacklogstale"
+
+  # The lock is held at first and lost at the third minute. The alert is pending from that
+  # evaluation, not firing: one minute of hold means an instance that lost and regained the lock
+  # between two scrapes never pages anyone, and the lost state itself is confirmed at 5m.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_lock_held
+        values: "1x3 0x25"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: GoHorizonSupervisorLockLost
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GoHorizonSupervisorLockLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonSupervisorLockLost
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "This instance answers but does not hold the supervisor lock, so it supervises no workers and the pool may have no owner."
+              runbook: "docs/runbook.md#gohorizonsupervisorlocklost"
+
+  # A pool configured for two workers and running one: the shortfall is pending from the third
+  # minute and fires once five minutes of it have passed, so a recycle that takes a moment to
+  # replace its worker does not page anyone.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_supervisor_desired{supervisor="default"}'
+        values: "2x30"
+      - series: 'gohorizon_workers{supervisor="default",state="running"}'
+        values: "2x3 1x27"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              supervisor: default
+            exp_annotations:
+              summary: "A supervisor is running fewer workers than it was configured for, so some of its slots are not serving their queues."
+              runbook: "docs/runbook.md#gohorizonpoolbelowdesired"
+
+  # A pool running everything it was configured for is not a shortfall however long it sits
+  # there: the comparison is strictly below, not a count that merely exists.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_supervisor_desired{supervisor="default"}'
+        values: "2x30"
+      - series: 'gohorizon_workers{supervisor="default",state="running"}'
+        values: "2x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts: []
+
+  # The whole pool is down, so the running family has no sample at all: the zero series the
+  # expression folds in is what makes this a shortfall rather than an absent series that no
+  # comparison can see. Without it this case -- the worst one -- would never fire.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_supervisor_desired{supervisor="default"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              supervisor: default
+            exp_annotations:
+              summary: "A supervisor is running fewer workers than it was configured for, so some of its slots are not serving their queues."
+              runbook: "docs/runbook.md#gohorizonpoolbelowdesired"
+
+  # Zero desired slots is not a shortfall: a supervisor configured for no workers is a
+  # configuration this service accepted, not a state to page about.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_supervisor_desired{supervisor="idle"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts: []
+
+  # The crash-loop gauge is already a confirmation -- the manager needs three consecutive
+  # premature exits to set it -- so the hold is what separates a loop that persists from a
+  # worker that recovers on its fourth attempt.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_crash_looping_workers{supervisor="default"}'
+        values: "0x3 1x27"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: GoHorizonWorkersCrashLooping
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: GoHorizonWorkersCrashLooping
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              supervisor: default
+            exp_annotations:
+              summary: "A worker has crashed on every attempt without a stable run, so the pool keeps replacing it and its queue loses a slot."
+              runbook: "docs/runbook.md#gohorizonworkerscrashlooping"
+
+  # No crash loop is the ordinary state, and the gauge is written for every supervisor so this
+  # is a zero to compare rather than a missing sample.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_crash_looping_workers{supervisor="default"}'
+        values: "0x25"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: GoHorizonWorkersCrashLooping
+        exp_alerts: []

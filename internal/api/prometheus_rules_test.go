@@ -129,11 +129,14 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		"GoHorizonQueuesLoopStale":             false,
 		"GoHorizonQueuesSamplesFailing":        false,
 		"GoHorizonQueueBacklogStale":           false,
+		"GoHorizonSupervisorLockLost":          false,
+		"GoHorizonPoolBelowDesired":            false,
+		"GoHorizonWorkersCrashLooping":         false,
 	}
 	for _, rule := range loadAlertingRules(t) {
 		seen, known := want[rule.Alert]
 		if !known {
-			t.Errorf("unexpected rule %q: the states are the descriptor's (read-only, failing reads, its age, the contradiction, a stale loop) and the queue's (a stale loop, failing samples, an aged backlog)", rule.Alert)
+			t.Errorf("unexpected rule %q: the states are the descriptor's (read-only, failing reads, its age, the contradiction, a stale loop), the queue's (a stale loop, failing samples, an aged backlog) and the pool's (a lost lock, a short pool, a crash loop)", rule.Alert)
 			continue
 		}
 		if seen {

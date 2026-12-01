@@ -259,6 +259,19 @@ operator and a refusal would be the 503 the action returns.
   fifteen-minute threshold must not page anyone. CI runs
   `promtool check rules` and `promtool test rules` on the shipped files, so a syntax error and a
   guard that stopped guarding both fail the build.
+- The pool's own states page too, because the report already carries them and the worst one had no
+  rule. `/metrics` now writes `gohorizon_supervisor_desired{supervisor=…}` beside the worker
+  gauge: the state counts only exist for states somebody is in, so a pool of none has no sample at
+  all and no comparison can see it — the desired number is what makes "one short" a question, and
+  the shortfall expression folds a zero series in beside the sum so an empty pool is a shortfall
+  rather than an absent metric. The other two need no new sample: `gohorizon_lock_held == 0` is
+  the one condition that already degrades `status` (the instance still answers after it stopped
+  supervising, which is the window a target-down alert cannot cover), and
+  `gohorizon_crash_looping_workers > 0` is a worker the manager already declared looping after
+  three premature exits. Their holds are what a hold is for: a minute for the lock, so one
+  unrenewed moment is not a loss (an unconfirmed renewal is an outage, not a fence), five minutes
+  for a shortfall so a graceful recycle and its replacement pass, and ten for a crash loop so a
+  worker that recovers on its fourth attempt never pages anyone.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the

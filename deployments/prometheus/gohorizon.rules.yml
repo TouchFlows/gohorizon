@@ -106,3 +106,47 @@ groups:
         annotations:
           summary: "The oldest waiting job in a queue has been waiting more than 15 minutes, which a small depth can hide."
           runbook: "docs/runbook.md#gohorizonqueuebacklogstale"
+
+  # The pool itself. These three states degrade the report (`status: degraded` for the lock) and
+  # stop work from being done, which is why they are alerts rather than panels: the lock gauge says
+  # whether this instance owns the pool, the desired gauge says how many slots should exist, and
+  # the crash-looping gauge says a slot is being replaced without ever doing work.
+  - name: gohorizon-pool
+    rules:
+      # The one state this service already calls degraded. A scraper that gets an answer with a
+      # zero here is talking to an instance that supervises nothing: it lost the lock and is
+      # draining, or it never acquired it and is still up for some reason. A minute of hold keeps
+      # a single renewal miss (which is an outage, not a loss) out of it.
+      - alert: GoHorizonSupervisorLockLost
+        expr: gohorizon_lock_held == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "This instance answers but does not hold the supervisor lock, so it supervises no workers and the pool may have no owner."
+          runbook: "docs/runbook.md#gohorizonsupervisorlocklost"
+
+      # A count compared to a number: the running gauge has no sample for a state nobody is in,
+      # so the zero series stands in for a supervisor whose whole pool is down, and the desired
+      # gauge is what makes "one short" a question a rule can ask. Five minutes of hold lets a
+      # graceful recycle and its replacement pass.
+      - alert: GoHorizonPoolBelowDesired
+        expr: (sum by (supervisor) (gohorizon_workers{state="running"}) or (0 * gohorizon_supervisor_desired)) < on (supervisor) gohorizon_supervisor_desired
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A supervisor is running fewer workers than it was configured for, so some of its slots are not serving their queues."
+          runbook: "docs/runbook.md#gohorizonpoolbelowdesired"
+
+      # The process manager only calls a worker crash looping after three consecutive premature
+      # exits, so this gauge is already a confirmation rather than a single bad start; the hold is
+      # what separates a loop that persists from a worker that recovers on its fourth attempt.
+      - alert: GoHorizonWorkersCrashLooping
+        expr: gohorizon_crash_looping_workers > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A worker has crashed on every attempt without a stable run, so the pool keeps replacing it and its queue loses a slot."
+          runbook: "docs/runbook.md#gohorizonworkerscrashlooping"
