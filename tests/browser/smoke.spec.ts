@@ -2010,6 +2010,27 @@ test.describe('the dashboard against the real binary', () => {
     await expect(page.getByText(reason)).toBeVisible()
   })
 
+  test('an unreadable descriptor draws no card and leaves the reason in its place', async ({ page }) => {
+    // The second deployment is the one whose probe refuses, so its descriptor is the unreadable
+    // answer itself rather than a dressed one: what this service publishes is available false
+    // with the probe's reason. The card draws only from a readable descriptor, and the line that
+    // is still drawn in its place is what keeps its absence from reading as lost facts.
+    await page.goto(`${nocapsBase}/#/workers`)
+    await expect(page.getByRole('heading', { name: 'Workers', exact: true })).toBeVisible()
+
+    const described = await page.request.get(`${nocapsBase}/api/v1/capabilities`)
+    expect(described.status()).toBe(200)
+    const { available, error } = (await described.json()) as { available: boolean; error?: string }
+    expect(available).toBe(false)
+    expect(error).toContain(nocapsReason)
+
+    // No card and no terms: the branch returns null before a row is rendered, because the banner
+    // is already carrying the whole story.
+    await expect(page.getByRole('region', { name: 'Descriptor' })).toHaveCount(0)
+    await expect(page.getByRole('term')).toHaveCount(0)
+    await expect(page.getByText(readOnlyBanner(error ?? ''))).toBeVisible()
+  })
+
   test('a repaired deployment gets its controls back without a restart', async ({ page }) => {
     // An operator repairs a deployment by installing the package. Nothing else changes: the
     // service keeps running with the configuration it started with, and the page is never
