@@ -48,7 +48,11 @@ Milestones 1 and 2 are implemented, and Milestone 3 is in progress — authentic
   samples that could not answer. One failure is a blip and keeps the last sample with
   its instant; a second publishes the reason and drops the counts, because a depth
   nobody can refresh is not a current answer (docs/adr/0014 has the same rule for the
-  descriptor).
+  descriptor). All three facts are alertable: `/metrics` exports the sample's instant
+  (`gohorizon_queues_last_success_timestamp_seconds`), the streak
+  (`gohorizon_queues_failed_samples`) and the backlog's age per queue
+  (`gohorizon_queue_oldest_pending_age_seconds`), with rules for a stale loop, a confirmed run
+  of failures and a backlog older than fifteen minutes (docs/runbook.md).
 - Failed jobs: `php artisan gohorizon:failed:list --json` reads the application's own
   failed store through its configured failer, and `GET /api/v1/failed` pages it newest first,
   so the screen and the retry/delete actions name the same records (docs/adr/0013). A database

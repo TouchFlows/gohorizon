@@ -89,7 +89,7 @@ func loadAlertingRules(t *testing.T) []alertingRule {
 // fires. The scrape rendered here is the ground truth.
 func TestAlertingRulesNameOnlyTheSamplesThisServiceWrites(t *testing.T) {
 	exposed := map[string]bool{}
-	for _, line := range strings.Split(exposition(prometheusReport()), "\n") {
+	for _, line := range strings.Split(exposition(prometheusReport(), time.Unix(1763600000, 0)), "\n") {
 		if !strings.HasPrefix(line, "# TYPE ") {
 			continue
 		}
@@ -126,11 +126,14 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		"GoHorizonCapabilitiesReadOnlyTooLong": false,
 		"GoHorizonCapabilitiesContradiction":   false,
 		"GoHorizonCapabilitiesLoopStale":       false,
+		"GoHorizonQueuesLoopStale":             false,
+		"GoHorizonQueuesSamplesFailing":        false,
+		"GoHorizonQueueBacklogStale":           false,
 	}
 	for _, rule := range loadAlertingRules(t) {
 		seen, known := want[rule.Alert]
 		if !known {
-			t.Errorf("unexpected rule %q: the states are read-only, failing reads, its age, the contradiction and a stale loop", rule.Alert)
+			t.Errorf("unexpected rule %q: the states are the descriptor's (read-only, failing reads, its age, the contradiction, a stale loop) and the queue's (a stale loop, failing samples, an aged backlog)", rule.Alert)
 			continue
 		}
 		if seen {
@@ -191,7 +194,7 @@ func TestAlertingRulesCoverTheAgeFromTheDescriptor(t *testing.T) {
 		}
 	}
 
-	body := exposition(prometheusReport())
+	body := exposition(prometheusReport(), time.Unix(1763600000, 0))
 	if !strings.Contains(body, "# TYPE "+metricCapsReadOnlySince+" gauge") {
 		t.Errorf("/metrics does not publish %s", metricCapsReadOnlySince)
 	}

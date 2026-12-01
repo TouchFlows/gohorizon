@@ -167,3 +167,100 @@ tests:
             exp_annotations:
               summary: "The deployment has been read-only for more than 30 minutes."
               runbook: "docs/runbook.md#gohorizoncapabilitiesreadonlytoolong"
+
+  # The queue sample's zero is "nothing sampled since start", not "sampled in 1970": a loop that
+  # never answered is the failing-samples alert's case, so the stale rule stays quiet rather than
+  # claiming an age nothing measured.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_queues_last_success_timestamp_seconds
+        values: "0x25"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonQueuesLoopStale
+        exp_alerts: []
+
+  # An instant that has aged past the two-minute threshold fires only after the hold: the alert
+  # says the sampling loop stopped, and a sample that is merely older than two intervals is not
+  # yet that.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_queues_last_success_timestamp_seconds
+        values: "1x45"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonQueuesLoopStale
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: GoHorizonQueuesLoopStale
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: GoHorizonQueuesLoopStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The queue sampling loop has answered before but not for more than two minutes, so every depth on the dashboard and in health may be hours old."
+              runbook: "docs/runbook.md#gohorizonqueuesloopstale"
+
+  # One failed inspection is the blip the queue sample's debounce exists for: the depths are kept
+  # and dated as before, so it is not a run however long it sits there and nothing fires.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_queues_failed_samples
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonQueuesSamplesFailing
+        exp_alerts: []
+
+  # Two is the debounce's threshold: the answer on the wire is now the failure rather than the
+  # last good counts, and the hold says it kept failing instead of recovering on the next sample.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_queues_failed_samples
+        values: "2x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonQueuesSamplesFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonQueuesSamplesFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Queue depth inspection has failed repeatedly, so the counts the dashboard was showing have been replaced by the reason and the queue may have stopped draining."
+              runbook: "docs/runbook.md#gohorizonqueuessamplesfailing"
+
+  # 900 is not "more than 15 minutes": held for twenty minutes, a rule whose threshold had moved
+  # down would have fired, and a queue sitting exactly on the line must not page anyone.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_queue_oldest_pending_age_seconds{queue="default"}'
+        values: "900x45"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonQueueBacklogStale
+        exp_alerts: []
+
+  # A backlog one second past the threshold fires once the five-minute hold has passed, so a
+  # queue that is briefly over the line does not page anyone: the alert says the queue is
+  # stalled, which a quarter-hour of waiting under a slow worker is not yet.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_queue_oldest_pending_age_seconds{queue="default"}'
+        values: "901x45"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonQueueBacklogStale
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonQueueBacklogStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: default
+            exp_annotations:
+              summary: "The oldest waiting job in a queue has been waiting more than 15 minutes, which a small depth can hide."
+              runbook: "docs/runbook.md#gohorizonqueuebacklogstale"

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/health"
 )
@@ -34,8 +35,18 @@ const (
 	metricCapsReadOnlySince = "gohorizon_capabilities_read_only_since_timestamp_seconds"
 	metricTelemetryEvents   = "gohorizon_telemetry_events_total"
 	metricQueueJobs         = "gohorizon_queue_jobs"
-	metricWorkers           = "gohorizon_workers"
-	metricCrashLooping      = "gohorizon_crash_looping_workers"
+	// metricQueuesLastSuccess is when the sampling loop last got an inspection. Every depth
+	// sample describes the last answer, and one kept through a blip is dated as the sample it
+	// is, so without this a loop that stopped publishes counts that look current.
+	metricQueuesLastSuccess = "gohorizon_queues_last_success_timestamp_seconds"
+	// metricQueueFailedSamples is the streak behind the queue sample, the counterpart of the
+	// descriptor's failed_reads: it separates a kept sample from a loop that never answered.
+	metricQueueFailedSamples = "gohorizon_queues_failed_samples"
+	// metricQueueBacklogAge is how long the oldest waiting job has waited, which is the state a
+	// small depth hides. Health publishes the instant; this is the age a rule compares.
+	metricQueueBacklogAge = "gohorizon_queue_oldest_pending_age_seconds"
+	metricWorkers         = "gohorizon_workers"
+	metricCrashLooping    = "gohorizon_crash_looping_workers"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -51,13 +62,15 @@ func metricsExposition(provider Provider) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", prometheusContentType)
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, exposition(provider.Report()))
+		_, _ = io.WriteString(w, exposition(provider.Report(), time.Now()))
 	}
 }
 
 // exposition renders one report as the format's families: every sample of a family
-// together, each preceded by its HELP and TYPE lines.
-func exposition(report health.Report) string {
+// together, each preceded by its HELP and TYPE lines. now is the scrape's instant, which is what
+// turns the backlog's timestamp into the age a rule compares; it is a parameter so a test can
+// read the same report at a known moment rather than one the clock happened to pick.
+func exposition(report health.Report, now time.Time) string {
 	var b strings.Builder
 
 	writeFamily(&b, metricUp, "gauge",
@@ -122,6 +135,19 @@ func exposition(report health.Report) string {
 	writeSample(&b, metricTelemetryEvents, report.Telemetry.Invalid, "result", "invalid")
 	writeSample(&b, metricTelemetryEvents, report.Telemetry.Errors, "result", "error")
 
+	// The sample's own age, from the instant health publishes. A timestamp rather than an age,
+	// so the rule is `time() - this > 2 * interval`; zero means the loop has not answered since
+	// start, which the streak below is the alert for rather than an age measured from 1970.
+	writeFamily(&b, metricQueuesLastSuccess, "gauge",
+		"Unix seconds when the queue sampling loop last got an inspection, 0 when it never has.")
+	writeSample(&b, metricQueuesLastSuccess, int(report.Queues.SampledAt))
+
+	// The debounce's streak: one failed inspection keeps the last sample, so this above one is
+	// the difference between a sample the operator can still trust and a loop that is failing.
+	writeFamily(&b, metricQueueFailedSamples, "gauge",
+		"Consecutive failed queue inspections since the last one that answered.")
+	writeSample(&b, metricQueueFailedSamples, report.Queues.FailedSamples)
+
 	// A depth the driver could not report has no sample: writing it as 0 would claim the
 	// queue is empty when nobody knows.
 	writeFamily(&b, metricQueueJobs, "gauge",
@@ -136,6 +162,20 @@ func exposition(report health.Report) string {
 		if depth.Delayed != nil {
 			writeSample(&b, metricQueueJobs, *depth.Delayed, "queue", depth.Queue, "state", "delayed")
 		}
+	}
+
+	// The backlog's age, not its depth: three jobs can be stalled for a day, and the unix instant
+	// health publishes needs arithmetic before a rule can use it. Only a queue whose driver
+	// reported the instant gets a sample, and an instant from this host's future is written as
+	// zero rather than as a negative age.
+	writeFamily(&b, metricQueueBacklogAge, "gauge",
+		"Seconds the oldest waiting job has been waiting, per queue; no sample when the driver could not report it.")
+	for _, depth := range sortedDepths(report.Queues.Depths) {
+		if depth.OldestPendingAt == nil {
+			continue
+		}
+		age := max(now.Unix()-*depth.OldestPendingAt, 0)
+		writeSample(&b, metricQueueBacklogAge, int(age), "queue", depth.Queue)
 	}
 
 	writeFamily(&b, metricWorkers, "gauge", "Workers a supervisor has in each state.")

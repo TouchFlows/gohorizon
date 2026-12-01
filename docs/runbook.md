@@ -11,6 +11,12 @@ words a refused action returns), `operation_reasons` in `GET /api/v1/capabilitie
 withheld and by what fact), and the `capability-change` audit lines in the service log (when the
 state changed and why it was then).
 
+The queue entries below are answered from the same three places, for the same reason: the counts and
+their age in `GET /api/v1/health` (`queues.depths`, `queues.sampled_at`, `queues.failed_samples`),
+the reason in `queues.error` once an inspection has failed often enough to replace them, and the
+service log (`queue depth unavailable`, `keeping the last one`), which says the same thing as it
+happens.
+
 The sections below are the alerts, in the order they can fire, apart from two procedures that sit
 beside the states which send an operator to them: `Pressed Re-read and the descriptor is still
 read-only`, after the read-only entries whose repair it confirms, and `A job went missing after a
@@ -51,3 +57,18 @@ are what to do once an operator is already in the state, not something that page
 
 **Means:** the re-read loop got an answer at some point and has not got one for more than two intervals, so every other capability sample describes an answer that may be minutes old — a deployment that has never answered at all is read-only instead, and `GoHorizonCapabilitiesReadOnly` is the alert for it.
 **Do:** check the service log for the re-read's failure (`application capabilities re-read failed`) and for whether the loop is still running at all, then confirm with `gohorizon_capabilities_last_success_timestamp_seconds` that a newer instant appears — a loop that stopped needs a service restart, a PHP command that hangs needs the application fixed.
+
+## GoHorizonQueuesLoopStale
+
+**Means:** the queue sampling loop got an inspection at some point and has not for more than two minutes, so the depths on the dashboard and in `queues.depths` are an old sample. Nothing is wrong with the pool: the workers are still supervised and `status` is still `ok`, which is the whole reason the sample is dated — a stopped loop used to look exactly like a quiet queue. A loop that has never answered at all is `GoHorizonQueuesSamplesFailing` instead, because `sampled_at` is 0 until the first inspection answers.
+**Do:** read `queues.sampled_at` in `GET /api/v1/health` and compare it with `time()`: that is how old the counts are, and it is the same instant `gohorizon_queues_last_success_timestamp_seconds` exports. Check the service log around that instant for the last `queue depth` line — a loop that is running but whose command hangs (`gohorizon:inspect` blocking on an unreachable Redis, for example) publishes `keeping the last one` on each failed sample, and one that stopped publishes nothing at all. A loop that stopped needs a service restart; a command that hangs needs the application's connection fixed, and the alert clears with the first inspection that answers. If `queues.error` is set, the sample was replaced rather than kept and `GoHorizonQueuesSamplesFailing` is the entry for that state.
+
+## GoHorizonQueuesSamplesFailing
+
+**Means:** `queues.failed_samples` has stayed at the debounce's threshold or above, so two consecutive inspections did not answer and `queues.error` now stands where the counts were. One failed sample is not this: it keeps the previous counts with their original `sampled_at` and only records the streak, so a single slow artisan call does not blank the queue screen. This alert fires for a loop that never answered at all as well as for one that worked and then stopped answering, which is the case the stale alert leaves to it.
+**Do:** read `queues.error` for the command's own sentence — the same words the queue screen shows — and run `php artisan gohorizon:inspect --json` in the application as the user the service runs it as, for the connections and queues the supervisors launch. A missing package needs `composer require gohorizon/laravel`, an unreachable Redis needs the application's `QUEUE_CONNECTION` and that server checked, and a payload schema number needs one side upgraded (the descriptor's `payload_schemas` and `application_payload_schemas` publish both numbers, and `operation_reasons.inspect_queues` says the same thing). A repair needs no restart: the next sample resets `failed_samples` to 0, clears `queues.error` and stamps a new `sampled_at`, and the counts come back on the next poll.
+
+## GoHorizonQueueBacklogStale
+
+**Means:** the oldest waiting job in a queue is more than fifteen minutes old (`oldest_pending_at` in health, exported as `gohorizon_queue_oldest_pending_age_seconds{queue=…}`), so the queue is not draining. Depth alone hides this: three jobs that have waited since this morning read as a quiet queue, which is why the age has its own alert. The count is the driver's own answer from the last inspection; a queue whose driver cannot report the instant has no sample and cannot fire this.
+**Do:** compare `pending` for that queue with `gohorizon_workers{supervisor=…,state="running"}`: no running worker for the queue means the pool is not consuming it, which the workers screen and `supervisors[].workers[]` show with each worker's state and restarts. A worker that is running but crash looping is named in `crash_looping=true` and `last_exit_reason` (a memory limit or a timeout is the usual pair). If the workers are healthy and the backlog still ages, check what the jobs are waiting on — a stuck downstream call, a paused queue in the application's config, or a `retry_after` shorter than a job's run time, which shows up as `GoHorizonCapabilitiesContradiction` instead. This alert names a state, not a failure: a large imported batch legitimately fires it, and it clears when the oldest job is worked off rather than by investigating anything.

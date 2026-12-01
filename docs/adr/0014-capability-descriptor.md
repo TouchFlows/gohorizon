@@ -232,17 +232,31 @@ operator and a refusal would be the 503 the action returns.
   does not answer, which the read-only alert cannot distinguish from an answer this service
   cannot read (there `failed_reads` is 0). The reason is the same sentence the endpoint and a
   refused action publish.
+- The queue sample is alertable on the same terms, because it has the same failure shape. Health
+  publishes `queues.sampled_at` (when the depths were read) and `queues.failed_samples` (the
+  streak behind whatever it publishes), so `/metrics` carries
+  `gohorizon_queues_last_success_timestamp_seconds` and `gohorizon_queues_failed_samples` beside
+  `gohorizon_queue_jobs`, plus `gohorizon_queue_oldest_pending_age_seconds{queue=…}` computed
+  from `oldest_pending_at` at scrape time. The age sample is there because depth says how much
+  work is waiting and not how long it has waited: three jobs can be stalled for a day, and the
+  unix instant health publishes is not something a rule can compare without arithmetic of its
+  own. A queue whose driver could not report the instant has no age sample, an instant from this
+  host's future is written as zero rather than as a negative age, and a loop that has not sampled
+  yet writes `0` rather than omitting the timestamp — the guard the capability rules already use.
 - The rules ship with the metrics. `deployments/prometheus/gohorizon.rules.yml` holds one rule
   per state this section describes — read-only, read-only because the probe keeps failing (from
   `failed_reads`), read-only for more than thirty minutes (from `read_only_since`), the
-  contradiction, and a stale loop — and each alert names a section of
+  contradiction, a stale re-read loop, and for the queue sample a stale loop, a confirmed run of
+  failed inspections and a backlog older than fifteen minutes — and each alert names a section of
   `docs/runbook.md` that says what the state means and what to do. A test renders a scrape and
   checks every metric an expression names against the families the exporter writes, and checks
   every alert against its runbook section: a renamed sample or a retired alert fails the build
-  instead of leaving a rule that never fires or an instruction nobody can find. The rules carry
+  instead of leaving a rule that never fires or an instruction nobody can find.   The rules carry
   `promtool test rules` cases of their own, which is where the guards are pinned rather than only
-  argued: a loop that never answered (`last_success` 0) must not fire the stale alert, and the
-  read-only age must ignore the zero it writes while the deployment is readable. CI runs
+  argued: a loop that never answered (`last_success` 0) must not fire the stale alert, the
+  read-only age must ignore the zero it writes while the deployment is readable, one failed queue
+  inspection must not fire the failing alert while two do, and a backlog sitting exactly on the
+  fifteen-minute threshold must not page anyone. CI runs
   `promtool check rules` and `promtool test rules` on the shipped files, so a syntax error and a
   guard that stopped guarding both fail the build.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an

@@ -68,3 +68,41 @@ groups:
         annotations:
           summary: "The capabilities re-read loop has answered before but not for more than two intervals, so every other sample describes an answer that may be minutes old."
           runbook: "docs/runbook.md#gohorizoncapabilitiesloopstale"
+
+  # The queue sample has the same shape as the descriptor's and needs the same two guards: a
+  # depths sample kept through a blip is dated as the sample it is, and a loop that stopped keeps
+  # publishing that age. A loop that has never answered is the third alert here rather than an
+  # age measured from 1970, exactly as the capability rules split it.
+  - name: gohorizon-queues
+    rules:
+      - alert: GoHorizonQueuesLoopStale
+        expr: gohorizon_queues_last_success_timestamp_seconds > 0 and time() - gohorizon_queues_last_success_timestamp_seconds > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The queue sampling loop has answered before but not for more than two minutes, so every depth on the dashboard and in health may be hours old."
+          runbook: "docs/runbook.md#gohorizonqueuesloopstale"
+
+      # The debounce's threshold, the same number the descriptor's failed_reads uses: one failed
+      # inspection keeps the last sample, so at two the answer on the wire is the failure.
+      - alert: GoHorizonQueuesSamplesFailing
+        expr: gohorizon_queues_failed_samples >= 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue depth inspection has failed repeatedly, so the counts the dashboard was showing have been replaced by the reason and the queue may have stopped draining."
+          runbook: "docs/runbook.md#gohorizonqueuessamplesfailing"
+
+      # Depth says how much work is waiting; this says how long the oldest piece of it has waited,
+      # which is the state a small backlog hides. Fifteen minutes is long enough that a slow worker
+      # is not an alert and short enough that a stalled queue is not a discovery.
+      - alert: GoHorizonQueueBacklogStale
+        expr: gohorizon_queue_oldest_pending_age_seconds > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The oldest waiting job in a queue has been waiting more than 15 minutes, which a small depth can hide."
+          runbook: "docs/runbook.md#gohorizonqueuebacklogstale"

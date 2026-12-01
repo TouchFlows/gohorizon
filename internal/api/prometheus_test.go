@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/health"
 )
@@ -59,6 +60,8 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 		"gohorizon_telemetry_events_total{result=\"duplicate\"} 3\n",
 		"gohorizon_telemetry_events_total{result=\"invalid\"} 1\n",
 		"gohorizon_telemetry_events_total{result=\"error\"} 2\n",
+		"# TYPE gohorizon_queues_last_success_timestamp_seconds gauge\ngohorizon_queues_last_success_timestamp_seconds 0\n",
+		"# TYPE gohorizon_queues_failed_samples gauge\ngohorizon_queues_failed_samples 0\n",
 		"# TYPE gohorizon_queue_jobs gauge\n",
 		"gohorizon_queue_jobs{queue=\"default\",state=\"pending\"} 5\n",
 		// A known zero is a fact, so a count the driver did report is written.
@@ -84,6 +87,45 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	// Queues are ordered by name, so a scrape of the same state is the same bytes.
 	if strings.Index(body, `queue="default"`) > strings.Index(body, `queue="reports"`) {
 		t.Errorf("queues are not in name order:\n%s", body)
+	}
+}
+
+// TestMetricsExpositionDatesTheQueueSampleAndAgesTheBacklog is the queue loop's half of the
+// staleness story. The sample's instant travels so a loop that stopped is visible while the
+// depths still look current, and the backlog is exported as an age because a rule cannot compare
+// the unix instant health publishes without arithmetic of its own.
+func TestMetricsExpositionDatesTheQueueSampleAndAgesTheBacklog(t *testing.T) {
+	pending, reserved := 3, 0
+	oldest := int64(1763600000)
+	future := int64(1763600300)
+	report := health.Report{Queues: health.Queues{
+		SampledAt:     oldest,
+		FailedSamples: 1,
+		Depths: []health.QueueDepth{
+			{Queue: "default", Pending: &pending, OldestPendingAt: &oldest},
+			{Queue: "future", Pending: &pending, OldestPendingAt: &future},
+			{Queue: "unknown", Pending: &pending, Reserved: &reserved},
+		},
+	}}
+
+	body := exposition(report, time.Unix(1763600300, 0))
+	for _, want := range []string{
+		"\ngohorizon_queues_last_success_timestamp_seconds 1763600000\n",
+		"\ngohorizon_queues_failed_samples 1\n",
+		// A sample kept through a blip is still dated as the sample it is: the streak is what
+		// says the loop has not answered since.
+		"gohorizon_queue_oldest_pending_age_seconds{queue=\"default\"} 300\n",
+		// An instant from this host's future is not a negative age.
+		"gohorizon_queue_oldest_pending_age_seconds{queue=\"future\"} 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
+		}
+	}
+	// A queue whose driver could not report the instant has no age: writing zero would claim it
+	// received a job just now.
+	if strings.Contains(body, `gohorizon_queue_oldest_pending_age_seconds{queue="unknown"}`) {
+		t.Errorf("body invents a backlog age for a queue that reported none:\n%s", body)
 	}
 }
 
@@ -217,13 +259,16 @@ func TestMetricsExpositionBeforeAnySample(t *testing.T) {
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
 		"# TYPE gohorizon_telemetry_events_total counter\ngohorizon_telemetry_events_total{result=\"event\"} 0\n",
+		// A loop that has not sampled yet states that rather than omitting the sample, which is
+		// what the stale rule's zero guard reads.
+		"# TYPE gohorizon_queues_last_success_timestamp_seconds gauge\ngohorizon_queues_last_success_timestamp_seconds 0\n",
 		"# TYPE gohorizon_workers gauge\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body has no %q\n%s", want, body)
 		}
 	}
-	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_workers{", "gohorizon_crash_looping_workers{"} {
+	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_queue_oldest_pending_age_seconds{", "gohorizon_workers{", "gohorizon_crash_looping_workers{"} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("body invents %s before anything was sampled:\n%s", unwanted, body)
 		}
