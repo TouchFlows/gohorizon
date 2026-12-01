@@ -780,7 +780,10 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	for _, queue := range inspection.Queues {
 		oldestPendingError := ""
 		if queue.OldestPendingError != nil {
-			oldestPendingError = *queue.OldestPendingError
+			// The application's own answer reaches health from here, so it is bounded like the
+			// queue error: a driver failure that arrives with a whole exception message behind
+			// it must not be reprinted whole on the queue screen (see errtext).
+			oldestPendingError = errtext.Clip(*queue.OldestPendingError)
 		}
 		depths = append(depths, health.QueueDepth{
 			Queue:              queue.Queue,

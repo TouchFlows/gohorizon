@@ -836,6 +836,38 @@ func TestHealthReportsQueueDepthFromTheAdapter(t *testing.T) {
 	}
 }
 
+// TestQueueDepthBoundsTheOldestPendingError covers the third error string health publishes: the
+// age a queue could not report comes straight from the application's inspect payload, so it is
+// clipped where it is copied into the report instead of being forwarded unbounded.
+func TestQueueDepthBoundsTheOldestPendingError(t *testing.T) {
+	noisy := "RedisException: " + strings.Repeat("WRONGTYPE Operation against a key holding the wrong kind of value; ", 30) + "the end of the trace"
+	short := "RedisException"
+	service := queueTestService(t, &stubInspector{inspection: adapter.Inspection{
+		Connection: "redis",
+		Queues: []adapter.QueueDepth{
+			{Queue: "noisy", OldestPendingError: &noisy},
+			{Queue: "short", OldestPendingError: &short},
+		},
+	}})
+
+	service.sampleQueues(context.Background())
+
+	depths := service.Report().Queues.Depths
+	if len(depths) != 2 {
+		t.Fatalf("depths = %+v, want both queues", depths)
+	}
+	if runes := []rune(depths[0].OldestPendingError); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("oldest_pending_error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(depths[0].OldestPendingError, "the end of the trace") {
+		t.Errorf("oldest_pending_error = %q, want the tail of a long failure left out", depths[0].OldestPendingError)
+	}
+	// A short answer an operator acts on is published untouched.
+	if depths[1].OldestPendingError != short {
+		t.Errorf("oldest_pending_error = %q, want the short failure unchanged", depths[1].OldestPendingError)
+	}
+}
+
 func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	inspector := &stubInspector{err: errors.New("gohorizon:inspect produced no output")}
 	service := queueTestService(t, inspector)
