@@ -940,6 +940,42 @@ func TestQueueDepthBoundsTheOldestPendingError(t *testing.T) {
 	}
 }
 
+// TestWorkerExitReasonIsBounded covers the last error string health publishes: a worker's exit
+// reason is a sentence from the runtime or from PHP's own output, so a record that kept a whole
+// stack trace must not reprint it on every scrape. The record itself keeps the full reason for
+// the log; only the published worker is clipped.
+func TestWorkerExitReasonIsBounded(t *testing.T) {
+	noisy := "PHP Fatal error: " + strings.Repeat("Allowed memory size exhausted while rendering; ", 20) + "the end of the trace"
+	published := healthWorker(process.Record{
+		UUID:           "worker-1",
+		Queue:          "default",
+		PID:            4242,
+		State:          process.StateCrashed,
+		RestartCount:   3,
+		CrashLooping:   true,
+		LastExitCode:   255,
+		LastExitReason: noisy,
+	})
+
+	if runes := []rune(published.LastExitReason); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("last_exit_reason = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(published.LastExitReason, "the end of the trace") {
+		t.Errorf("last_exit_reason = %q, want the tail of a long failure left out", published.LastExitReason)
+	}
+	// Everything beside the reason is still the record's own answer.
+	if published.UUID != "worker-1" || published.PID != 4242 || published.Restarts != 3 ||
+		published.LastExitCode != 255 || !published.CrashLooping {
+		t.Errorf("worker = %+v, want the record's other fields unchanged", published)
+	}
+
+	// A reason an operator acts on -- the usual max_jobs or timeout -- is published untouched.
+	short := "exited with status 0 (max_jobs reached)"
+	if got := healthWorker(process.Record{LastExitReason: short}).LastExitReason; got != short {
+		t.Errorf("last_exit_reason = %q, want a reason that fits unchanged", got)
+	}
+}
+
 func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	inspector := &stubInspector{err: errors.New("gohorizon:inspect produced no output")}
 	service := queueTestService(t, inspector)

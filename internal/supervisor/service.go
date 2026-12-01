@@ -1207,19 +1207,27 @@ func (s *Service) Report() health.Report {
 			Escalations: stats.Escalations,
 		}
 		for _, worker := range stats.Workers {
-			sup.Workers = append(sup.Workers, health.Worker{
-				UUID:           worker.UUID,
-				Queue:          worker.Queue,
-				PID:            worker.PID,
-				State:          string(worker.State),
-				Restarts:       worker.RestartCount,
-				CrashLooping:   worker.CrashLooping,
-				LastExitCode:   worker.LastExitCode,
-				LastExitReason: worker.LastExitReason,
-				Adopted:        worker.Adopted,
-			})
+			sup.Workers = append(sup.Workers, healthWorker(worker))
 		}
 		report.Supervisors = append(report.Supervisors, sup)
 	}
 	return report
+}
+
+// healthWorker is one worker as the health report publishes it. The exit reason is a sentence
+// from the runtime or from PHP's own output, so it is bounded where it is kept: the record's full
+// reason still reaches the log, but a payload a person reads carries at most errtext.Limit runes
+// (docs/adr/0014).
+func healthWorker(worker process.Record) health.Worker {
+	return health.Worker{
+		UUID:           worker.UUID,
+		Queue:          worker.Queue,
+		PID:            worker.PID,
+		State:          string(worker.State),
+		Restarts:       worker.RestartCount,
+		CrashLooping:   worker.CrashLooping,
+		LastExitCode:   worker.LastExitCode,
+		LastExitReason: errtext.Clip(worker.LastExitReason),
+		Adopted:        worker.Adopted,
+	}
 }
