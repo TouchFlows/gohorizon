@@ -279,7 +279,9 @@ operator and a refusal would be the 503 the action returns.
   `lock.loss_count`, `lock.last_loss_at` and `lock.last_loss_reason`
   (`gohorizon_lock_losses_total`, `gohorizon_lock_last_loss_timestamp_seconds`) are written to Redis
   at the fence and read back at startup, so a single loss is still published after the instance that
-  suffered it has gone. The rule reads the record's age — `time() - last_loss_at < 15m` — so it can
+  suffered it has gone. The write is started at the fence, runs beside the drain and is joined before
+  the process returns, so a Redis silence that makes it retry does not delay the workers' stop: the
+  drain waits for the workers, never for the record. The rule reads the record's age — `time() - last_loss_at < 15m` — so it can
   carry a one-minute hold, which is why only one of the two lock rules is still allowed to have
   none. `lock.last_confirmed_at` and `lock.unconfirmed_renewals` remain the in-process state they
   were: the age of the last proof and the streak of renewals since, which is the alert with a window

@@ -1082,6 +1082,9 @@ func TestLockLossSurvivesRestart(t *testing.T) {
 
 	lost := make(chan error, 1)
 	first.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+	// The write runs beside the drain, so the record is complete once Run has joined it -- which is
+	// what waiting here stands in for.
+	first.lossWrites.Wait()
 
 	if fenced := (<-lost).Error(); !strings.Contains(fenced, "renewal has not confirmed ownership") {
 		t.Fatalf("fenced with %q, want the reason kept", fenced)
@@ -1138,6 +1141,7 @@ func TestLockLossRecordFailureOnlyLosesTheTrace(t *testing.T) {
 
 	lost := make(chan error, 1)
 	service.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+	service.lossWrites.Wait()
 
 	fenced := <-lost
 	if !errors.Is(fenced, ErrLockLost) {
@@ -1148,6 +1152,104 @@ func TestLockLossRecordFailureOnlyLosesTheTrace(t *testing.T) {
 	}
 	if service.Report().Lock.LossCount != 0 {
 		t.Errorf("loss_count = %d, want nothing claimed that was not recorded", service.Report().Lock.LossCount)
+	}
+}
+
+// blockingLockLoss holds the write open, so a test can look at what the fence does while a record is
+// in flight: the drain must start at once, and only the exit may wait for the write.
+type blockingLockLoss struct {
+	started chan struct{}
+	release chan struct{}
+	// hold bounds the write when the test does not release it, so a fence that waited for the
+	// write would overrun the bound and fail with a message instead of hanging the test binary.
+	hold time.Duration
+	once sync.Once
+
+	mu     sync.Mutex
+	count  int
+	at     time.Time
+	reason string
+}
+
+func (b *blockingLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time, reason string) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+	case <-time.After(b.hold):
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.count++
+	b.at, b.reason = at, reason
+	return b.count, nil
+}
+
+func (b *blockingLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return redis.LossRecord{Count: b.count, LastAt: b.at, Reason: b.reason}, nil
+}
+
+func (b *blockingLockLoss) snapshot() (int, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.count, b.reason
+}
+
+// TestFenceDoesNotWaitForTheLossRecord pins the order the fence needs: the workers start stopping
+// before the record is written. The write retries for lockLossAttempts x lockLossTimeout, so waiting
+// for it here would delay every handover by seconds exactly when Redis is the thing that failed. The
+// fence starts it, Run joins it before the process returns, and neither the drain nor the lock state
+// waits for it (docs/adr/0004).
+func TestFenceDoesNotWaitForTheLossRecord(t *testing.T) {
+	record := &blockingLockLoss{started: make(chan struct{}), release: make(chan struct{}), hold: 2 * time.Second}
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lot := make(chan error, 1)
+	began := time.Now()
+	service.fence(lot, errors.New("the lock is now held by another instance"))
+	blockedFor := time.Since(began)
+	if bound := lockLossAttempts * lockLossTimeout / 2; blockedFor >= bound {
+		t.Fatalf("fence took %s, want it to return without waiting for the write (the bound is %s, and the retries are %s)",
+			blockedFor, bound, lockLossAttempts*lockLossTimeout)
+	}
+
+	// The write is under way and still open, and Run has already been told to stop the workers. The
+	// wait is for the goroutine to be scheduled, not for the write: it never completes until released.
+	select {
+	case <-record.started:
+	case <-time.After(time.Second):
+		t.Fatal("fence returned without starting the record write")
+	}
+	select {
+	case err := <-lot:
+		if !errors.Is(err, ErrLockLost) {
+			t.Errorf("fence signalled %v, want ErrLockLost", err)
+		}
+	default:
+		t.Fatal("fence did not signal the loss while the write was in flight, so the drain waited for it")
+	}
+	if !service.Report().Lock.Degraded {
+		t.Error("lock is not degraded while the write is in flight, want the drain's reason published at once")
+	}
+	if count := service.Report().Lock.LossCount; count != 0 {
+		t.Errorf("loss_count = %d while the write is still open, want nothing claimed before it lands", count)
+	}
+
+	// The exit is what waits: releasing the write lands it, and the published lock carries it.
+	close(record.release)
+	service.lossWrites.Wait()
+	if count, reason := record.snapshot(); count != 1 || reason == "" {
+		t.Errorf("recorded count=%d reason=%q, want one write with the reason it was fenced for", count, reason)
+	}
+	if published := service.Report().Lock; published.LossCount != 1 || published.LastLossAt == 0 {
+		t.Errorf("lock = %+v, want the written loss published", published)
 	}
 }
 

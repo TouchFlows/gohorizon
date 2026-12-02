@@ -70,8 +70,8 @@ const (
 
 	// lockLossAttempts, lockLossTimeout and lockLossRetryDelay bound the write that records an
 	// ownership loss. Redis going silent is one of the ways ownership is lost, so the write is
-	// retried, and it still may not hold the exit open for longer than a few seconds
-	// (docs/adr/0004).
+	// retried; it runs beside the drain rather than before it, so these bound what the process waits
+	// for at exit and never what the workers wait for (docs/adr/0004).
 	lockLossAttempts   = 3
 	lockLossTimeout    = time.Second
 	lockLossRetryDelay = 250 * time.Millisecond
@@ -130,10 +130,14 @@ type Service struct {
 	client *redis.Client
 	// losses records an ownership loss where the next instance will read it. It is the client in
 	// production and an interface so a test can restart a service against the same record.
-	losses   lockLossStore
-	consumer *telemetry.Consumer
-	store    *metrics.Store
-	managers []*process.Manager
+	losses lockLossStore
+	// lossWrites tracks the loss records being written. The fence starts the write and returns, so
+	// the workers stop at once; Run waits for these before the process exits, because the record is
+	// the only trace that outlives it (docs/adr/0004).
+	lossWrites sync.WaitGroup
+	consumer   *telemetry.Consumer
+	store      *metrics.Store
+	managers   []*process.Manager
 
 	inspector     queueInspector
 	failer        failedJobStore
@@ -1062,6 +1066,11 @@ func (s *Service) Run(ctx context.Context) error {
 	s.consumer.Drain(drainCtx)
 	cancelDrain()
 
+	// The loss record is written beside all of the above, so it may still be in flight; the process
+	// must not exit with it half-done, or that exit leaves no durable trace of why it happened
+	// (docs/adr/0004). Its own attempts bound the wait.
+	s.lossWrites.Wait()
+
 	// The lock loss explains the exit, so it outranks a manager error that the same
 	// shutdown produced.
 	if lockLost != nil {
@@ -1127,10 +1136,10 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 // gracefully instead of sharing it with whoever owns the lock now.
 func (s *Service) fence(lost chan<- error, reason error) {
 	fenced := fmt.Errorf("%w (%v)", ErrLockLost, reason)
-	// Recorded first, because it is the only trace that outlives this process: the held gauge is
-	// reset by the next launch and the drain is shorter than a scrape interval, so a loss nobody
-	// observed in a scrape would otherwise never be published (docs/adr/0004).
-	s.recordLockLoss(fenced.Error())
+	// Started, not waited for: the record is the only trace that outlives this process, but it is
+	// written beside the drain rather than before it, because Redis going silent is both a cause of
+	// the loss and the reason the write retries (docs/adr/0004).
+	s.recordLockLossAsync(fenced.Error())
 	s.setLock(false, fenced.Error())
 	// Never blocks the loop's exit: Run may already be stopping for a signal.
 	select {
@@ -1200,8 +1209,23 @@ func (s *Service) loadLockLoss(ctx context.Context) {
 	s.lockLossReason = errtext.Clip(record.Reason)
 }
 
-// recordLockLoss writes the loss where the next instance will read it, before anything else
-// notices the exit. The write is retried because Redis going silent is one of the ways ownership is
+// recordLockLossAsync starts the durable write and returns at once. The fence is the moment the
+// workers have to start stopping: the drain may not wait out the write's retries, which is seconds
+// exactly when Redis is the thing that failed. Run waits for the write before the process returns,
+// so nothing is lost by not waiting here (docs/adr/0004).
+func (s *Service) recordLockLossAsync(reason string) {
+	if s.losses == nil {
+		return
+	}
+	s.lossWrites.Add(1)
+	go func() {
+		defer s.lossWrites.Done()
+		s.recordLockLoss(reason)
+	}()
+}
+
+// recordLockLoss writes the loss where the next instance will read it, beside the drain. The write is
+// retried because Redis going silent is one of the ways ownership is
 // lost, and bounded because a dead Redis must not hold the exit open; a loss that could not be
 // recorded is logged as such, and the reason the process manager carries is unchanged.
 func (s *Service) recordLockLoss(reason string) {
