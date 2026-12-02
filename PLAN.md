@@ -1,0 +1,64 @@
+# GoHorizon — plan and progress
+
+**Updated:** 2 December 2026, `82bc18b` on `main` (the lock-loss work is on top of that; the
+rehearsal record is committed with it).
+
+This file is the working plan: what the repository does today, what the current thread is, what was
+measured rather than assumed, and what is left. The strategic handoff it follows is
+`docs/GoHorizon-Universal-Implementation-Handoff.md`; the decisions are the ADRs under `docs/adr/`.
+
+## Where the work stands
+
+| Area | Status | Evidence |
+|---|---|---|
+| Redis/Laravel supervision | working | `internal/supervisor`, `tests/integration/e2e_test.go`, CI acceptance job |
+| Lock ownership | working, alerted | `internal/redis/lock.go`, `internal/supervisor/service.go`, ADR 0004 |
+| Lock-loss record | working, rehearsed | `internal/redis/loss.go`, ADR 0014 |
+| Prometheus export and rules | working, rule-tested | `internal/api/prometheus.go`, `deployments/prometheus/*.yml`, `promtool test rules` in CI |
+| Runbooks | current | `docs/runbook.md` |
+| RabbitMQ, second runtime | not started | Phase 3 of the handoff |
+| ns3086 rehearsal host | unreachable from this machine | no SSH target or DNS record found; rehearsal run locally instead |
+
+## Current thread: a lock loss must be alertable when it lasts seconds
+
+The instance that loses the lock stops its workers and exits, so every in-process sample is gone by
+the next scrape. Three commits moved the page off that state:
+
+- `9fa5a25` — `lock_held`, `lock.last_confirmed_at` and `lock.unconfirmed_renewals`; the unconfirmed
+  alert is the one with a window to act in.
+- `705c49b` / `11ca7a0` — `started_at` and `gohorizon_process_start_time_seconds`, so `changes()`
+  counts restarts rather than scrapes; `GoHorizonSupervisorRestartLoop`.
+- `2b63ad3` — the durable loss record in Redis (`lock.loss_count`, `lock.last_loss_at`,
+  `lock.last_loss_reason`), read back at startup, with `GoHorizonSupervisorLockLost` on the age of
+  the recorded instant and a one-minute hold.
+- `c0bb509` / `d33a673` — the record write runs beside the drain and `Run` joins it before returning;
+  `TestFenceDoesNotWaitForTheLossRecord` and `TestRunWaitsForTheLossRecordBeforeReturning` pin both
+  halves, and each fails when its join is removed.
+- `82bc18b` — the confirmation timestamp is published for reading (no rule reads it any more), and
+  the rehearsals below are recorded in ADR 0014 and the runbook.
+
+## Rehearsals (measured, not argued)
+
+Setup each time: throwaway Prometheus 3.16 with the shipped rules, Alertmanager 0.28, a webhook sink
+and a five-second scrape. Ports and data were temporary and are gone.
+
+| Scenario | What the scrapes saw | What paged |
+|---|---|---|
+| 21 instances draining for two seconds | `lock_held=0` in 5 of 21 drains, page resolved within five seconds | held-gauge rule, best effort |
+| Loss entirely between two failed scrapes | 26 samples all `lock_held=1`; `up` down for 8s | `GoHorizonSupervisorLockLost`, pending 16s later, fired at 09:37:59 |
+| Fence with Redis silent, so no record can be written | `lock_held=0` from the first failed renewal (8 scrapes), `up` 0 from the first scrape after exit | `GoHorizonSupervisorLockUnconfirmed` only (6 deliveries); `GoHorizonSupervisorLockLost` never fired |
+
+The third is the documented limit: the Redis that stops confirming ownership is the same Redis that
+cannot hold the record. The rehearsal confirms the coverage instead of the record — the unconfirmed
+alert carries the outage, and `up` carries the exit.
+
+## What is left
+
+- **Re-run the two durable rehearsals against the live stack on ns3086** once its address is given;
+  the numbers above came from local throwaway instances because that host does not resolve here.
+- **A SIGKILL during the drain** still loses the record: `Run` joins the write only on the lock-loss
+  path, and a kill has no join. Documented; not rehearsed.
+- **`changes()` undercounts a loop** that begins and ends between two failed scrapes; the recorded
+  loss is what pages through that, and the runbook says so.
+- **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not
+  started, and RabbitMQ is still Phase 3.

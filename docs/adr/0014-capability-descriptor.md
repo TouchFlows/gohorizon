@@ -301,7 +301,20 @@ operator and a refusal would be the 503 the action returns.
   this run only, but it is the instant an operator subtracts from now to see how much of the fence
   allowance is left. The record has one limit: Redis that never answered the fence cannot
   be written, so that loss is visible only as the target going down and as the restart loop, and the
-  log names it.
+  log names it. A rehearsal measured that limit instead of arguing it, with the real binary, a
+  dedicated Redis, Prometheus 3.16 on a five-second scrape and the shipped rules: killing Redis at
+  the source of the renewal produced four failed renewals over forty seconds, a fence at 12:17:37
+  (`renewal has not confirmed ownership for 50s`), three failed record attempts logged at 12:17:39
+  as `could not record the supervisor lock loss; this exit leaves no durable trace`, and an exit a
+  second later. Neither `gohorizon_lock_last_loss_timestamp_seconds` nor
+  `gohorizon_lock_losses_total` ever held a value, and `GoHorizonSupervisorLockLost` never fired — its
+  expression compares above zero, which a missing record never satisfies, so this alert cannot be the
+  one that covers this case. Nothing was silent anyway: `gohorizon_lock_held` read 0 from the first
+  failed renewal (eight scrapes before the exit), `GoHorizonSupervisorLockUnconfirmed` was firing by
+  the third, and `up` went 0 on the first scrape after the exit; the webhook sink received six
+  deliveries, every one of them the unconfirmed alert. The unrecorded loss is covered by the alert
+  that precedes the fence and by the target going down — which is what the runbook tells an operator
+  to read — and never by the loss rule.
 - A restart resets the lock, so the cycle needed a sample of its own. Every in-process lock sample
   above is over in seconds and every launch puts it back in the startup window, so an instance that
   loses ownership, drains, exits and is started again repeated for hours with both lock rules quiet
