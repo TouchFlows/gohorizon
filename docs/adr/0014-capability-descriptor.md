@@ -292,7 +292,17 @@ operator and a refusal would be the 503 the action returns.
   in fifteen minutes is the restart count, it counts a restart even when no scrape saw the state
   between two of them, and the five-minute hold lets a burst that stopped resolve. Promtool cases
   pin a restart every minute firing, two restarts in the window staying quiet, and one restart
-  staying quiet however long the instance has run since.
+  staying quiet however long the instance has run since. A rehearsal against a throwaway
+  Prometheus 3.16 and Alertmanager 0.28, with a five-second scrape and a fake supervisor instance
+  that drained for two seconds, measured both halves of this: `GoHorizonSupervisorLockLost` caught
+  5 of 21 drains, each firing and resolving within five seconds, while `changes()` reported 20
+  restarts from 21 instances across 38 failed scrapes. So the lock rule is a best-effort page — it
+  fires only when a scrape lands inside the drain, and the loop can repeat between those — and the
+  restart count is the reliable signal for the cycle. The count is of observed start instants,
+  which is the limit worth recording: a life that begins and ends entirely between two failed
+  scrapes collapses into one change, so a loop flapping faster than the scrape interval undercounts
+  and pages later than it should. Neither observation changes a rule; they are what the shipped
+  expressions do, and the reason the holdless lock rule must not be read as a reliable one.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the
