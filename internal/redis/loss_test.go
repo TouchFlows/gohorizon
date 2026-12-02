@@ -86,3 +86,62 @@ func TestLockLossRecordOutlivesTheClient(t *testing.T) {
 		t.Errorf("last_at = %v, want the later loss's instant", next.LastAt)
 	}
 }
+
+// TestStartCountSharesTheLossRecord is the launch count beside of the loss: written by the same
+// client that is about to supervise, read by the instance that replaces it, and independent of the
+// loss count so a restart that lost nothing still increments it (docs/adr/0014).
+func TestStartCountSharesTheLossRecord(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("starttest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, keys.SupervisorLockLoss()).Err()
+		_ = client.Close()
+	}()
+
+	before, err := client.SupervisorLockLoss(ctx)
+	if err != nil {
+		t.Fatalf("SupervisorLockLoss before any launch: %v", err)
+	}
+	if before.Starts != 0 {
+		t.Fatalf("starts = %d, want none recorded before the first launch", before.Starts)
+	}
+
+	for want := 1; want <= 3; want++ {
+		got, err := client.RecordSupervisorStart(ctx)
+		if err != nil {
+			t.Fatalf("RecordSupervisorStart: %v", err)
+		}
+		if got != want {
+			t.Errorf("starts = %d, want %d", got, want)
+		}
+	}
+
+	// A restart: a new client reads the count back, and the loss count is still where it was.
+	restarted, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer restarted.Close()
+	record, err := restarted.SupervisorLockLoss(ctx)
+	if err != nil {
+		t.Fatalf("SupervisorLockLoss after the restart: %v", err)
+	}
+	if record.Starts != 3 {
+		t.Errorf("starts = %d, want the recorded 3", record.Starts)
+	}
+	if record.Count != 0 {
+		t.Errorf("count = %d, want the launch count not to look like a loss", record.Count)
+	}
+}

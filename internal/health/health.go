@@ -14,7 +14,12 @@ type Report struct {
 	// measured from. Uptime is a number that rises with every read, so it cannot say that the
 	// process changed; this can, and /metrics exports it as the sample a restart is counted from
 	// (docs/adr/0014).
-	StartedAt    int64        `json:"started_at,omitempty"`
+	StartedAt int64 `json:"started_at,omitempty"`
+	// Starts is how many launches this application's supervisor has recorded, kept in Redis beside
+	// the loss record so it survives the restart it counts. A life that begins and ends between two
+	// scrapes never exposes a start instant, so this is the count a restart loop is read from; 0 is a
+	// launch that could not record itself (docs/adr/0014).
+	Starts       int          `json:"starts,omitempty"`
 	Lock         Lock         `json:"lock"`
 	Telemetry    Telemetry    `json:"telemetry"`
 	Queues       Queues       `json:"queues"`

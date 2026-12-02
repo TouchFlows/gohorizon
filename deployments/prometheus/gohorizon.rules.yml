@@ -146,12 +146,18 @@ groups:
       # Both rules above describe states that last seconds, and every launch puts their samples back
       # in the startup window: last_confirmed_at returns to 0 and the streak to 0. A supervisor that
       # keeps losing ownership therefore drains, exits, starts, acquires and loses it again with
-      # both lock rules quiet, unless a scrape happens to land inside the drain. The process's own
-      # start is what survives that -- a new value after each restart, so `changes()` over it counts
-      # restarts, including ones no scrape saw the state between. Three in a quarter hour is a loop
-      # rather than a deploy or a hand restart, and the hold lets a cycle that stopped resolve.
+      # both lock rules quiet, unless a scrape happens to land inside the drain. The launch count is
+      # what survives that: it is recorded in Redis before the lock is attempted, so it counts a
+      # launch that never owned the pool and a burst of lives shorter than the scrape interval that
+      # no scrape saw at all. Counting changes in the start instant undercounted exactly those -- 21
+      # instances produced 20 changes, and six lives inside one interval produced none -- while a
+      # counter's delta between any two samples is the whole truth. Three starts in a quarter hour
+      # is a loop rather than a deploy or a hand restart, and the hold lets a cycle that stopped
+      # resolve. The one case still unseen is a burst that both begins and ends before the counter
+      # is ever scraped: its first sample is already the total, so there is no delta, and the
+      # recorded loss is the page that carries it (docs/adr/0014).
       - alert: GoHorizonSupervisorRestartLoop
-        expr: changes(gohorizon_process_start_time_seconds[15m]) >= 3
+        expr: increase(gohorizon_supervisor_starts_total[15m]) >= 3
         for: 5m
         labels:
           severity: critical

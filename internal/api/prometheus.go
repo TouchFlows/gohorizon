@@ -22,10 +22,16 @@ const (
 	metricUp = "gohorizon_up"
 	// metricProcessStart is the process's own start. Every lock sample below is put back in the
 	// startup window by the next launch, so an instance that loses ownership, drains, exits and is
-	// started again leaves nothing for a hold to catch; this instant survives that, and changes()
-	// over it counts restarts rather than scrapes (docs/adr/0014).
+	// started again leaves nothing for a hold to catch; this instant survives that, and its age is
+	// the current run's uptime. Restarts are counted from the recorded total below rather than from
+	// this sample's changes, because a life shorter than the scrape interval never exposes it
+	// (docs/adr/0014).
 	metricProcessStart = "gohorizon_process_start_time_seconds"
-	metricLockHeld     = "gohorizon_lock_held"
+	// metricSupervisorStarts is the launch count the supervisor records in Redis before it attempts
+	// the lock, so it counts a launch that never owns the pool and a burst of lives that no scrape
+	// saw. It is a counter across restarts, not since this process started (docs/adr/0014).
+	metricSupervisorStarts = "gohorizon_supervisor_starts_total"
+	metricLockHeld         = "gohorizon_lock_held"
 	// metricLockLastConfirmed dates the last proof of ownership, for an operator reading a scrape
 	// rather than for a rule: no shipped rule reads it, because the instance that loses the lock
 	// exits and the next launch dates its own acquisition instead. The page is written on the
@@ -109,6 +115,13 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricProcessStart, "gauge",
 		"Unix seconds when this process started, unchanged until it restarts.")
 	writeSample(&b, metricProcessStart, int(report.StartedAt))
+
+	// Beside the loss record, because it is written there: a counter a restart does not reset is the
+	// only way a burst of lives shorter than the scrape interval leaves a trace a rule can read
+	// (docs/adr/0014).
+	writeFamily(&b, metricSupervisorStarts, "counter",
+		"Supervisor launches recorded for this application, kept across restarts.")
+	writeSample(&b, metricSupervisorStarts, report.Starts)
 
 	held := 0
 	if report.Lock.Held {

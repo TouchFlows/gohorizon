@@ -1042,6 +1042,7 @@ type fakeLockLoss struct {
 	count  int
 	at     time.Time
 	reason string
+	starts int
 	err    error
 }
 
@@ -1057,13 +1058,77 @@ func (f *fakeLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time,
 	return f.count, nil
 }
 
+func (f *fakeLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.starts++
+	return f.starts, nil
+}
+
 func (f *fakeLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return redis.LossRecord{}, f.err
 	}
-	return redis.LossRecord{Count: f.count, LastAt: f.at, Reason: f.reason}, nil
+	return redis.LossRecord{Count: f.count, LastAt: f.at, Reason: f.reason, Starts: f.starts}, nil
+}
+
+// TestStartCountIsRecordedBesideTheLoss pins the count a restart loop is read from. A life that
+// begins and ends between two scrapes never exposes a start instant, so the launch is counted in the
+// same durable record as the loss, before the lock is attempted -- a launch that never owns the pool
+// is exactly the fast exit a loop is made of (docs/adr/0014).
+func TestStartCountIsRecordedBesideTheLoss(t *testing.T) {
+	record := &fakeLockLoss{}
+	first := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	first.recordStart(context.Background())
+	if got := first.Report().Starts; got != 1 {
+		t.Fatalf("starts = %d after one launch, want 1", got)
+	}
+
+	// The restart: nothing of the first launch survives in its memory, only the record.
+	restarted := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	restarted.loadLockLoss(context.Background())
+	if got := restarted.Report().Starts; got != 1 {
+		t.Errorf("starts = %d before this launch records itself, want the recorded 1", got)
+	}
+	restarted.recordStart(context.Background())
+	if got := restarted.Report().Starts; got != 2 {
+		t.Errorf("starts = %d after the restart, want 2", got)
+	}
+}
+
+// TestUnrecordableStartLeavesTheCountAtTheLastRecord is the limit of the count, and the reason the
+// loss record is still the page for a burst nobody scraped: a launch that cannot write its count
+// logs it and supervises anyway, because Redis that cannot answer also refuses the lock a moment
+// later (docs/adr/0014).
+func TestUnrecordableStartLeavesTheCountAtTheLastRecord(t *testing.T) {
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   &fakeLockLoss{err: errors.New("redis: i/o timeout")},
+	}
+	service.recordStart(context.Background())
+	if got := service.Report().Starts; got != 0 {
+		t.Errorf("starts = %d, want the count left where the record was", got)
+	}
 }
 
 // TestLockLossSurvivesRestart is the point of recording a loss in Redis. A page written on the held
@@ -1169,6 +1234,7 @@ type blockingLockLoss struct {
 	count  int
 	at     time.Time
 	reason string
+	starts int
 }
 
 func (b *blockingLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time, reason string) (int, error) {
@@ -1184,10 +1250,19 @@ func (b *blockingLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.T
 	return b.count, nil
 }
 
+// RecordSupervisorStart answers at once: it is written before the lock is attempted, so it must not
+// hold a launch behind the loss write this fake blocks (docs/adr/0014).
+func (b *blockingLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.starts++
+	return b.starts, nil
+}
+
 func (b *blockingLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return redis.LossRecord{Count: b.count, LastAt: b.at, Reason: b.reason}, nil
+	return redis.LossRecord{Count: b.count, LastAt: b.at, Reason: b.reason, Starts: b.starts}, nil
 }
 
 func (b *blockingLockLoss) snapshot() (int, string) {
@@ -1978,6 +2053,14 @@ type delayedLockLoss struct {
 	mu     sync.Mutex
 	count  int
 	reason string
+	starts int
+}
+
+func (d *delayedLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.starts++
+	return d.starts, nil
 }
 
 func (d *delayedLockLoss) RecordSupervisorLockLoss(_ context.Context, _ time.Time, reason string) (int, error) {

@@ -113,6 +113,7 @@ type capabilityProbe interface {
 type lockLossStore interface {
 	RecordSupervisorLockLoss(ctx context.Context, at time.Time, reason string) (int, error)
 	SupervisorLockLoss(ctx context.Context) (redis.LossRecord, error)
+	RecordSupervisorStart(ctx context.Context) (int, error)
 }
 
 // failedJobStore is the adapter surface the failed-job read and the two actions go through,
@@ -213,7 +214,12 @@ type Service struct {
 	lockLossCount  int
 	lockLossAt     time.Time
 	lockLossReason string
-	queueDepth     health.Queues
+	// startCount is how many launches this application's supervisor has recorded, as last read or
+	// written. It is written at the top of Run, before the lock is attempted, and it is the count a
+	// restart loop is read from: a life that begins and ends between two scrapes leaves the start
+	// instant unseen, but it still incremented this (docs/adr/0014). Written under mu.
+	startCount int
+	queueDepth health.Queues
 	// queueFailures counts the failed samples since the last one that answered, so a single
 	// blip cannot blank the queue screen while it is still the only evidence that the loop is
 	// running. Written under mu with the sample it belongs to.
@@ -962,6 +968,10 @@ func (s *Service) noteStopReason(worker, reason string) {
 // final pass, so the event for a job that finishes during the stop is accounted for by
 // the process that ran it.
 func (s *Service) Run(ctx context.Context) error {
+	// Counted before the lock is attempted: a launch that never acquires the pool exits at once, and
+	// a series of those is the loop this count exists to make visible (docs/adr/0014).
+	s.recordStart(ctx)
+
 	acquired, err := s.client.AcquireSupervisorLock(ctx, s.owner, lockTTL)
 	if err != nil {
 		return err
@@ -1189,6 +1199,28 @@ func (s *Service) noteUnconfirmedLock(err error) {
 	s.lockUnconfirmed++
 }
 
+// recordStart counts this launch in the durable record. It is not retried and never refuses
+// supervision: Redis that cannot answer is also a lock that cannot be acquired, so the launch fails
+// on its own terms a moment later — and the count, like the loss, is only as good as the record it
+// is written to (docs/adr/0014).
+func (s *Service) recordStart(ctx context.Context) {
+	if s.losses == nil {
+		return
+	}
+	startCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	starts, err := s.losses.RecordSupervisorStart(startCtx)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("could not record this supervisor start; the restart count undercounts", "error", err)
+		}
+		return
+	}
+	s.mu.Lock()
+	s.startCount = starts
+	s.mu.Unlock()
+}
+
 // loadLockLoss reads the durable record at startup. A record that cannot be read is a missing
 // history, never a reason to refuse supervision.
 func (s *Service) loadLockLoss(ctx context.Context) {
@@ -1207,6 +1239,7 @@ func (s *Service) loadLockLoss(ctx context.Context) {
 	s.lockLossCount = record.Count
 	s.lockLossAt = record.LastAt
 	s.lockLossReason = errtext.Clip(record.Reason)
+	s.startCount = record.Starts
 }
 
 // recordLockLossAsync starts the durable write and returns at once. The fence is the moment the
@@ -1292,6 +1325,7 @@ func (s *Service) Report() health.Report {
 	held, lockErr := s.lockHeld, s.lockErr
 	confirmed, unconfirmed := s.lockConfirmed, s.lockUnconfirmed
 	lossCount, lossAt, lossReason := s.lockLossCount, s.lockLossAt, s.lockLossReason
+	starts := s.startCount
 	queues := s.queueDepth
 	s.mu.Unlock()
 
@@ -1311,6 +1345,7 @@ func (s *Service) Report() health.Report {
 		Version:       version.Version,
 		UptimeSeconds: int64(time.Since(s.started).Seconds()),
 		StartedAt:     unixSeconds(s.started),
+		Starts:        starts,
 		Lock: health.Lock{
 			Held:                held,
 			Degraded:            lockErr != "",

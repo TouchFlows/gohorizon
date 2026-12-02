@@ -50,9 +50,12 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	body := recorder.Body.String()
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
-		// The process's own start, written even before a stub has one: the series a restart is
-		// counted from, so it must exist from the first scrape.
+		// The process's own start, written even before a stub has one: the age an operator reads a
+		// run's uptime from, so it must exist from the first scrape.
 		"# TYPE gohorizon_process_start_time_seconds gauge\ngohorizon_process_start_time_seconds 0\n",
+		// The launch count, recorded in Redis before the lock is attempted, so it survives the
+		// restart it counts and a burst of lives no scrape saw still moves it (docs/adr/0014).
+		"# TYPE gohorizon_supervisor_starts_total counter\ngohorizon_supervisor_starts_total 0\n",
 		"# TYPE gohorizon_lock_held gauge\ngohorizon_lock_held 1\n",
 		// The lock's freshness, not only its held state: the two numbers an alert on a lock
 		// loss is written against, because the loss itself ends in seconds.
@@ -312,6 +315,19 @@ func TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible(t *testing.T) 
 		if !strings.Contains(at, "\ngohorizon_process_start_time_seconds 1763599600\n") {
 			t.Errorf("uptime %d moved the start sample:\n%s", uptime, at)
 		}
+	}
+}
+
+// TestMetricsExpositionReportsTheStartCount is the launch count beside the loss record: a total that
+// a restart does not reset, so a burst of lives shorter than the scrape interval still leaves a
+// number a rule can read (docs/adr/0014).
+func TestMetricsExpositionReportsTheStartCount(t *testing.T) {
+	report := prometheusReport()
+	report.Starts = 7
+
+	body := get(t, &stubProvider{report: report}, "/metrics").Body.String()
+	if want := "\ngohorizon_supervisor_starts_total 7\n"; !strings.Contains(body, want) {
+		t.Errorf("body has no %q\n%s", want, body)
 	}
 }
 

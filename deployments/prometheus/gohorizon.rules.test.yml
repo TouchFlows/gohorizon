@@ -354,20 +354,19 @@ tests:
         alertname: GoHorizonSupervisorLockUnconfirmed
         exp_alerts: []
 
-  # The cycle the unconfirmed-renewal rule cannot see. Each restart puts that sample back in the startup
-  # window, so an instance that loses ownership, drains and exits every minute would never be
-  # pending on either of them; this series is the one that keeps a record. It is pending from the
-  # third restart and fires once the five-minute hold has passed, so a burst that stopped is not a
-  # page.
+  # The cycle the unconfirmed-renewal rule cannot see. The launch count is recorded in Redis before
+  # the lock is attempted, so it rises for every launch, including ones whose lives are shorter than
+  # the scrape interval and ones that never acquire the pool. Three starts in a quarter hour is a
+  # loop rather than a deploy; the hold lets a burst that stopped resolve.
   - interval: 1m
     input_series:
-      - series: gohorizon_process_start_time_seconds
-        values: "0x3 100+100x30"
+      - series: gohorizon_supervisor_starts_total
+        values: "1x2 2x2 3+1x26"
     alert_rule_test:
       - eval_time: 6m
         alertname: GoHorizonSupervisorRestartLoop
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 20m
         alertname: GoHorizonSupervisorRestartLoop
         exp_alerts:
           - exp_labels:
@@ -376,28 +375,60 @@ tests:
               summary: "This supervisor has started three or more times in fifteen minutes, so it is exiting in a loop instead of supervising its pool."
               runbook: "docs/runbook.md#gohorizonsupervisorrestartloop"
 
-  # Two starts in a quarter of an hour is a deploy, a recycle or a hand restart, not a loop: the
-  # threshold is three, and this case would fire a rule that counted any change at all.
+  # A growable total is not a loop by itself: a supervisor that has been launched twice and sat there
+  # since reads the same count for the whole window and is not pending.
   - interval: 1m
     input_series:
-      - series: gohorizon_process_start_time_seconds
-        values: "0x10 100x10 200x30"
+      - series: gohorizon_supervisor_starts_total
+        values: "5x40"
     alert_rule_test:
-      - eval_time: 22m
+      - eval_time: 20m
         alertname: GoHorizonSupervisorRestartLoop
         exp_alerts: []
-      - eval_time: 30m
+      - eval_time: 35m
         alertname: GoHorizonSupervisorRestartLoop
         exp_alerts: []
 
-  # One restart, however long the instance has been up since, is nothing: the start instant changes
-  # once and the count stays at one for the whole window.
+  # The burst the start instant undercounted: five launches between two scrapes are one jump in the
+  # total, and the delta is five rather than the single change a changing instant showed. Nothing is
+  # pending before the jump.
   - interval: 1m
     input_series:
-      - series: gohorizon_process_start_time_seconds
-        values: "0x20 100x20"
+      - series: gohorizon_supervisor_starts_total
+        values: "1x8 6x20"
     alert_rule_test:
-      - eval_time: 30m
+      - eval_time: 5m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "This supervisor has started three or more times in fifteen minutes, so it is exiting in a loop instead of supervising its pool."
+              runbook: "docs/runbook.md#gohorizonsupervisorrestartloop"
+
+  # Two starts in the window is a deploy, a recycle or a hand restart, not a loop: the threshold is
+  # three, and this case would fire a rule that counted any growth at all.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_supervisor_starts_total
+        values: "1x8 3x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+
+  # The residual limit, pinned so a later change cannot claim the count covers it: a burst that both
+  # begins and ends before the counter is ever scraped leaves its first sample already at the total,
+  # so there is no delta to read. The recorded loss is the page that carries that case (docs/adr/0014).
+  - interval: 1m
+    input_series:
+      - series: gohorizon_supervisor_starts_total
+        values: "6x40"
+    alert_rule_test:
+      - eval_time: 25m
         alertname: GoHorizonSupervisorRestartLoop
         exp_alerts: []
 

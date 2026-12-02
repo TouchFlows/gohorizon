@@ -335,31 +335,36 @@ operator and a refusal would be the 503 the action returns.
   loses ownership, drains, exits and is started again repeated for hours with both lock rules quiet
   — unless a scrape happened to land inside the drain, which is luck rather than monitoring. The
   recorded loss closed half of that; this is what says the cycle is repeating.
-  `started_at` (`gohorizon_process_start_time_seconds`) is the process's own start, and it is a
-  start instant rather than an uptime on purpose: uptime rises with every scrape, so `changes()`
-  over it would count scrapes, while this value changes only when the process does. Three changes
-  in fifteen minutes is the restart count, it counts a restart even when no scrape saw the state
-  between two of them, and the five-minute hold lets a burst that stopped resolve. Promtool cases
-  pin a restart every minute firing, two restarts in the window staying quiet, and one restart
-  staying quiet however long the instance has run since. A rehearsal against a throwaway
-  Prometheus 3.16 and Alertmanager 0.28, with a five-second scrape and a fake supervisor instance
-  that drained for two seconds, measured both halves of this: `GoHorizonSupervisorLockLost` caught
-  5 of 21 drains, each firing and resolving within five seconds, while `changes()` reported 20
-  restarts from 21 instances across 38 failed scrapes. That rehearsal is what replaced the lock
-  rule with the durable record above: the record keeps the loss rule firing for fifteen minutes
-  after each loss, so it pages once per cycle, and the restart count is what says the cycle is
-  repeating. The count is of observed start instants,
-  which is the limit worth recording: a life that begins and ends entirely between two scrapes never
-  answers one, so it leaves no sample and contributes no change at all. That was rehearsed with six
-  two-second lives phased inside a thirty-second scrape interval, each recording the loss its fence
-  would have: both scrapes in that window failed, `up` read 0 for each,
-  `count(gohorizon_process_start_time_seconds)` stayed 0, `changes()` over fifteen minutes read 0,
-  and `GoHorizonSupervisorRestartLoop` never appeared. The record carried the loop instead — six losses, the last at +41s, had
-  `GoHorizonSupervisorLockLost` firing and delivered three times — and only a later sixty-second life
-  gave the series its first sample, still with zero changes. The earlier twenty-one-instance rehearsal
-  produced twenty changes only because some of those lives did overlap a scrape; six lives that never
-  did produced none. The count's limit is not a rule change; it is what `changes()` does, and the
-  reason a single loss is carried by the record rather than by the restart count.
+  `started_at` (`gohorizon_process_start_time_seconds`) is the process's own start, and its age is
+  the current run's uptime; the restart count is no longer read from it. `changes()` over a start
+  instant counts only the changes a scrape saw, and rehearsals measured both ways that misses: the
+  earlier twenty-one instances produced twenty changes across thirty-eight failed scrapes, and six
+  two-second lives phased inside a thirty-second scrape interval produced none — both scrapes in
+  that window failed, the series had no sample at all, `changes()` read 0 and
+  `GoHorizonSupervisorRestartLoop` never appeared, while the six losses those lives recorded had
+  `GoHorizonSupervisorLockLost` firing and delivered three times.
+  So the launch count is recorded where the loss is: the same durable hash carries `starts`,
+  incremented by `Run` before the lock is attempted, so a launch that never owns the pool counts too.
+  It is published as `gohorizon_supervisor_starts_total` and the rule reads
+  `increase(gohorizon_supervisor_starts_total[15m]) >= 3`. A counter's delta between any two samples
+  is the whole truth in between: the five launches that collapsed into one change now read as five,
+  and a burst no scrape landed in still shows as a jump once a scrape lands on either side of it.
+  Three starts in fifteen minutes is a loop rather than a deploy or a hand restart, and the
+  five-minute hold lets a burst that stopped resolve. Promtool cases pin a launch every minute
+  firing, a jump of five between two scrapes firing, a flat total quiet however high it is, two
+  starts quiet, and one launch quiet.
+  What the counter cannot see is a burst that both begins and ends before it is ever scraped: the
+  first sample is already the total, so there is no delta. That residual is pinned as a promtool
+  case, and it is why the loss record remains the page for a loop nobody observed — the record keeps
+  `GoHorizonSupervisorLockLost` firing for fifteen minutes after each loss. The count is also only
+  as good as its write: a launch that cannot reach Redis logs `could not record this supervisor
+  start; the restart count undercounts` and supervises anyway, because Redis that cannot answer
+  refuses the lock a moment later.
+  The three scrape-level outcomes this section quotes — six lives no scrape saw, five launches between
+  two scrapes, and a loss over before the next scrape — are cases in the repo-owned fixture at
+  `tests/rehearsal`, behind the `rehearsal` build tag, which replays each against these rules through
+  a real Prometheus and Alertmanager. The two gaps that need the real binary rather than a scripted
+  target — an unrecordable fence and a SIGKILL at the fence — are named there as still to build.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the

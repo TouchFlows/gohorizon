@@ -62,9 +62,20 @@ alert carries the outage, and `up` carries the exit.
   line appeared, with Redis frozen so its memory survived, the write never landed — no `could not
   record` line, no loss metric, and the resumed Redis had no loss key, so the next start reported
   `loss_count` 0. `Run` joins the write only when it returns, and a kill returns from nothing.
-- **`changes()` undercounts a loop** that begins and ends between two scrapes — rehearsed: six
-  two-second lives inside a thirty-second interval left no start sample and `changes()` 0, so the
-  restart loop alert stayed quiet while the six recorded losses had `GoHorizonSupervisorLockLost`
-  firing. The recorded loss is what pages through that, and the runbook says so.
+- **The restart count is durable.** `gohorizon_supervisor_starts_total` is incremented in Redis
+  beside the loss record before the lock is attempted, so a launch that never owned the pool and a
+  life no scrape saw both count; `GoHorizonSupervisorRestartLoop` now reads
+  `increase(...[15m]) >= 3` instead of `changes()` over the start instant. The residual — a burst
+  that begins and ends before the counter is ever scraped — is pinned in promtool and still pages
+  through `GoHorizonSupervisorLockLost`.
+- **A burst nobody bracketed is still uncounted.** The launch count fixed the undercount for every
+  loop a scrape brackets, but six lives that both begin and end before the first sample leave the
+  counter's first sample already at the total, so `increase()` has no delta. That is pinned in
+  promtool and in the fixture, and `GoHorizonSupervisorLockLost` remains the page for it.
+- **The rehearsals are a fixture.** `tests/rehearsal` replays three of the five gaps — short lives
+  between scrapes, five launches between two scrapes, a loss between scrapes — through a real
+  Prometheus and Alertmanager, asserting metrics, alert states and a webhook delivery. The
+  unrecordable fence and the SIGKILL are documented there as the remaining two, because they need
+  the real binary rather than a scripted target.
 - **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not
   started, and RabbitMQ is still Phase 3.
