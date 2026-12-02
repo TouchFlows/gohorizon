@@ -5,16 +5,21 @@ import "github.com/gohorizon/gohorizon/internal/adapter"
 // Report is the /api/v1/health payload and the single source of truth for whether
 // GoHorizon is doing its job.
 type Report struct {
-	Status        string       `json:"status"`
-	Version       string       `json:"version"`
-	Application   string       `json:"application,omitempty"`
-	Environment   string       `json:"environment,omitempty"`
-	UptimeSeconds int64        `json:"uptime_seconds"`
-	Lock          Lock         `json:"lock"`
-	Telemetry     Telemetry    `json:"telemetry"`
-	Queues        Queues       `json:"queues"`
-	Capabilities  Capabilities `json:"capabilities"`
-	Supervisors   []Supervisor `json:"supervisors"`
+	Status        string `json:"status"`
+	Version       string `json:"version"`
+	Application   string `json:"application,omitempty"`
+	Environment   string `json:"environment,omitempty"`
+	UptimeSeconds int64  `json:"uptime_seconds"`
+	// StartedAt is when this process started, in unix seconds: the instant the uptime above is
+	// measured from. Uptime is a number that rises with every read, so it cannot say that the
+	// process changed; this can, and /metrics exports it as the sample a restart is counted from
+	// (docs/adr/0014).
+	StartedAt    int64        `json:"started_at,omitempty"`
+	Lock         Lock         `json:"lock"`
+	Telemetry    Telemetry    `json:"telemetry"`
+	Queues       Queues       `json:"queues"`
+	Capabilities Capabilities `json:"capabilities"`
+	Supervisors  []Supervisor `json:"supervisors"`
 }
 
 // Capabilities is what the application said about itself and whether this service can act on

@@ -1193,6 +1193,7 @@ func (s *Service) Report() health.Report {
 		Status:        "ok",
 		Version:       version.Version,
 		UptimeSeconds: int64(time.Since(s.started).Seconds()),
+		StartedAt:     unixSeconds(s.started),
 		Lock: health.Lock{
 			Held:                held,
 			Degraded:            lockErr != "",

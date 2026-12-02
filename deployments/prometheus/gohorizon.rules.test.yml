@@ -352,6 +352,53 @@ tests:
         alertname: GoHorizonSupervisorLockUnconfirmed
         exp_alerts: []
 
+  # The cycle the two lock rules cannot see. Each restart puts the lock samples back in the startup
+  # window, so an instance that loses ownership, drains and exits every minute would never be
+  # pending on either of them; this series is the one that keeps a record. It is pending from the
+  # third restart and fires once the five-minute hold has passed, so a burst that stopped is not a
+  # page.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_process_start_time_seconds
+        values: "0x3 100+100x30"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "This supervisor has started three or more times in fifteen minutes, so it is exiting in a loop instead of supervising its pool."
+              runbook: "docs/runbook.md#gohorizonsupervisorrestartloop"
+
+  # Two starts in a quarter of an hour is a deploy, a recycle or a hand restart, not a loop: the
+  # threshold is three, and this case would fire a rule that counted any change at all.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_process_start_time_seconds
+        values: "0x10 100x10 200x30"
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+
+  # One restart, however long the instance has been up since, is nothing: the start instant changes
+  # once and the count stays at one for the whole window.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_process_start_time_seconds
+        values: "0x20 100x20"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GoHorizonSupervisorRestartLoop
+        exp_alerts: []
+
   # A pool configured for two workers and running one: the shortfall is pending from the third
   # minute and fires once five minutes of it have passed, so a recycle that takes a moment to
   # replace its worker does not page anyone.

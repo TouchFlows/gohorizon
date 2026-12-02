@@ -19,8 +19,13 @@ const prometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
 // The metric names are part of the contract an alerting rule or a panel is written
 // against, so they are fixed and renamed only as a breaking change.
 const (
-	metricUp       = "gohorizon_up"
-	metricLockHeld = "gohorizon_lock_held"
+	metricUp = "gohorizon_up"
+	// metricProcessStart is the process's own start. Every lock sample below is put back in the
+	// startup window by the next launch, so an instance that loses ownership, drains, exits and is
+	// started again leaves nothing for a hold to catch; this instant survives that, and changes()
+	// over it counts restarts rather than scrapes (docs/adr/0014).
+	metricProcessStart = "gohorizon_process_start_time_seconds"
+	metricLockHeld     = "gohorizon_lock_held"
 	// metricLockLastConfirmed dates the last proof of ownership. A lock loss ends with the
 	// instance stopping its workers and exiting, which is shorter than any hold a rule would use,
 	// so the state is exported in a form an alert can be written against immediately: the age of
@@ -87,6 +92,14 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricUp, "gauge",
 		"1 while GoHorizon answers a scrape; a failed scrape is the absence of this sample.")
 	writeSample(&b, metricUp, 1)
+
+	// A start instant rather than an uptime: uptime rises with every scrape, so counting changes in
+	// it would count scrapes, while this changes only when the process does. It is written here,
+	// before the lock, because it is what a restart is seen through: the lock samples below are
+	// reset to the startup window on every launch (docs/adr/0014).
+	writeFamily(&b, metricProcessStart, "gauge",
+		"Unix seconds when this process started, unchanged until it restarts.")
+	writeSample(&b, metricProcessStart, int(report.StartedAt))
 
 	held := 0
 	if report.Lock.Held {

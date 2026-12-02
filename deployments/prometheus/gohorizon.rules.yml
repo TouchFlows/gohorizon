@@ -144,6 +144,22 @@ groups:
           summary: "This instance has stopped owning the supervisor lock, so it is draining its workers and the pool belongs to another instance or to nobody."
           runbook: "docs/runbook.md#gohorizonsupervisorlocklost"
 
+      # Both rules above describe states that last seconds, and every launch puts their samples back
+      # in the startup window: last_confirmed_at returns to 0 and the streak to 0. A supervisor that
+      # keeps losing ownership therefore drains, exits, starts, acquires and loses it again with
+      # both lock rules quiet, unless a scrape happens to land inside the drain. The process's own
+      # start is what survives that -- a new value after each restart, so `changes()` over it counts
+      # restarts, including ones no scrape saw the state between. Three in a quarter hour is a loop
+      # rather than a deploy or a hand restart, and the hold lets a cycle that stopped resolve.
+      - alert: GoHorizonSupervisorRestartLoop
+        expr: changes(gohorizon_process_start_time_seconds[15m]) >= 3
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "This supervisor has started three or more times in fifteen minutes, so it is exiting in a loop instead of supervising its pool."
+          runbook: "docs/runbook.md#gohorizonsupervisorrestartloop"
+
       # A count compared to a number: the running gauge has no sample for a state nobody is in,
       # so the zero series stands in for a supervisor whose whole pool is down, and the desired
       # gauge is what makes "one short" a question a rule can ask. Five minutes of hold lets a

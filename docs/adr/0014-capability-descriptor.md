@@ -282,6 +282,17 @@ operator and a refusal would be the 503 the action returns.
   debounce a hold would provide is in the state instead, and a rule-file test pins that the two
   lock rules are the only ones allowed to carry no hold, so a third silent exception cannot
   appear.
+- A restart resets the lock, so the cycle needed a sample of its own. Every lock state above is
+  over in seconds and every launch puts its samples back in the startup window, so an instance that
+  loses ownership, drains, exits and is started again can repeat for hours with both lock rules
+  quiet — unless a scrape happens to land inside the drain, which is luck rather than monitoring.
+  `started_at` (`gohorizon_process_start_time_seconds`) is the process's own start, and it is a
+  start instant rather than an uptime on purpose: uptime rises with every scrape, so `changes()`
+  over it would count scrapes, while this value changes only when the process does. Three changes
+  in fifteen minutes is the restart count, it counts a restart even when no scrape saw the state
+  between two of them, and the five-minute hold lets a burst that stopped resolve. Promtool cases
+  pin a restart every minute firing, two restarts in the window staying quiet, and one restart
+  staying quiet however long the instance has run since.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the

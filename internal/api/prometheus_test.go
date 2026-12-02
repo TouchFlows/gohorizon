@@ -50,6 +50,9 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	body := recorder.Body.String()
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
+		// The process's own start, written even before a stub has one: the series a restart is
+		// counted from, so it must exist from the first scrape.
+		"# TYPE gohorizon_process_start_time_seconds gauge\ngohorizon_process_start_time_seconds 0\n",
 		"# TYPE gohorizon_lock_held gauge\ngohorizon_lock_held 1\n",
 		// The lock's freshness, not only its held state: the two numbers an alert on a lock
 		// loss is written against, because the loss itself ends in seconds.
@@ -279,6 +282,31 @@ func TestMetricsExpositionDatesTheLastProvenOwnership(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body has no %q\n%s", want, body)
+		}
+	}
+}
+
+// TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible is the restart loop's evidence.
+// A supervisor that loses the lock, drains and exits is reset by the next launch: the lock samples
+// go back to the startup window and its state lasts seconds, so a cycle can repeat with both lock
+// rules quiet. The start instant is the one sample that survives it, and changes() over it is the
+// restart count (docs/adr/0014).
+func TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible(t *testing.T) {
+	report := prometheusReport()
+	report.StartedAt = 1763599600
+
+	body := exposition(report, time.Unix(1763600000, 0))
+	if !strings.Contains(body, "\ngohorizon_process_start_time_seconds 1763599600\n") {
+		t.Errorf("body has no process start sample:\n%s", body)
+	}
+
+	// Uptime moves with every scrape; the start instant must not, or changes() would count scrapes
+	// and every healthy instance would page on its own clock.
+	for _, uptime := range []int64{400, 401, 460} {
+		report.UptimeSeconds = uptime
+		at := exposition(report, time.Unix(1763600000+uptime, 0))
+		if !strings.Contains(at, "\ngohorizon_process_start_time_seconds 1763599600\n") {
+			t.Errorf("uptime %d moved the start sample:\n%s", uptime, at)
 		}
 	}
 }
