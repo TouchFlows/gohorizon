@@ -1968,6 +1968,77 @@ func TestLockSilenceFencesTheService(t *testing.T) {
 	}
 }
 
+// delayedLockLoss finishes the write only after hold, so a test can tell whether Run left before the
+// record landed: with the write still sleeping, the record it is about to publish does not exist yet.
+type delayedLockLoss struct {
+	hold    time.Duration
+	started chan struct{}
+	once    sync.Once
+
+	mu     sync.Mutex
+	count  int
+	reason string
+}
+
+func (d *delayedLockLoss) RecordSupervisorLockLoss(_ context.Context, _ time.Time, reason string) (int, error) {
+	d.once.Do(func() { close(d.started) })
+	time.Sleep(d.hold)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.count++
+	d.reason = reason
+	return d.count, nil
+}
+
+func (d *delayedLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return redis.LossRecord{Count: d.count, Reason: d.reason}, nil
+}
+
+func (d *delayedLockLoss) recorded() (int, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.count, d.reason
+}
+
+// TestRunWaitsForTheLossRecordBeforeReturning pins the join the async write depends on. The fence
+// starts the record and returns so the workers stop at once, which means nothing but Run's wait keeps
+// the write alive past the drain; without it the process exits with the write half-done and the loss
+// leaves no durable trace (docs/adr/0004). The fixture holds the write open long enough that a Run
+// which returned early would be caught with nothing recorded.
+func TestRunWaitsForTheLossRecordBeforeReturning(t *testing.T) {
+	record := &delayedLockLoss{hold: 3 * time.Second, started: make(chan struct{})}
+	running := startService(t, func(service *Service) {
+		service.losses = record
+		service.renewLock = func(context.Context, string, time.Duration) (bool, error) {
+			return false, errors.New("redis is unreachable")
+		}
+		service.renewInterval = 20 * time.Millisecond
+		service.fenceAfter = 3 * time.Second
+	})
+
+	// The fence has fired and the write is under way; from here the write is the slow part.
+	select {
+	case <-record.started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fence never started the loss record write")
+	}
+
+	runErr := running.waitRun(t, 30*time.Second)
+	if !errors.Is(runErr, ErrLockLost) {
+		t.Fatalf("Run returned %v, want ErrLockLost", runErr)
+	}
+
+	if count, reason := record.recorded(); count != 1 || reason == "" {
+		t.Fatalf("Run returned with %d recorded losses (reason %q), want the write joined before the return", count, reason)
+	}
+	// And the process's last report carries it, which is what the next instance will read anyway.
+	if published := running.service.Report().Lock; published.LossCount != 1 || published.LastLossAt == 0 {
+		t.Errorf("lock = %+v, want the recorded loss published before the exit", published)
+	}
+}
+
 // stubFailer stands in for the application adapter on the retry path, so the service's own
 // decision — ask the adapter, log what happened, pass the application's answer through — can
 // be read without a Laravel application.
