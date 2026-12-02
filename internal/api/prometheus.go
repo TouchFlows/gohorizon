@@ -26,10 +26,12 @@ const (
 	// over it counts restarts rather than scrapes (docs/adr/0014).
 	metricProcessStart = "gohorizon_process_start_time_seconds"
 	metricLockHeld     = "gohorizon_lock_held"
-	// metricLockLastConfirmed dates the last proof of ownership. A lock loss ends with the
-	// instance stopping its workers and exiting, which is shorter than any hold a rule would use,
-	// so the state is exported in a form an alert can be written against immediately: the age of
-	// the last answer and the streak of renewals since it.
+	// metricLockLastConfirmed dates the last proof of ownership, for an operator reading a scrape
+	// rather than for a rule: no shipped rule reads it, because the instance that loses the lock
+	// exits and the next launch dates its own acquisition instead. The page is written on the
+	// streak below and, once the fence has fired, on the recorded loss; the age of this instant is
+	// the allowance left, which the runbook reads by hand (docs/runbook.md,
+	// GoHorizonSupervisorLockUnconfirmed).
 	metricLockLastConfirmed = "gohorizon_lock_last_confirmed_timestamp_seconds"
 	metricLockUnconfirmed   = "gohorizon_lock_unconfirmed_renewals"
 	// metricLockLosses and metricLockLastLoss are the durable half of a loss, recorded in Redis
@@ -116,10 +118,12 @@ func exposition(report health.Report, now time.Time) string {
 		"1 when this instance holds the supervisor lock, 0 when it has lost it or cannot confirm it.")
 	writeSample(&b, metricLockHeld, held)
 
-	// Both are written before the first confirmation, as zero: the rules read the zero as "this
-	// instance has never owned the pool", which is the startup window rather than a loss.
+	// Both are written before the first confirmation, as zero: the zero is the startup window
+	// rather than a loss, and the unconfirmed rule reads it that way. The published instant is not
+	// what any rule fires on -- a restart resets it -- but it is the age an operator subtracts from
+	// now to see how much of the fence allowance is left.
 	writeFamily(&b, metricLockLastConfirmed, "gauge",
-		"Unix seconds when the supervisor lock was last acquired or a renewal confirmed, 0 when it never has been.")
+		"Unix seconds when the supervisor lock was last acquired or a renewal confirmed, 0 when it never has been; for inspection, as no rule reads it (the loss rule reads gohorizon_lock_last_loss_timestamp_seconds).")
 	writeSample(&b, metricLockLastConfirmed, int(report.Lock.LastConfirmedAt))
 	writeFamily(&b, metricLockUnconfirmed, "gauge",
 		"Consecutive lock renewals that could not confirm ownership since the last one that did.")

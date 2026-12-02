@@ -283,10 +283,23 @@ operator and a refusal would be the 503 the action returns.
   the process returns, so a Redis silence that makes it retry does not delay the workers' stop: the
   drain waits for the workers, never for the record. The rule reads the record's age — `time() - last_loss_at < 15m` — so it can
   carry a one-minute hold, which is why only one of the two lock rules is still allowed to have
-  none. `lock.last_confirmed_at` and `lock.unconfirmed_renewals` remain the in-process state they
-  were: the age of the last proof and the streak of renewals since, which is the alert with a window
-  to act in — two renewals, twenty seconds, roughly half the fence allowance — and the only one of
-  the two that carries no hold. The record has one limit: Redis that never answered the fence cannot
+  none. A second rehearsal against the same throwaway Prometheus 3.16 and Alertmanager 0.28, with a
+  five-second scrape, put a loss entirely between two failed scrapes: the instance lost the lock at
+  09:36:43 and the record was written as it exited, so no scrape ever served `lock_held=0` — all 26
+  samples in the window read 1, and `count_over_time(lock_held[5m])` equaled `sum_over_time(up[5m])`,
+  which is the held-gauge rule staying quiet. `up` failed for eight seconds across that gap, and the
+  durable rule still went pending at 09:36:59 and fired at 09:37:59 — a minute after the loss, not a
+  minute after a scrape saw it — with one webhook delivery of the critical
+  `GoHorizonSupervisorLockLost` and `lock_losses_total` at 1 on the next readable scrape. That is
+  the case the record exists for: a loss no scrape ever saw still paged, off the instant the fence
+  wrote.
+  `lock.last_confirmed_at` and `lock.unconfirmed_renewals` remain the in-process state they
+  were: the age of the last proof and the streak of renewals since. The streak is the alert with a
+  window to act in — two renewals, twenty seconds, roughly half the fence allowance — and the only
+  lock rule that carries no hold; the timestamp is published for reading rather than for firing, as
+  no shipped rule reads it now that the loss rule reads the record. A restart resets it, so it dates
+  this run only, but it is the instant an operator subtracts from now to see how much of the fence
+  allowance is left. The record has one limit: Redis that never answered the fence cannot
   be written, so that loss is visible only as the target going down and as the restart loop, and the
   log names it.
 - A restart resets the lock, so the cycle needed a sample of its own. Every in-process lock sample
