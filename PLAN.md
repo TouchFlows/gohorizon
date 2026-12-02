@@ -48,8 +48,9 @@ and a five-second scrape. Ports and data were temporary and are gone.
 | Loss entirely between two failed scrapes | 26 samples all `lock_held=1`; `up` down for 8s | `GoHorizonSupervisorLockLost`, pending 16s later, fired at 09:37:59 |
 | Fence with Redis silent, so no record can be written | `lock_held=0` from the first failed renewal (8 scrapes), `up` 0 from the first scrape after exit | `GoHorizonSupervisorLockUnconfirmed` only (6 deliveries); `GoHorizonSupervisorLockLost` never fired |
 | SIGKILL at the fence, the record write cut off | log stops at the fence line; no loss metric ever held a value; `up` 0 after the kill | `GoHorizonSupervisorLockUnconfirmed` only (6 deliveries); the resumed Redis, memory intact, held no record |
+| Six 2s lives phased inside a 30s scrape interval | both scrapes failed (`up` 0); no start sample; `changes()` 0 | `GoHorizonSupervisorLockLost` off the record (6 losses, 3 deliveries); `GoHorizonSupervisorRestartLoop` never appeared |
 
-The third is the documented limit: the Redis that stops confirming ownership is the same Redis that
+The fence-with-Redis-silent row is the documented limit: the Redis that stops confirming ownership is the same Redis that
 cannot hold the record. The rehearsal confirms the coverage instead of the record — the unconfirmed
 alert carries the outage, and `up` carries the exit.
 
@@ -61,7 +62,9 @@ alert carries the outage, and `up` carries the exit.
   line appeared, with Redis frozen so its memory survived, the write never landed — no `could not
   record` line, no loss metric, and the resumed Redis had no loss key, so the next start reported
   `loss_count` 0. `Run` joins the write only when it returns, and a kill returns from nothing.
-- **`changes()` undercounts a loop** that begins and ends between two failed scrapes; the recorded
-  loss is what pages through that, and the runbook says so.
+- **`changes()` undercounts a loop** that begins and ends between two scrapes — rehearsed: six
+  two-second lives inside a thirty-second interval left no start sample and `changes()` 0, so the
+  restart loop alert stayed quiet while the six recorded losses had `GoHorizonSupervisorLockLost`
+  firing. The recorded loss is what pages through that, and the runbook says so.
 - **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not
   started, and RabbitMQ is still Phase 3.

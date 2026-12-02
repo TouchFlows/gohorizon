@@ -349,9 +349,16 @@ operator and a refusal would be the 503 the action returns.
   rule with the durable record above: the record keeps the loss rule firing for fifteen minutes
   after each loss, so it pages once per cycle, and the restart count is what says the cycle is
   repeating. The count is of observed start instants,
-  which is the limit worth recording: a life that begins and ends entirely between two failed
-  scrapes collapses into one change, so a loop flapping faster than the scrape interval undercounts
-  and pages later than it should. The count's limit is not a rule change; it is what `changes()` does, and the
+  which is the limit worth recording: a life that begins and ends entirely between two scrapes never
+  answers one, so it leaves no sample and contributes no change at all. That was rehearsed with six
+  two-second lives phased inside a thirty-second scrape interval, each recording the loss its fence
+  would have: both scrapes in that window failed, `up` read 0 for each,
+  `count(gohorizon_process_start_time_seconds)` stayed 0, `changes()` over fifteen minutes read 0,
+  and `GoHorizonSupervisorRestartLoop` never appeared. The record carried the loop instead — six losses, the last at +41s, had
+  `GoHorizonSupervisorLockLost` firing and delivered three times — and only a later sixty-second life
+  gave the series its first sample, still with zero changes. The earlier twenty-one-instance rehearsal
+  produced twenty changes only because some of those lives did overlap a scrape; six lives that never
+  did produced none. The count's limit is not a rule change; it is what `changes()` does, and the
   reason a single loss is carried by the record rather than by the restart count.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
