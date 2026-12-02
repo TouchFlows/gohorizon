@@ -268,24 +268,30 @@ operator and a refusal would be the 503 the action returns.
   replacement pass, and `gohorizon_crash_looping_workers > 0` — a worker the manager already
   declared looping after three premature exits — for ten, so a worker that recovers on its fourth
   attempt never pages anyone.
-- The lock needed more than a hold, which is the reason this section changed. `gohorizon_lock_held
-  == 0` alone cannot be alerted on with one: a fenced instance stops its workers through the
-  normal graceful path and exits, and an unconfirmed renewal is fenced at 45 seconds, so a hold of
-  a minute — the floor the rule tests keep for every other alert — outlives the state and the rule
-  never fires. The lock's freshness is therefore published the way the two read loops publish
-  theirs: `lock.last_confirmed_at` (`gohorizon_lock_last_confirmed_timestamp_seconds`) is when
-  ownership was last acquired or a renewal confirmed, and `lock.unconfirmed_renewals`
-  (`gohorizon_lock_unconfirmed_renewals`) is the streak of renewals since that did not. The streak
-  is the alert with a window to act in — two renewals, twenty seconds, roughly half the fence
-  allowance — and the held gauge, guarded by the timestamp so the startup window before the first
-  acquisition is not a loss, reports the drain itself. Both rules drop the hold deliberately; the
-  debounce a hold would provide is in the state instead, and a rule-file test pins that the two
-  lock rules are the only ones allowed to carry no hold, so a third silent exception cannot
-  appear.
-- A restart resets the lock, so the cycle needed a sample of its own. Every lock state above is
-  over in seconds and every launch puts its samples back in the startup window, so an instance that
-  loses ownership, drains, exits and is started again can repeat for hours with both lock rules
-  quiet — unless a scrape happens to land inside the drain, which is luck rather than monitoring.
+- The lock loss needed a record that outlives the process, not a hold, which is the second reason
+  this section changed. `gohorizon_lock_held == 0` was a page that could only fire when a scrape
+  landed inside the drain: a fenced instance stops its workers through the normal graceful path and
+  exits, so the state lasts seconds and a hold — the floor the rule tests keep for every other
+  alert — would have outlived it. Publishing the confirmation timestamp did not fix that, because
+  the next launch resets it, and a rehearsal measured the page as best-effort: with a five-second
+  scrape and a two-second drain, `GoHorizonSupervisorLockLost` caught 5 of 21 drains and each page
+  resolved within five seconds. The loss is therefore recorded where the restart cannot reset it:
+  `lock.loss_count`, `lock.last_loss_at` and `lock.last_loss_reason`
+  (`gohorizon_lock_losses_total`, `gohorizon_lock_last_loss_timestamp_seconds`) are written to Redis
+  at the fence and read back at startup, so a single loss is still published after the instance that
+  suffered it has gone. The rule reads the record's age — `time() - last_loss_at < 15m` — so it can
+  carry a one-minute hold, which is why only one of the two lock rules is still allowed to have
+  none. `lock.last_confirmed_at` and `lock.unconfirmed_renewals` remain the in-process state they
+  were: the age of the last proof and the streak of renewals since, which is the alert with a window
+  to act in — two renewals, twenty seconds, roughly half the fence allowance — and the only one of
+  the two that carries no hold. The record has one limit: Redis that never answered the fence cannot
+  be written, so that loss is visible only as the target going down and as the restart loop, and the
+  log names it.
+- A restart resets the lock, so the cycle needed a sample of its own. Every in-process lock sample
+  above is over in seconds and every launch puts it back in the startup window, so an instance that
+  loses ownership, drains, exits and is started again repeated for hours with both lock rules quiet
+  — unless a scrape happened to land inside the drain, which is luck rather than monitoring. The
+  recorded loss closed half of that; this is what says the cycle is repeating.
   `started_at` (`gohorizon_process_start_time_seconds`) is the process's own start, and it is a
   start instant rather than an uptime on purpose: uptime rises with every scrape, so `changes()`
   over it would count scrapes, while this value changes only when the process does. Three changes
@@ -296,13 +302,14 @@ operator and a refusal would be the 503 the action returns.
   Prometheus 3.16 and Alertmanager 0.28, with a five-second scrape and a fake supervisor instance
   that drained for two seconds, measured both halves of this: `GoHorizonSupervisorLockLost` caught
   5 of 21 drains, each firing and resolving within five seconds, while `changes()` reported 20
-  restarts from 21 instances across 38 failed scrapes. So the lock rule is a best-effort page — it
-  fires only when a scrape lands inside the drain, and the loop can repeat between those — and the
-  restart count is the reliable signal for the cycle. The count is of observed start instants,
+  restarts from 21 instances across 38 failed scrapes. That rehearsal is what replaced the lock
+  rule with the durable record above: the record keeps the loss rule firing for fifteen minutes
+  after each loss, so it pages once per cycle, and the restart count is what says the cycle is
+  repeating. The count is of observed start instants,
   which is the limit worth recording: a life that begins and ends entirely between two failed
   scrapes collapses into one change, so a loop flapping faster than the scrape interval undercounts
-  and pages later than it should. Neither observation changes a rule; they are what the shipped
-  expressions do, and the reason the holdless lock rule must not be read as a reliable one.
+  and pages later than it should. The count's limit is not a rule change; it is what `changes()` does, and the
+  reason a single loss is carried by the record rather than by the restart count.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the

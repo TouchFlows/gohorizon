@@ -4,6 +4,7 @@
 //
 //	gohorizon:{application}:{environment}:events              telemetry stream
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
+//	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
 //	gohorizon:{application}:{environment}:metrics:*            aggregates (later)
 //
@@ -55,6 +56,11 @@ func (k Keys) Coordinates() string { return k.Scope() + "coord:" }
 
 // SupervisorLock is the single-instance ownership lock (ADR 0004).
 func (k Keys) SupervisorLock() string { return k.Coordinates() + "lock:supervisor" }
+
+// SupervisorLockLoss is the durable record of ownership losses (ADR 0004): how many, when the last
+// one was and why. It outlives the instance that suffered the loss, which is the whole point: the
+// lock samples that describe a loss in flight are reset by the restart that follows it.
+func (k Keys) SupervisorLockLoss() string { return k.Coordinates() + "lock:supervisor:loss" }
 
 // SupervisorControl is the per-supervisor control key (pause/resume, desired state).
 func (k Keys) SupervisorControl(supervisorID string) (string, error) {

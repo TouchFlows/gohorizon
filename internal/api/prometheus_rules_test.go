@@ -120,11 +120,11 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 	runbook := readRunbook(t)
 	sections := runbookSections(runbook)
 
-	// The two rules whose state is shorter than a hold: an instance that lost the lock drains and
-	// exits, and one that cannot confirm it stops its workers at the fence allowance. See the check
-	// below for what replaces the hold.
+	// The one rule whose state is shorter than a hold: a renewal that cannot confirm ownership
+	// stops its workers at the fence allowance, so a hold would outlive it. The loss itself is no
+	// longer one of these: it is read from the durable record, whose age makes a hold meaningful.
+	// See the check below for what the rule carries instead.
 	noHold := map[string]bool{
-		"GoHorizonSupervisorLockLost":        true,
 		"GoHorizonSupervisorLockUnconfirmed": true,
 	}
 
@@ -154,11 +154,12 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		}
 		want[rule.Alert] = true
 
-		// A minute of hold is what keeps a single slow read out of an alert. The lock is the one
-		// exception and it is stated rather than implied: the state it describes ends by itself,
-		// so a hold would outlive it and the rule could never fire. Its debounce is in the state
-		// instead -- a confirmation before the loss can fire, two renewals before the streak can
-		// -- and each is pinned by a promtool case of its own.
+		// A minute of hold is what keeps a single slow read out of an alert. The unconfirmed
+		// renewal is the one exception and it is stated rather than implied: the state it
+		// describes ends by itself, so a hold would outlive it and the rule could never fire. Its
+		// debounce is in the state instead -- two renewals before the streak can -- and that is
+		// pinned by a promtool case. The loss keeps a hold because its durable record lasts
+		// fifteen minutes.
 		if hold, err := time.ParseDuration(rule.For); noHold[rule.Alert] {
 			if rule.For != "" {
 				t.Errorf("%s: for = %q, want none: the state lasts seconds, so a hold would outlive it", rule.Alert, rule.For)

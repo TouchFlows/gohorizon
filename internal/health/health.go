@@ -80,8 +80,16 @@ type Lock struct {
 	// the streak rather than a hold time that is alertable here, because the state ends — by
 	// confirmation or by the instance stopping its workers and exiting — before any hold a rule
 	// would use could elapse.
-	UnconfirmedRenewals int    `json:"unconfirmed_renewals"`
-	LastError           string `json:"last_error,omitempty"`
+	UnconfirmedRenewals int `json:"unconfirmed_renewals"`
+	// LossCount, LastLossAt and LastLossReason are the durable half of a loss. The fields above
+	// describe this process, and a loss is over before the next scrape: the instance drains and
+	// exits, and every sample of it is reset by the next launch. These are recorded in Redis when
+	// the fence fires and read back at startup, so a single loss is still published after the
+	// instance that suffered it has gone (docs/adr/0004).
+	LossCount      int    `json:"loss_count"`
+	LastLossAt     int64  `json:"last_loss_at,omitempty"`
+	LastLossReason string `json:"last_loss_reason,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
 }
 
 // Telemetry is the ingestion path: counters since start plus whether it is failing

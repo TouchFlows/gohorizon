@@ -13,6 +13,9 @@ func TestKeysMatchDocumentedLayout(t *testing.T) {
 	if got, want := k.Events(), "gohorizon:production:production:events"; got != want {
 		t.Errorf("Events() = %q, want %q", got, want)
 	}
+	if got, want := k.SupervisorLockLoss(), "gohorizon:production:production:coord:lock:supervisor:loss"; got != want {
+		t.Errorf("SupervisorLockLoss() = %q, want %q", got, want)
+	}
 	if got, want := k.SupervisorLock(), "gohorizon:production:production:coord:lock:supervisor"; got != want {
 		t.Errorf("SupervisorLock() = %q, want %q", got, want)
 	}

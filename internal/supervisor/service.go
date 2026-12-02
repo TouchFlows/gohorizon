@@ -67,6 +67,14 @@ const (
 	// interval over that is worse than waiting for the next sample, which is the same rule the
 	// descriptor's re-read already follows (probeFailureThreshold, docs/adr/0014).
 	queueFailureThreshold = 2
+
+	// lockLossAttempts, lockLossTimeout and lockLossRetryDelay bound the write that records an
+	// ownership loss. Redis going silent is one of the ways ownership is lost, so the write is
+	// retried, and it still may not hold the exit open for longer than a few seconds
+	// (docs/adr/0004).
+	lockLossAttempts   = 3
+	lockLossTimeout    = time.Second
+	lockLossRetryDelay = 250 * time.Millisecond
 )
 
 // ErrLocked is returned when another instance owns the supervisor lock. Startup
@@ -97,6 +105,16 @@ type capabilityProbe interface {
 	Capabilities(ctx context.Context) (adapter.Capabilities, error)
 }
 
+// lockLossStore is the durable half of a lock loss. The fact has to outlive the process that
+// suffered it, so it is written to the shared Redis rather than kept in this instance: everything
+// else this service publishes about the lock is reset by the restart that follows the loss
+// (docs/adr/0004). redis.Client implements it; a test supplies one that outlives the service it
+// restarts.
+type lockLossStore interface {
+	RecordSupervisorLockLoss(ctx context.Context, at time.Time, reason string) (int, error)
+	SupervisorLockLoss(ctx context.Context) (redis.LossRecord, error)
+}
+
 // failedJobStore is the adapter surface the failed-job read and the two actions go through,
 // so a failed job is listed, re-published or deleted by the application, never by GoHorizon
 // writing a queue key (docs/adr/0012, docs/adr/0013). adapter.Probe implements it.
@@ -107,9 +125,12 @@ type failedJobStore interface {
 }
 
 type Service struct {
-	cfg      *config.Config
-	log      *slog.Logger
-	client   *redis.Client
+	cfg    *config.Config
+	log    *slog.Logger
+	client *redis.Client
+	// losses records an ownership loss where the next instance will read it. It is the client in
+	// production and an interface so a test can restart a service against the same record.
+	losses   lockLossStore
 	consumer *telemetry.Consumer
 	store    *metrics.Store
 	managers []*process.Manager
@@ -181,7 +202,14 @@ type Service struct {
 	// of it an operator can act in (docs/adr/0004).
 	lockConfirmed   time.Time
 	lockUnconfirmed int
-	queueDepth      health.Queues
+	// lockLossCount, lockLossAt and lockLossReason are the durable record as last read or
+	// written, which Report publishes. They are not what this process knows about its own
+	// ownership, which is the fields above: they survive the restart those fields do not
+	// (docs/adr/0004). Written under mu with the record they belong to.
+	lockLossCount  int
+	lockLossAt     time.Time
+	lockLossReason string
+	queueDepth     health.Queues
 	// queueFailures counts the failed samples since the last one that answered, so a single
 	// blip cannot blank the queue screen while it is still the only evidence that the loop is
 	// running. Written under mu with the sample it belongs to.
@@ -253,6 +281,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 		cfg:           cfg,
 		log:           log,
 		client:        client,
+		losses:        client,
 		renewLock:     client.RenewSupervisorLock,
 		started:       time.Now(),
 		owner:         fmt.Sprintf("%s-%d", version.Version, time.Now().UnixNano()),
@@ -347,6 +376,11 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 	}
 	s.consumer = consumer
 	s.store = store
+
+	// The last recorded loss is read once, so the first scrape after a restart already carries
+	// it: the instance that suffered it drained and exited before anyone could look
+	// (docs/adr/0004). A failure is a missing history, not a reason to refuse supervision.
+	s.loadLockLoss(ctx)
 
 	return s, nil
 }
@@ -1093,6 +1127,10 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 // gracefully instead of sharing it with whoever owns the lock now.
 func (s *Service) fence(lost chan<- error, reason error) {
 	fenced := fmt.Errorf("%w (%v)", ErrLockLost, reason)
+	// Recorded first, because it is the only trace that outlives this process: the held gauge is
+	// reset by the next launch and the drain is shorter than a scrape interval, so a loss nobody
+	// observed in a scrape would otherwise never be published (docs/adr/0004).
+	s.recordLockLoss(fenced.Error())
 	s.setLock(false, fenced.Error())
 	// Never blocks the loop's exit: Run may already be stopping for a signal.
 	select {
@@ -1142,6 +1180,60 @@ func (s *Service) noteUnconfirmedLock(err error) {
 	s.lockUnconfirmed++
 }
 
+// loadLockLoss reads the durable record at startup. A record that cannot be read is a missing
+// history, never a reason to refuse supervision.
+func (s *Service) loadLockLoss(ctx context.Context) {
+	if s.losses == nil {
+		return
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	record, err := s.losses.SupervisorLockLoss(loadCtx)
+	if err != nil {
+		s.log.Warn("could not read the recorded supervisor lock loss", "error", err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockLossCount = record.Count
+	s.lockLossAt = record.LastAt
+	s.lockLossReason = errtext.Clip(record.Reason)
+}
+
+// recordLockLoss writes the loss where the next instance will read it, before anything else
+// notices the exit. The write is retried because Redis going silent is one of the ways ownership is
+// lost, and bounded because a dead Redis must not hold the exit open; a loss that could not be
+// recorded is logged as such, and the reason the process manager carries is unchanged.
+func (s *Service) recordLockLoss(reason string) {
+	if s.losses == nil {
+		return
+	}
+	reason = errtext.Clip(reason)
+	at := time.Now()
+	var err error
+	for attempt := 1; attempt <= lockLossAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), lockLossTimeout)
+		count, recordErr := s.losses.RecordSupervisorLockLoss(ctx, at, reason)
+		cancel()
+		if recordErr == nil {
+			s.mu.Lock()
+			s.lockLossCount = count
+			s.lockLossAt = at
+			s.lockLossReason = reason
+			s.mu.Unlock()
+			return
+		}
+		err = recordErr
+		if attempt < lockLossAttempts {
+			time.Sleep(lockLossRetryDelay)
+		}
+	}
+	if s.log != nil {
+		s.log.Warn("could not record the supervisor lock loss; this exit leaves no durable trace",
+			"error", err, "attempts", lockLossAttempts)
+	}
+}
+
 // unservedQueues returns the queues that get no worker slot. A manager assigns
 // queues[slot % len(queues)], so slots 0..workers-1 cover the first workers queues and the
 // rest are only reached once the pool is at least as long as the list.
@@ -1175,6 +1267,7 @@ func (s *Service) Report() health.Report {
 	s.mu.Lock()
 	held, lockErr := s.lockHeld, s.lockErr
 	confirmed, unconfirmed := s.lockConfirmed, s.lockUnconfirmed
+	lossCount, lossAt, lossReason := s.lockLossCount, s.lockLossAt, s.lockLossReason
 	queues := s.queueDepth
 	s.mu.Unlock()
 
@@ -1199,6 +1292,9 @@ func (s *Service) Report() health.Report {
 			Degraded:            lockErr != "",
 			LastConfirmedAt:     unixSeconds(confirmed),
 			UnconfirmedRenewals: unconfirmed,
+			LossCount:           lossCount,
+			LastLossAt:          unixSeconds(lossAt),
+			LastLossReason:      lossReason,
 			LastError:           lockErr,
 		},
 		Queues: queues,

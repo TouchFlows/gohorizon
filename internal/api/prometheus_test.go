@@ -58,6 +58,10 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 		// loss is written against, because the loss itself ends in seconds.
 		"# TYPE gohorizon_lock_last_confirmed_timestamp_seconds gauge\ngohorizon_lock_last_confirmed_timestamp_seconds 0\n",
 		"# TYPE gohorizon_lock_unconfirmed_renewals gauge\ngohorizon_lock_unconfirmed_renewals 0\n",
+		// The durable half: the record a restart does not reset, which is what a page on a single
+		// loss is written against (docs/adr/0004).
+		"# TYPE gohorizon_lock_losses_total counter\ngohorizon_lock_losses_total 0\n",
+		"# TYPE gohorizon_lock_last_loss_timestamp_seconds gauge\ngohorizon_lock_last_loss_timestamp_seconds 0\n",
 		"# TYPE gohorizon_capabilities_available gauge\ngohorizon_capabilities_available 1\n",
 		"# TYPE gohorizon_capabilities_failed_reads gauge\ngohorizon_capabilities_failed_reads 0\n",
 		"# TYPE gohorizon_capabilities_contradiction gauge\ngohorizon_capabilities_contradiction 0\n",
@@ -307,6 +311,25 @@ func TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible(t *testing.T) 
 		at := exposition(report, time.Unix(1763600000+uptime, 0))
 		if !strings.Contains(at, "\ngohorizon_process_start_time_seconds 1763599600\n") {
 			t.Errorf("uptime %d moved the start sample:\n%s", uptime, at)
+		}
+	}
+}
+
+// TestMetricsExpositionReportsTheRecordedLoss is the durable half of a lock loss: the count survives
+// the restart as well as being exported, and the instant is written whether or not it is the current
+// instance's loss -- that is the half a scrape in the drain used to decide (docs/adr/0004).
+func TestMetricsExpositionReportsTheRecordedLoss(t *testing.T) {
+	report := prometheusReport()
+	report.Lock.LossCount = 3
+	report.Lock.LastLossAt = 1763600000
+
+	body := get(t, &stubProvider{report: report}, "/metrics").Body.String()
+	for _, want := range []string{
+		"\ngohorizon_lock_losses_total 3\n",
+		"\ngohorizon_lock_last_loss_timestamp_seconds 1763600000\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
 		}
 	}
 }

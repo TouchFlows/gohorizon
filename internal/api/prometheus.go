@@ -32,8 +32,15 @@ const (
 	// the last answer and the streak of renewals since it.
 	metricLockLastConfirmed = "gohorizon_lock_last_confirmed_timestamp_seconds"
 	metricLockUnconfirmed   = "gohorizon_lock_unconfirmed_renewals"
-	metricCapsAvailable     = "gohorizon_capabilities_available"
-	metricCapsFailedReads   = "gohorizon_capabilities_failed_reads"
+	// metricLockLosses and metricLockLastLoss are the durable half of a loss, recorded in Redis
+	// because a lost lock ends with the instance draining and exiting: every sample above is reset
+	// by the restart that follows, and a page written on the held gauge only fires when a scrape
+	// happens to land in the drain (docs/adr/0004). The count is a counter, and only survives as
+	// one because the restart does not reset it.
+	metricLockLosses      = "gohorizon_lock_losses_total"
+	metricLockLastLoss    = "gohorizon_lock_last_loss_timestamp_seconds"
+	metricCapsAvailable   = "gohorizon_capabilities_available"
+	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
 	// metricCapsContradiction is the late version of the launch preflight: 1 when the
 	// application's current answer contradicts the running configuration.
 	metricCapsContradiction = "gohorizon_capabilities_contradiction"
@@ -117,6 +124,16 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricLockUnconfirmed, "gauge",
 		"Consecutive lock renewals that could not confirm ownership since the last one that did.")
 	writeSample(&b, metricLockUnconfirmed, report.Lock.UnconfirmedRenewals)
+
+	// The recorded loss, not the gauge above: the last loss is a fact that survives the process,
+	// and the age of the instant is what a rule fires on. Zero means no loss has ever been
+	// recorded, which is the state of every deployment before its first one.
+	writeFamily(&b, metricLockLosses, "counter",
+		"Ownership losses recorded for this application, kept across restarts.")
+	writeSample(&b, metricLockLosses, report.Lock.LossCount)
+	writeFamily(&b, metricLockLastLoss, "gauge",
+		"Unix seconds of the last recorded ownership loss, 0 when none has been recorded.")
+	writeSample(&b, metricLockLastLoss, int(report.Lock.LastLossAt))
 
 	// A read-only deployment is a state to alert on, not a failed scrape: the service still
 	// supervises its pool, so this is the gauge rather than the health status (docs/adr/0014).

@@ -1034,6 +1034,123 @@ func TestLockPublishesItsConfirmationAgeAndStreak(t *testing.T) {
 	}
 }
 
+// fakeLockLoss is the durable record across a restart: it outlives the Service value, which is what
+// Redis does for the instance that lost the lock. err makes every write and read fail, which is the
+// Redis that went silent.
+type fakeLockLoss struct {
+	mu     sync.Mutex
+	count  int
+	at     time.Time
+	reason string
+	err    error
+}
+
+func (f *fakeLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time, reason string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.count++
+	f.at = at
+	f.reason = reason
+	return f.count, nil
+}
+
+func (f *fakeLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return redis.LossRecord{}, f.err
+	}
+	return redis.LossRecord{Count: f.count, LastAt: f.at, Reason: f.reason}, nil
+}
+
+// TestLockLossSurvivesRestart is the point of recording a loss in Redis. A page written on the held
+// gauge depended on a scrape landing inside the drain, so the same loss is now read back by the next
+// instance from a record it cannot have forgotten, while a restarted instance that holds the lock is not
+// presented as degraded (docs/adr/0004).
+func TestLockLossSurvivesRestart(t *testing.T) {
+	record := &fakeLockLoss{}
+	first := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lost := make(chan error, 1)
+	first.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+
+	if fenced := (<-lost).Error(); !strings.Contains(fenced, "renewal has not confirmed ownership") {
+		t.Fatalf("fenced with %q, want the reason kept", fenced)
+	}
+	if record.count != 1 {
+		t.Fatalf("recorded %d losses, want the loss recorded once", record.count)
+	}
+	if record.reason == "" {
+		t.Fatal("recorded no reason, want the reason the fence fired for")
+	}
+
+	// The restart: a new Service with nothing of the loss in its own memory.
+	restarted := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	restarted.loadLockLoss(context.Background())
+	// The restart acquired the lock, so the loss is history rather than this instance's state.
+	restarted.confirmLock()
+
+	published := restarted.Report().Lock
+	if published.LossCount != 1 {
+		t.Errorf("loss_count = %d, want the loss recorded before the restart", published.LossCount)
+	}
+	if published.LastLossAt == 0 {
+		t.Error("last_loss_at = 0, want the recorded instant")
+	}
+	if published.LastLossReason == "" {
+		t.Error("last_loss_reason is empty, want the recorded reason")
+	}
+	// The record is history, not this instance's state: a restarted instance holds the lock and
+	// has not degraded, so the lock alert above cannot fire on the restart itself.
+	if !published.Held || published.Degraded {
+		t.Errorf("lock = %+v, want a held lock with the loss only in the record", published)
+	}
+}
+
+// TestLockLossRecordFailureOnlyLosesTheTrace is the limit of the record: Redis that never answers is
+// one of the ways the lock is lost, so the record may not be written -- but the fence still fires with
+// the same error, and the exit is unchanged. The loss is then visible as the target going down and as
+// the restart loop, which is what the runbook names (docs/adr/0004).
+func TestLockLossRecordFailureOnlyLosesTheTrace(t *testing.T) {
+	record := &fakeLockLoss{err: errors.New("redis: i/o timeout")}
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lost := make(chan error, 1)
+	service.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+
+	fenced := <-lost
+	if !errors.Is(fenced, ErrLockLost) {
+		t.Errorf("fence = %v, want ErrLockLost even when the record could not be written", fenced)
+	}
+	if !service.Report().Lock.Degraded {
+		t.Error("lock is not degraded, want the exit unchanged by the failed record")
+	}
+	if service.Report().Lock.LossCount != 0 {
+		t.Errorf("loss_count = %d, want nothing claimed that was not recorded", service.Report().Lock.LossCount)
+	}
+}
+
 func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	inspector := &stubInspector{err: errors.New("gohorizon:inspect produced no output")}
 	service := queueTestService(t, inspector)
