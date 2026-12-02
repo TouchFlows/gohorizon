@@ -47,6 +47,7 @@ and a five-second scrape. Ports and data were temporary and are gone.
 | 21 instances draining for two seconds | `lock_held=0` in 5 of 21 drains, page resolved within five seconds | held-gauge rule, best effort |
 | Loss entirely between two failed scrapes | 26 samples all `lock_held=1`; `up` down for 8s | `GoHorizonSupervisorLockLost`, pending 16s later, fired at 09:37:59 |
 | Fence with Redis silent, so no record can be written | `lock_held=0` from the first failed renewal (8 scrapes), `up` 0 from the first scrape after exit | `GoHorizonSupervisorLockUnconfirmed` only (6 deliveries); `GoHorizonSupervisorLockLost` never fired |
+| SIGKILL at the fence, the record write cut off | log stops at the fence line; no loss metric ever held a value; `up` 0 after the kill | `GoHorizonSupervisorLockUnconfirmed` only (6 deliveries); the resumed Redis, memory intact, held no record |
 
 The third is the documented limit: the Redis that stops confirming ownership is the same Redis that
 cannot hold the record. The rehearsal confirms the coverage instead of the record — the unconfirmed
@@ -56,8 +57,10 @@ alert carries the outage, and `up` carries the exit.
 
 - **Re-run the two durable rehearsals against the live stack on ns3086** once its address is given;
   the numbers above came from local throwaway instances because that host does not resolve here.
-- **A SIGKILL during the drain** still loses the record: `Run` joins the write only on the lock-loss
-  path, and a kill has no join. Documented; not rehearsed.
+- **A SIGKILL during the drain** still loses the record, now rehearsed: killed the instant the fence
+  line appeared, with Redis frozen so its memory survived, the write never landed — no `could not
+  record` line, no loss metric, and the resumed Redis had no loss key, so the next start reported
+  `loss_count` 0. `Run` joins the write only when it returns, and a kill returns from nothing.
 - **`changes()` undercounts a loop** that begins and ends between two failed scrapes; the recorded
   loss is what pages through that, and the runbook says so.
 - **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not

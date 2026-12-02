@@ -315,6 +315,21 @@ operator and a refusal would be the 503 the action returns.
   deliveries, every one of them the unconfirmed alert. The unrecorded loss is covered by the alert
   that precedes the fence and by the target going down — which is what the runbook tells an operator
   to read — and never by the loss rule.
+  The join has a limit of its own, and it was rehearsed the same way: it runs only when `Run` returns,
+  and a SIGKILL returns from nothing. Freezing the rehearsal's Redis (`SIGSTOP`, so its memory would
+  survive), the fence fired at T0+47 and the process was killed the instant its line appeared; `wait`
+  reported 137. The log stopped at the fence line, with no `could not record the supervisor lock loss`
+  line and no `telemetry consumer stopped` line either — the drain had not finished, so the log does
+  not even say the record is missing. Prometheus never saw a loss sample, `GoHorizonSupervisorLockLost`
+  never fired, and `GoHorizonSupervisorLockUnconfirmed` was again the only page (six deliveries) before
+  `up` went 0 on the first scrape after the kill. Redis resumed with its memory intact — the marker key
+  written before the freeze still read `alive` and PING answered — and
+  `gohorizon:rehearsal:rehearsal:coord:lock:supervisor:loss` did not exist; a supervisor started
+  against it published `lock.loss_count` 0, `gohorizon_lock_last_loss_timestamp_seconds` 0, and a
+  health `lock` object with no `last_loss_at` at all, so the next instance began as though the pool had
+  never been lost. This one cannot be closed by waiting longer in `Run`: a kill runs no join, no defer
+  and no log line. It is why the loss rule is paired with the target going down and with the restart
+  count rather than standing alone.
 - A restart resets the lock, so the cycle needed a sample of its own. Every in-process lock sample
   above is over in seconds and every launch puts it back in the startup window, so an instance that
   loses ownership, drains, exits and is started again repeated for hours with both lock rules quiet
