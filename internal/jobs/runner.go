@@ -160,6 +160,10 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 	}, nil
 }
 
+// Pipeline is the pipeline this runner consumes, so a caller publishing its counters can label
+// them with the name the configuration uses.
+func (r *Runner) Pipeline() string { return r.spec.Pipeline }
+
 // Stats returns a snapshot.
 func (r *Runner) Stats() Stats {
 	r.mu.Lock()

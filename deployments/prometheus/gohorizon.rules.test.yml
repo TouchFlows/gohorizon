@@ -531,3 +531,32 @@ tests:
       - eval_time: 15m
         alertname: GoHorizonWorkersCrashLooping
         exp_alerts: []
+
+  # A counter that stays flat is no discard, however high it sits: the rule reads the increase,
+  # not the counter's level, so a plane whose total only grew before this window stays silent.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_discarded_total{pipeline="provider-ingestion"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonJobsDiscarding
+        exp_alerts: []
+
+  # One discard inside the window is work that will never run: the step past the counter is the
+  # loss, whatever the plane's total was before it.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_discarded_total{pipeline="provider-ingestion"}'
+        values: "0x3 1x27"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GoHorizonJobsDiscarding
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pipeline: provider-ingestion
+            exp_annotations:
+              summary: "The job plane discarded work it could not route (a malformed envelope, another pipeline's job, or an unregistered handler), so those jobs were acknowledged without running."
+              runbook: "docs/runbook.md#gohorizonjobsdiscarding"
+

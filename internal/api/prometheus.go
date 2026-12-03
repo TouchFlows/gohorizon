@@ -78,6 +78,13 @@ const (
 	// cannot compare a count to a number that is not in the scrape.
 	metricSupervisorDesired = "gohorizon_supervisor_desired"
 	metricCrashLooping      = "gohorizon_crash_looping_workers"
+	// The job plane's deliveries, per pipeline: handled means a handler returned nil and the
+	// delivery was acknowledged; failed means it stayed pending for a retry; discarded means it
+	// was acknowledged without being handled. Only the last is work lost, so only it has an
+	// alert (docs/adr/0015).
+	metricJobsHandled   = "gohorizon_jobs_handled_total"
+	metricJobsFailed    = "gohorizon_jobs_failed_total"
+	metricJobsDiscarded = "gohorizon_jobs_discarded_total"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -264,6 +271,26 @@ func exposition(report health.Report, now time.Time) string {
 		}
 	}
 
+	// One sample per configured pipeline, zero included: a rules file compares the count, and
+	// a pipeline that has not run is a zero rather than a missing series. These are counters
+	// since start, so a restart resets them and a rule uses increase() rather than a raw value.
+	pipelines := sortedPipelines(report.Jobs)
+	writeFamily(&b, metricJobsHandled, "counter",
+		"Native jobs a handler completed and this runner acknowledged, per pipeline.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsHandled, pipeline.Handled, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsFailed, "counter",
+		"Native jobs whose handler failed and whose delivery stayed pending for a retry, per pipeline.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsFailed, pipeline.Failed, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDiscarded, "counter",
+		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsDiscarded, pipeline.Discarded, "pipeline", pipeline.Pipeline)
+	}
+
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and
 	// the count is known whether or not anyone is crash looping.
 	writeFamily(&b, metricCrashLooping, "gauge",
@@ -279,6 +306,14 @@ func exposition(report health.Report, now time.Time) string {
 	}
 
 	return b.String()
+}
+
+// sortedPipelines orders the pipelines by name, so two scrapes of the same state are the same
+// bytes whatever order the configuration lists them in.
+func sortedPipelines(pipelines []health.JobPipeline) []health.JobPipeline {
+	ordered := slices.Clone(pipelines)
+	slices.SortFunc(ordered, func(a, b health.JobPipeline) int { return strings.Compare(a.Pipeline, b.Pipeline) })
+	return ordered
 }
 
 // sortedDepths orders the queues by name, so two scrapes of the same state are the same

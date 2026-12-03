@@ -21,6 +21,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/errtext"
+	"github.com/gohorizon/gohorizon/internal/health"
 	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/metrics"
@@ -2426,6 +2427,61 @@ func TestServicePipelinesRunBesideTheManagers(t *testing.T) {
 	}
 	if got := streams.acked(); len(got) != 1 {
 		t.Errorf("acks = %v, want the finished delivery acknowledged", got)
+	}
+}
+
+// TestJobPipelineCountersReachTheReport is the report's half of the job plane: the runner's own
+// counters — the delivery it handled, the one whose handler failed and the one it discarded
+// because a retry cannot fix it — are published per pipeline, so /metrics can label them.
+func TestJobPipelineCountersReachTheReport(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store", "provider.fails"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
+		"provider.fails": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
+			return errors.New("the handler failed")
+		}),
+	}
+	streams := &fixtureJobsStream{
+		batches: [][]redis.StreamMessage{{
+			jobEnvelope(t, app, "provider-ingestion", "provider.fetch-and-store"),
+			jobEnvelope(t, app, "provider-ingestion", "provider.fails"),
+			// Not an envelope at all: a redelivery would fail the same way, so a discard.
+			{ID: "01J00000000000000000000bb", Fields: map[string]string{"payload": "not an envelope"}},
+		}},
+	}
+
+	runners, err := buildRunners(&app, keys, handlers, streams, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	service := &Service{log: logger, pipelines: runners}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	service.startPipelines(ctx, &wg)
+
+	waitUntil(t, 5*time.Second, func() bool {
+		stats := runners[0].Stats()
+		return stats.Handled == 1 && stats.Failed == 1 && stats.Discarded == 1
+	}, "the three deliveries to be handled, failed and discarded")
+	cancel()
+	wg.Wait()
+
+	want := health.JobPipeline{Pipeline: "provider-ingestion", Handled: 1, Failed: 1, Discarded: 1}
+	if got := jobPipelines(runners); len(got) != 1 || got[0] != want {
+		t.Errorf("jobs = %+v, want %+v", got, want)
 	}
 }
 

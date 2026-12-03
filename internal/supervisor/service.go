@@ -1492,6 +1492,8 @@ func (s *Service) Report() health.Report {
 		report.Status = "degraded"
 	}
 
+	report.Jobs = jobPipelines(s.pipelines)
+
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
 		sup := health.Supervisor{
@@ -1509,6 +1511,22 @@ func (s *Service) Report() health.Report {
 		report.Supervisors = append(report.Supervisors, sup)
 	}
 	return report
+}
+
+// jobPipelines turns the runners' counters into the report's per-pipeline rows, in the order the
+// configuration lists them.
+func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
+	pipelines := make([]health.JobPipeline, 0, len(runners))
+	for _, runner := range runners {
+		stats := runner.Stats()
+		pipelines = append(pipelines, health.JobPipeline{
+			Pipeline:  runner.Pipeline(),
+			Handled:   stats.Handled,
+			Failed:    stats.Failed,
+			Discarded: stats.Discarded,
+		})
+	}
+	return pipelines
 }
 
 // healthWorker is one worker as the health report publishes it. The exit reason is a sentence

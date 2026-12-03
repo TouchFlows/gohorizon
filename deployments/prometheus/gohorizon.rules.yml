@@ -189,3 +189,16 @@ groups:
         annotations:
           summary: "A worker has crashed on every attempt without a stable run, so the pool keeps replacing it and its queue loses a slot."
           runbook: "docs/runbook.md#gohorizonworkerscrashlooping"
+
+      # A discard is a delivery a redelivery cannot fix -- a malformed envelope, another
+      # pipeline's job, a handler this build does not register -- so it is acknowledged without
+      # running and the work is gone. Any increase in fifteen minutes is that loss, whatever the
+      # counter's level; the hold keeps one scrape's jump from paging straight away.
+      - alert: GoHorizonJobsDiscarding
+        expr: increase(gohorizon_jobs_discarded_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The job plane discarded work it could not route (a malformed envelope, another pipeline's job, or an unregistered handler), so those jobs were acknowledged without running."
+          runbook: "docs/runbook.md#gohorizonjobsdiscarding"

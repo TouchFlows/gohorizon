@@ -25,6 +25,12 @@ for the process itself (exported as `gohorizon_process_start_time_seconds`, whos
 restarts), from the workers screen, and from the service log, which names the lock loss, the exit
 that crashed a worker and its next start.
 
+The job pipeline entries are answered from `jobs[]` in `GET /api/v1/health` — each configured
+pipeline's `handled`, `failed` and `discarded` counts since this process started — and from the
+`discarding a job this runner cannot route` line in the service log, which names the entry and why a
+redelivery cannot fix it. `/metrics` exports the same three counts as
+`gohorizon_jobs_*_total` labelled by `pipeline`.
+
 The sections below are the alerts, in the order they can fire, apart from three procedures that sit
 beside the states which send an operator to them: `Pressed Re-read and the descriptor is still
 read-only`, after the read-only entries whose repair it confirms; `A job went missing after a
@@ -106,6 +112,12 @@ state, not something that pages.
 
 **Means:** `crash_looping=true` for at least one worker, which the process manager only sets after three consecutive exits that were all premature — the worker has not completed a stable run between attempts. The pool keeps replacing it, so this is not a stuck manager: it is a worker that starts well enough to be launched and then dies, losing whatever job it had picked up (and the job returns to the queue once the connection's `retry_after` expires).
 **Do:** read `last_exit_code` and `last_exit_reason` for that worker — a memory limit (`Allowed memory size exhausted` with exit 255) needs the supervisor's `--memory` raised or the job made smaller, a timeout (`--timeout` reached) needs the job's own timeout or the supervisor's raised, and a missing `pcntl` shows up as a kill rather than a clean exit. The service log has one `worker is crash looping` line per streak, with the same reason and `next_start_in`. Reproduce it as the supervisor does — the same PHP, artisan path and connection — and the job's own failure will be in the application's log or in **Failed jobs** once it exhausts its attempts. A repair needs no restart of GoHorizon: the next stable run resets the streak and this clears.
+
+## GoHorizonJobsDiscarding
+
+**Means:** the job plane acknowledged at least one native delivery without handling it, so that job will not run and a redelivery will not fix it — `gohorizon_jobs_discarded_total` rose within the last fifteen minutes for at least one pipeline. A delivery is discarded only when a retry cannot change it: an entry with no `payload` field, an entry that does not decode or names another protocol version, an envelope for another application or pipeline, or a handler this build does not register. The log line `discarding a job this runner cannot route` names the entry id and the reason. Nothing was written for it: the row the job would have produced does not exist.
+
+**Do:** read the reason in that log line. `no handler is registered` is a configuration the deployment does not match — the pipeline lists a handler this binary does not implement, so deploy the build that registers it or correct `applications[].pipelines[].handlers` and restart; the discarded jobs are not replayed. `envelope belongs to` another application or pipeline means a producer is publishing to the wrong stream, usually a stale `GOHORIZON_APPLICATION` or pipeline name in the publisher; fix the publisher, and stop it publishing before restarting, since the entries already published are gone. A decode or `protocol_version` failure means the producer and this service disagree on the envelope: upgrade the package and the service together, as a mixed pair keeps discarding. A missing `payload` field is the producer's own bug, not a Redis one. The counter is cumulative since this process started and does not fall, so the alert clears by itself once fifteen minutes pass without another discard; if it keeps firing, the producer is still publishing what this service cannot route.
 
 ## Redis cannot keep a published job
 

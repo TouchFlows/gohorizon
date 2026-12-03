@@ -25,6 +25,10 @@ func prometheusReport() health.Report {
 				{Queue: "default", Pending: &pending, Reserved: &reserved},
 			},
 		},
+		Jobs: []health.JobPipeline{
+			{Pipeline: "reports"}, // configured second, written first here to prove the order
+			{Pipeline: "provider-ingestion", Handled: 9, Failed: 2, Discarded: 1},
+		},
 		Supervisors: []health.Supervisor{{
 			ID:      "default",
 			Desired: 3,
@@ -34,6 +38,29 @@ func prometheusReport() health.Report {
 				{UUID: "c", State: "running"},
 			},
 		}},
+	}
+}
+
+// TestMetricsExpositionReportsJobDeliveriesPerPipeline is the job plane's half: every configured
+// pipeline has its own handled, failed and discarded counters, labelled by pipeline and ordered by
+// name rather than by the order the configuration lists them in.
+func TestMetricsExpositionReportsJobDeliveriesPerPipeline(t *testing.T) {
+	body := exposition(prometheusReport(), time.Unix(1763600000, 0))
+
+	for _, want := range []string{
+		"# TYPE gohorizon_jobs_handled_total counter\n" +
+			"gohorizon_jobs_handled_total{pipeline=\"provider-ingestion\"} 9\n" +
+			"gohorizon_jobs_handled_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_failed_total counter\n" +
+			"gohorizon_jobs_failed_total{pipeline=\"provider-ingestion\"} 2\n" +
+			"gohorizon_jobs_failed_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_discarded_total counter\n" +
+			"gohorizon_jobs_discarded_total{pipeline=\"provider-ingestion\"} 1\n" +
+			"gohorizon_jobs_discarded_total{pipeline=\"reports\"} 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("exposition missing:\n%s", want)
+		}
 	}
 }
 

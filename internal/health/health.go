@@ -25,6 +25,22 @@ type Report struct {
 	Queues       Queues       `json:"queues"`
 	Capabilities Capabilities `json:"capabilities"`
 	Supervisors  []Supervisor `json:"supervisors"`
+	// Jobs are the native pipelines' delivery counters since this process started. They are
+	// body-only for the same reason telemetry is: work dropped by the job plane is a state to
+	// look at, not a failed health check, and /metrics is where a rule reads it
+	// (docs/adr/0015).
+	Jobs []JobPipeline `json:"jobs,omitempty"`
+}
+
+// JobPipeline is one pipeline's deliveries since this process started. A discard is a
+// delivery acknowledged without being handled — a malformed envelope, another pipeline's job,
+// or a handler this build does not register — so it is the count that says work was dropped
+// rather than retried.
+type JobPipeline struct {
+	Pipeline  string `json:"pipeline"`
+	Handled   int    `json:"handled"`
+	Failed    int    `json:"failed"`
+	Discarded int    `json:"discarded"`
 }
 
 // Capabilities is what the application said about itself and whether this service can act on

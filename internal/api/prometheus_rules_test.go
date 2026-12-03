@@ -142,6 +142,7 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		"GoHorizonSupervisorRestartLoop":       false,
 		"GoHorizonPoolBelowDesired":            false,
 		"GoHorizonWorkersCrashLooping":         false,
+		"GoHorizonJobsDiscarding":              false,
 	}
 	for _, rule := range loadAlertingRules(t) {
 		seen, known := want[rule.Alert]
