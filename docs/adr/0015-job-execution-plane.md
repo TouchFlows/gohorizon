@@ -72,7 +72,9 @@ one changes what the first increment is.
   full key set; `jobs:{pipeline}:discarded` keeps the discarded count across restarts, as
   `coord:lock:supervisor:loss` keeps the lock losses, because a discard followed by a
   restart before the next scrape would otherwise never be the increase an alert reads. The
-  Laravel queue keys stay the application's, and safety rule 1 in the README is unchanged.
+  acknowledgement and that count are one script, so a crash between them loses neither and
+  a retry cannot count the same entry twice. The Laravel queue keys stay the application's,
+  and safety rule 1 in the README is unchanged.
 - Increment 1a needs no new dependency: the envelope, the stream key, the runner and the
   handler interface are proved with a fixture stream and a fixture handler. Increment 1b adds
   `go-sql-driver/mysql` for the MariaDB write, requested separately.

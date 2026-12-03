@@ -83,18 +83,40 @@ func infoFields(info string) map[string]string {
 	return fields
 }
 
-// RecordJobDiscard counts one entry this runner acknowledged without handling it and returns
-// the new total. The key has no TTL, like the lock loss record: a count that expired is a
-// discard the next instance cannot report, and it is one integer per pipeline rather than a
-// growing log.
-func (c *Client) RecordDiscardedJob(ctx context.Context, pipeline string) (int, error) {
-	key, err := c.keys.JobsDiscarded(pipeline)
+// discardScript acknowledges one entry and counts it in the same step, so a crash between the
+// two cannot leave the work gone and uncounted. The count's type is checked before the ack, so
+// a key an operator overwrote rejects the whole script with nothing acknowledged. The count is
+// checked against the ack's own answer: an entry that is no longer pending was counted by the
+// script that acknowledged it, so a repeat reads the total instead of raising it.
+var discardScript = goredis.NewScript(`
+local kind = redis.call('TYPE', KEYS[2]).ok
+if kind ~= 'none' and kind ~= 'string' then
+	return redis.error_reply('the discarded count ' .. KEYS[2] .. ' holds a ' .. kind)
+end
+local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+if acked == 0 then
+	local current = redis.call('GET', KEYS[2])
+	return tonumber(current) or 0
+end
+return redis.call('INCR', KEYS[2])
+`)
+
+// DiscardJobs acknowledges one entry this runner cannot route and counts it, returning the new
+// total. The record has no TTL, like the lock loss record: a count that expired is a discard
+// the next instance cannot report, and it is one integer per pipeline rather than a growing log.
+// A script that fails acknowledges nothing, so the entry stays pending and is delivered again.
+func (c *Client) DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error) {
+	stream, err := c.keys.Jobs(pipeline)
 	if err != nil {
 		return 0, err
 	}
-	count, err := c.rdb.Incr(ctx, key).Result()
+	discarded, err := c.keys.JobsDiscarded(pipeline)
 	if err != nil {
-		return 0, fmt.Errorf("record discarded job on %s: %w", key, err)
+		return 0, err
+	}
+	count, err := discardScript.Run(ctx, c.rdb, []string{stream, discarded}, group, id).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("discard job %s from %s: %w", id, stream, err)
 	}
 	return int(count), nil
 }

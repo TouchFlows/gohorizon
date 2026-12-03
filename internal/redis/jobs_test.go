@@ -113,9 +113,10 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 	}
 }
 
-// TestTheDiscardedCountOutlivesTheClient is the record's half: a count written by one client
-// is what the next one reads before it serves anything, which is the restart no in-memory count
-// survives.
+// TestTheDiscardedCountOutlivesTheClient is the record's half: one step must acknowledge the
+// entry, count it, and answer a repeat of the same entry without counting it again, because the
+// next client reads what this one wrote and a crash between an ack and a count would otherwise
+// lose the discard.
 func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 	const address = "127.0.0.1:6379"
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -124,6 +125,14 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 	keys, err := NewKeys("jobstest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
 	if err != nil {
 		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs("provider-ingestion")
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
 	}
 	discarded, err := keys.JobsDiscarded("provider-ingestion")
 	if err != nil {
@@ -137,21 +146,48 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = first.rdb.Del(cleanup, discarded).Err()
+		_ = first.rdb.Del(cleanup, stream, discarded).Err()
 		_ = first.Close()
 	}()
 
-	if got, err := first.DiscardedJobs(ctx, "provider-ingestion"); err != nil || got != 0 {
-		t.Fatalf("DiscardedJobs before any discard = %d, %v; want a zero and no error", got, err)
+	if err := first.EnsureJobsGroup(ctx, "provider-ingestion", group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
 	}
-	for want := 1; want <= 2; want++ {
-		count, err := first.RecordDiscardedJob(ctx, "provider-ingestion")
-		if err != nil {
-			t.Fatalf("RecordDiscardedJob: %v", err)
-		}
-		if count != want {
-			t.Fatalf("RecordDiscardedJob returned %d, want %d", count, want)
-		}
+	if err := first.rdb.XAdd(ctx, &goredis.XAddArgs{
+		Stream: stream,
+		Values: map[string]any{"payload": `{"record_id":"1"}`},
+	}).Err(); err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+	read, err := first.ReadJobsGroup(ctx, "provider-ingestion", group, "runner-a", ">", 10, -1)
+	if err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+	if len(read) != 1 {
+		t.Fatalf("read %d entries, want the one published", len(read))
+	}
+
+	count, err := first.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID)
+	if err != nil {
+		t.Fatalf("DiscardJobs: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("DiscardJobs returned %d, want 1", count)
+	}
+	// The same entry again is the crash between the ack and the count, replayed: it counts once.
+	count, err = first.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID)
+	if err != nil {
+		t.Fatalf("DiscardJobs for the already acknowledged entry: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("DiscardJobs returned %d for an acknowledged entry, want the recorded 1", count)
+	}
+	more, err := first.ReadJobsGroup(ctx, "provider-ingestion", group, "runner-a", ">", 10, -1)
+	if err != nil {
+		t.Fatalf("ReadJobsGroup after the discard: %v", err)
+	}
+	if len(more) != 0 {
+		t.Errorf("read %v after acknowledging the entry, want nothing", more)
 	}
 
 	second, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
@@ -159,8 +195,76 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 		t.Fatalf("Open after the restart: %v", err)
 	}
 	defer second.Close()
-	if got, err := second.DiscardedJobs(ctx, "provider-ingestion"); err != nil || got != 2 {
-		t.Errorf("DiscardedJobs after the restart = %d, %v; want the recorded 2", got, err)
+	if got, err := second.DiscardedJobs(ctx, "provider-ingestion"); err != nil || got != 1 {
+		t.Errorf("DiscardedJobs after the restart = %d, %v; want the recorded 1", got, err)
+	}
+}
+
+// TestAWrongTypeCountDoesNotAcknowledgeTheEntry is the failure the one step must not leave
+// half-done: a count key an operator overwrote with another type rejects the whole script,
+// so the entry stays pending instead of being acknowledged uncounted.
+func TestAWrongTypeCountDoesNotAcknowledgeTheEntry(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("jobstest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs("provider-ingestion")
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	discarded, err := keys.JobsDiscarded("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsDiscarded: %v", err)
+	}
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, discarded).Err()
+		_ = client.Close()
+	}()
+
+	if err := client.EnsureJobsGroup(ctx, "provider-ingestion", group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	if err := client.rdb.XAdd(ctx, &goredis.XAddArgs{
+		Stream: stream,
+		Values: map[string]any{"payload": `{"record_id":"1"}`},
+	}).Err(); err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+	read, err := client.ReadJobsGroup(ctx, "provider-ingestion", group, "runner-a", ">", 10, -1)
+	if err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+	if len(read) != 1 {
+		t.Fatalf("read %d entries, want the one published", len(read))
+	}
+
+	if err := client.rdb.HSet(ctx, discarded, "count", "1").Err(); err != nil {
+		t.Fatalf("HSet: %v", err)
+	}
+	if _, err := client.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID); err == nil {
+		t.Fatal("DiscardJobs accepted a count key of another type")
+	}
+	pending, err := client.ReadJobsGroup(ctx, "provider-ingestion", group, "runner-a", "0", 10, -1)
+	if err != nil {
+		t.Fatalf("ReadJobsGroup for the pending entry: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != read[0].ID {
+		t.Errorf("pending = %v, want the entry the failed step left unacknowledged", pending)
 	}
 }
 

@@ -20,10 +20,10 @@ type fakeStream struct {
 	claimed []redis.StreamMessage
 	acks    []string
 	ackErr  error
-	// discarded and recordErr stand in for the record that outlives the runner: the same fake
-	// across two runners is the restart, and the error is a Redis that is not answering.
-	discarded int
-	recordErr error
+	// discarded stands in for the record that outlives the runner: the same fake across two
+	// runners is the restart, and discardErr is a Redis that cannot write the step at all.
+	discarded  int
+	discardErr error
 }
 
 func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
@@ -78,12 +78,13 @@ func (f *fakeStream) DiscardedJobs(context.Context, string) (int, error) {
 	return f.discarded, nil
 }
 
-func (f *fakeStream) RecordDiscardedJob(context.Context, string) (int, error) {
+func (f *fakeStream) DiscardJobs(_ context.Context, _, _ string, id string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.recordErr != nil {
-		return 0, f.recordErr
+	if f.discardErr != nil {
+		return 0, f.discardErr
 	}
+	f.acks = append(f.acks, id)
 	f.discarded++
 	return f.discarded, nil
 }
@@ -281,26 +282,35 @@ func TestTheDiscardedCountSurvivesARestart(t *testing.T) {
 	<-done
 }
 
-// TestTheDiscardIsAcknowledgedWhenItsCountCannotBeRecorded is the failure mode the fallback
-// exists for: a discard Redis cannot count is still work that will never run, so it must not stay
-// pending and block the pipeline behind it.
-func TestTheDiscardIsAcknowledgedWhenItsCountCannotBeRecorded(t *testing.T) {
-	streams := &fakeStream{
-		batches: [][]redis.StreamMessage{{
-			{ID: "01J0000000000000000000a3", Fields: map[string]string{}},
-		}},
-		recordErr: errors.New("redis is not answering"),
-	}
+// TestTheRetriedDiscardIsCountedOnce is the retry the count must not double: an ack that
+// fails leaves the entry pending, and its redelivery is one discard, not two.
+func TestTheRetriedDiscardIsCountedOnce(t *testing.T) {
+	streams := &fakeStream{discardErr: errors.New("redis is not answering")}
 	runner := runnerFor(t, streams, map[string]Handler{
 		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
 	})
-	stop, done := start(t, runner)
-	waitFor(t, time.Second, func() bool { return runner.Stats().Discarded == 1 }, "the discard counted in this process")
-	stop()
-	<-done
 
+	runner.discard("01J0000000000000000000f1", "entry has no payload field")
+	if got := runner.Stats().Discarded; got != 0 {
+		t.Errorf("discarded = %d after the step failed, want 0", got)
+	}
+	if got := streams.acked(); len(got) != 0 {
+		t.Errorf("acks = %v after the step failed, want the entry still pending", got)
+	}
+
+	// The retried delivery, now that the one step can write both.
+	streams.mu.Lock()
+	streams.discardErr = nil
+	streams.mu.Unlock()
+	runner.discard("01J0000000000000000000f1", "entry has no payload field")
+	if got := runner.Stats().Discarded; got != 1 {
+		t.Errorf("discarded = %d after the retried step, want 1", got)
+	}
+	if got := streams.discarded; got != 1 {
+		t.Errorf("the record = %d after the retried step, want 1", got)
+	}
 	if got := streams.acked(); len(got) != 1 {
-		t.Errorf("acks = %v, want the discard acknowledged anyway", got)
+		t.Errorf("acks = %v after the retried step, want it acknowledged once", got)
 	}
 }
 

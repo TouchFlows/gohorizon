@@ -2354,12 +2354,13 @@ func (f *fixtureJobsStream) DiscardedJobs(_ context.Context, pipeline string) (i
 	return f.discarded[pipeline], nil
 }
 
-func (f *fixtureJobsStream) RecordDiscardedJob(_ context.Context, pipeline string) (int, error) {
+func (f *fixtureJobsStream) DiscardJobs(_ context.Context, pipeline, _, id string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.discarded == nil {
 		f.discarded = make(map[string]int)
 	}
+	f.acks = append(f.acks, id)
 	f.discarded[pipeline]++
 	return f.discarded[pipeline], nil
 }

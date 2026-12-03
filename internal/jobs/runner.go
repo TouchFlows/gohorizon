@@ -67,9 +67,9 @@ type Stream interface {
 	// DiscardedJobs is how many entries this pipeline has discarded, from the record that
 	// survives a restart; zero means it never has.
 	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
-	// RecordDiscardedJob counts one discard and returns the new total, which a restart does
-	// not reset.
-	RecordDiscardedJob(ctx context.Context, pipeline string) (int, error)
+	// DiscardJobs acknowledges one entry it cannot route and counts it in the same step,
+	// returning the new total, which a restart does not reset.
+	DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -99,8 +99,9 @@ type Stats struct {
 	Failed  int
 	// Discarded counts the entries acknowledged without being handled, because a redelivery
 	// could not fix them: a malformed envelope, another pipeline's job, or an unregistered
-	// handler. Its record outlives the process, so a discard followed by a restart before the
-	// next scrape still pages; Handled and Failed are per run.
+	// handler. The acknowledgement and the count are one step, so a crash between them neither
+	// loses the discard nor counts it twice, and its record outlives the process, so a discard
+	// followed by a restart before the next scrape still pages; Handled and Failed are per run.
 	Discarded int
 }
 
@@ -352,23 +353,17 @@ func (r *Runner) handle(message redis.StreamMessage) {
 	r.count(func(s *Stats) { s.Handled++ })
 }
 
-// discard acknowledges an entry a redelivery cannot help, and says why once.
+// discard acknowledges an entry a redelivery cannot help and counts it, in one script: the
+// acknowledgement and the count are a single step, so a crash between them cannot lose the
+// discard and its redelivery cannot count it twice. A step that fails acknowledges nothing,
+// so the entry stays pending and the retry is the one that counts it.
 func (r *Runner) discard(id, reason string) {
-	r.recordDiscard()
 	r.log.Warn("discarding a job this runner cannot route", "entry", id, "reason", reason)
-	r.ack(id)
-}
-
-// recordDiscard writes the count where the next launch reads it, before the acknowledgement:
-// a discard followed by a restart has to be the increase the alert sees, and the fallback keeps
-// the count visible in this process when Redis is the thing that failed.
-func (r *Runner) recordDiscard() {
 	ctx, cancel := context.WithTimeout(context.Background(), discardTimeout)
 	defer cancel()
-	count, err := r.streams.RecordDiscardedJob(ctx, r.spec.Pipeline)
+	count, err := r.streams.DiscardJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
 	if err != nil {
-		r.warn("jobs runner could not record a discarded job; counting it here", err)
-		r.count(func(s *Stats) { s.Discarded++ })
+		r.warn("jobs runner could not discard a delivery; it stays pending", err)
 		return
 	}
 	r.count(func(s *Stats) { s.Discarded = count })
