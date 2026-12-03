@@ -54,9 +54,12 @@ func TestShortLivesBetweenScrapes(t *testing.T) {
 	if state := e.alertState(t, "GoHorizonSupervisorRestartLoop"); state != "" {
 		t.Errorf("RestartLoop is %q, want none: six lives no scrape saw are invisible to the count", state)
 	}
-	if state := e.alertState(t, "GoHorizonSupervisorLockLost"); state != "pending" && state != "firing" {
-		t.Errorf("LockLost is %q, want the record to be what carries this loop", state)
-	}
+	// A wait rather than a read: the scrape publishes the record, the rule's next evaluation turns
+	// it into an alert, and a loaded machine can be a second behind on either.
+	e.waitFor(t, 30*time.Second, func() bool {
+		state := e.alertState(t, "GoHorizonSupervisorLockLost")
+		return state == "pending" || state == "firing"
+	}, "the recorded loss never became pending: the record is the page that carries a loop no scrape saw")
 	if got := e.query(t, "gohorizon_lock_losses_total"); got != 6 {
 		t.Errorf("recorded losses = %v, want the six the lives recorded", got)
 	}

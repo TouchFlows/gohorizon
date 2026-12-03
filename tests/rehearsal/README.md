@@ -27,6 +27,13 @@ Every rehearsal starts its own Redis, Prometheus, Alertmanager and webhook sink 
 the OS, in a temporary directory, and kills all four on cleanup. Nothing touches the machine's own
 Prometheus or Redis, and nothing is left running.
 
+`.github/workflows/rehearsal.yml` runs this nightly, and on demand, with the pinned Prometheus and
+Alertmanager installed by the job; it fails on a skipped scenario, the same rule the acceptance suite
+follows. It is not part of `ci.yml`: the fixture's signal is the passage of time — a one-minute loss
+hold, a 45-second fence allowance — so it takes about four minutes and cannot be made faster without
+rehearsing different rules. Charging that to every push, on ports a shared runner may not have free,
+would gate documentation-only commits on a rehearsal that cannot have changed.
+
 ## What each scenario asserts
 
 Two kinds of scenario share the harness. The first three drive a scripted target at the scrape
