@@ -31,6 +31,50 @@ func TestKeysMatchDocumentedLayout(t *testing.T) {
 	}
 }
 
+func TestJobsKeysMatchDocumentedLayout(t *testing.T) {
+	k, err := NewKeys("production", "production")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	// The stream's name is a cross-language protocol change: the Laravel publisher writes the
+	// same string (docs/adr/0015).
+	jobs, err := k.Jobs("provider-ingestion")
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	if got, want := jobs, "gohorizon:production:production:jobs:provider-ingestion"; got != want {
+		t.Errorf("Jobs() = %q, want %q", got, want)
+	}
+	group, err := k.JobsGroup("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	if got, want := group, "gohorizon:production:production:jobs:provider-ingestion:workers"; got != want {
+		t.Errorf("JobsGroup() = %q, want %q", got, want)
+	}
+	for _, key := range []string{jobs, group} {
+		if len(key) <= len(k.Scope()) || key[:len(k.Scope())] != k.Scope() {
+			t.Errorf("key %q escapes scope %q", key, k.Scope())
+		}
+	}
+}
+
+func TestJobsRejectUnsafePipeline(t *testing.T) {
+	k, err := NewKeys("app", "production")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pipeline := range []string{"", "Provider", "provider ingestion", "provider:ingestion", "{provider}"} {
+		if _, err := k.Jobs(pipeline); err == nil {
+			t.Errorf("Jobs(%q) accepted an unsafe pipeline", pipeline)
+		}
+		if _, err := k.JobsGroup(pipeline); err == nil {
+			t.Errorf("JobsGroup(%q) accepted an unsafe pipeline", pipeline)
+		}
+	}
+}
+
 func TestKeysRejectUnsafeSegments(t *testing.T) {
 	cases := []struct{ app, env string }{
 		{"", "production"},

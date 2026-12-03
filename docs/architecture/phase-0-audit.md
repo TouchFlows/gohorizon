@@ -110,73 +110,97 @@ means "PHP processes GoHorizon launches". Concretely:
 - **CI cost.** Acceptance and browser suites take ~8 minutes and already gate pushes; native-runtime
   tests should be unit-level with a real Redis only where the transport is the subject.
 
-## 5. Recommended first vertical slice
+## 5. Decisions that unblock Phase 1
 
-§17's slice is the right one, but it lands on the MariaDB dependency. Two steps, smallest safe
-first:
+Decided 3 December 2026, on `f33234a`, and recorded as
+[ADR 0015](../adr/0015-job-execution-plane.md). Each answer says what was chosen, what was
+rejected and why; the log has the question, this section has the answer.
 
-**Slice A (no new dependencies): the contract, proved end to end against the existing SQLite store.**
+**1. GoHorizon may hold MariaDB credentials — scoped to one schema, one user.** The native
+runtime writes through `applications[].database` (`dsn_env`, so the password is never in the YAML),
+with a dedicated user that has no DDL rights: the application's migrations still own the schema,
+and a pipeline names the tables its handlers may write. Rejected: routing every write through an
+application HTTP endpoint. It adds a hop and a second failure domain to every batch, and the
+endpoint would still write the row, so the ledger question is unchanged; its credential is also an
+application credential. Consequence: GoHorizon becomes an execution-plane participant, which is
+what §3 describes, and the credential's blast radius is one schema rather than the server.
 
-1. Laravel publishes one versioned envelope to a new `…:jobs:{pipeline}` stream.
-2. A native runner in the GoHorizon process claims it from a consumer group.
-3. A registered handler consumes a deterministic fixture payload.
-4. The handler writes an idempotent result row into the existing SQLite store (a `job_results` table
-   keyed by `idempotency_key`, alongside the metrics tables).
-5. The runner acknowledges only after that write commits.
-6. A duplicate-delivery test publishes the same envelope twice and proves one result row.
-7. `tests/integration` (PHP supervision) is untouched and still passes.
+**2. The idempotency ledger is the application's own unique key, in the application database.**
+The handler's write is the ledger — `INSERT … ON DUPLICATE KEY UPDATE` (or `DO NOTHING`) against a
+unique source key, in the same transaction as the batch. GoHorizon keeps no second ledger: the
+`job_results` table this audit first proposed is dropped. Rejected: a ledger in GoHorizon's SQLite,
+because it cannot commit with the business write, and a crash after the application commit but
+before the ledger write would be acknowledged into a duplicate on redelivery — the very window
+§5 names. Only the application's transaction can make the effect and its key atomic. Consequence:
+the delivery state GoHorizon keeps is the stream's own (attempts, claim, ack), never a record of
+which effects happened.
 
-Why this ordering: it proves the parts that are hard to change later — protocol shape, claim/ack
-ordering, duplicate suppression — without deciding where application data lives. Slice A′ then
-replaces step 4 with a MariaDB writer behind the same `Sink` interface.
+**3. The native runtime runs inside the service, as a bounded pool.** No second process and no
+second lock holder: the fence already stops the managers, and a runner that owned the lock
+separately would reintroduce the two-owners state the lock exists to prevent. Rejected: a separate
+`gohorizon jobs run` daemon with its own ownership. §3.1's requirement is that the control-plane
+**API** stays out of the per-job path, which a goroutine pool satisfies — no HTTP call per job.
+Consequence: one new config surface, `applications[].pipelines[]` (name, stream, concurrency,
+handlers), started and stopped with the managers; `gohorizon jobs` does not exist yet.
 
-**Slice A′ (needs approval): the same slice with MariaDB** — driver, bounded pool, batch upsert,
-unique source key, deadlock retry, plus the crash-after-commit-before-ack test from §5.
+**4. A job stream requires Redis persistence.** The jobs runtime refuses to start unless
+`INFO persistence` reports `aof_enabled:1` and `INFO memory`'s `maxmemory_policy` is not
+`allkeys-*` or `volatile-*`, with the reason in the startup error. Rejected: RDB-only or "best
+effort", because a Redis restart then loses work that cannot be recreated, unlike telemetry events.
+Consequence: the runbook's Redis section needs this requirement when the runtime ships.
 
-## 6. Exact proposed files and tests (Slice A)
+**5. The job publisher joins `gohorizon/laravel`.** One package, one version, two capabilities:
+the existing telemetry API is untouched and `Jobs/JobPublisher.php` is additive. Rejected: a second
+Composer package, because two packages over one envelope would drift and every consumer would
+have to track both versions.
 
-- `internal/jobs/envelope.go` — protocol v1 type, `Validate()` (required fields, payload size cap,
-  idempotency key shape), `Version` constant.
-  `internal/jobs/envelope_test.go` — round-trip, missing field, unknown version, oversized payload.
-- `internal/redis/keys.go` — `Jobs(pipeline string)`, `JobsGroup(pipeline string)`, plus the segment
-  validation; `internal/redis/keys_test.go` extended (it asserts the full key set today).
-- `internal/redis/jobs.go` — ensure-group, read-new, `XAutoClaim` pending, ack; implemented against
-  `*redis.Client` and covered through the small interface the runner takes.
-- `internal/jobs/runner.go` — bounded pool, handler registry `map[string]Handler`, ack after
-  `Sink` returns nil, attempts counted from the stream entry, stop on context cancel.
-  `internal/jobs/runner_test.go` — fake stream: ack-after-write ordering, handler error leaves the
-  entry pending, stop drains in-flight work, bounded concurrency observed.
-- `internal/jobs/ledger.go` — `job_results(idempotency_key PRIMARY KEY, job_id, pipeline, finished_at,
-  payload_hash)`, `INSERT … ON CONFLICT DO NOTHING`, idempotent by construction.
-  `internal/jobs/ledger_test.go` — same key twice writes once; different keys write twice.
-- `internal/metrics/store.go` — migration for the new table (additive, no change to existing tables).
-- `cmd/gohorizon/main.go` — `jobs run -config …` subcommand (or a `runtimes` block; see question 3).
-  `cmd/gohorizon/main_test.go` — argument parsing, refusal without a pipeline.
-- `packages/laravel/src/Jobs/JobPublisher.php` + `GoHorizonServiceProvider` wiring —
-  `GoHorizon::dispatch('handler', $payload)->onPipeline('…')->idempotent($key)` publishing the
-  envelope with `XADD`.
-  `packages/laravel/tests/Jobs/JobPublisherTest.php` — envelope shape, idempotency key required,
-  publish failure surfaces.
-- `tests/integration/jobs_test.go` (behind `GOHORIZON_E2E=1`) — Laravel publishes, the native runner
-  executes, health/metrics show the run, duplicate delivery leaves one row.
+**6. The native runtime is in scope for Phase 1 — additively.** PHP supervision, its tests and its
+CI job are untouched, and the runtime is off until a pipeline is configured. Rejected: deferring it
+behind the adapter era, because the transport, envelope and claim/ack ordering are what later phases
+build on, and each is proved without touching the PHP path. The licence boundary (§15.7) is **not**
+a Phase 1 input: no edition gating is added.
 
-## 7. Questions that genuinely block implementation
+## 6. What Phase 1 starts with
 
-1. **MariaDB connection ownership.** Slice A′ makes GoHorizon an execution-plane participant holding
-   application DB credentials. Is that approved, or should the sink be an application-provided HTTP
-   endpoint (no DB access)?
-2. **Where the idempotency ledger lives.** In the application DB it commits with the business write;
-   in GoHorizon's SQLite it cannot be atomic with it, so a crash window returns. §5 wants the
-   application write idempotent; which store is authoritative?
-3. **Configuration shape.** A new `applications[].runtimes[]` block, or a separate `gohorizon jobs run`
-   invocation? §3.1 keeps the hot path out of the control-plane API, which argues for a separate
-   process, but the lock and the fence live in the service.
-4. **Redis durability policy for a job stream** (AOF/RDB, `maxmemory-policy`): `docs/runbook.md`
-   documents Redis for coordination and telemetry, not for work that cannot be recreated.
-5. **Producer API and versioning.** Does `gohorizon/laravel` gain the job publisher (one package,
-   two capabilities), or does the transport become its own package?
-6. **Whether the native runtime is in scope for the current milestone at all** — README and ROADMAP
-   put the adapter work before any Go worker runtime, and the licence boundary (§15) is unresolved.
+Two increments; the first needs no new dependency, so it can start now.
+
+**1a — contract, transport and runner.** Laravel publishes one versioned envelope with `XADD` to a
+new `…:jobs:{pipeline}` stream; the service claims it from a consumer group, hands it to a
+registered handler, and acknowledges only after the sink returns. The sink is an interface, and the
+test's fixture sink stands in for MariaDB.
+
+- `internal/jobs/envelope.go` — protocol v1, `Validate()` (required fields, payload cap, idempotency
+  key shape), `Version`; `envelope_test.go` (round-trip, missing field, unknown version, oversize).
+- `internal/redis/keys.go` — `Jobs(pipeline)`, `JobsGroup(pipeline)`; `keys_test.go` extended (it
+  asserts the full key set today).
+- `internal/redis/jobs.go` — ensure-group, read-new, `XAutoClaim` pending, ack, behind the small
+  interface the runner takes.
+- `internal/jobs/runner.go` — bounded pool, handler registry, ack after the sink returns nil,
+  attempts from the stream entry, stop on context cancel; `runner_test.go` (ack-after-write order,
+  handler error leaves the entry pending, stop drains, bounded concurrency observed).
+- `internal/jobs/provider/handler.go` — the handler's `Payload`, the `Sink` interface
+  (`Store(ctx, Record) error`), and the fixture sink for tests; the idempotency test publishes
+  twice and proves one write, with the sink's unique key standing in for the application's.
+- `internal/config/config.go` — `applications[].pipelines[]`; `config_test.go` extended.
+- `packages/laravel/src/Jobs/JobPublisher.php`, provider wiring and
+  `tests/JobPublisherTest.php` (envelope shape, idempotency key required, publish failure
+  surfaces).
+- `tests/integration/jobs_test.go` (behind `GOHORIZON_E2E=1`) — publish, execute, ack, and a
+  duplicate delivery that leaves one write.
+
+**1b — the MariaDB sink.** Adds `go-sql-driver/mysql` (the one dependency this design needs,
+requested separately), a bounded pool, batch upsert with the unique source key, deadlock retry with
+jitter, and the crash-after-commit-before-ack test from §5. Its tests need a MariaDB instance, so
+it belongs in the acceptance job rather than `go test ./...`.
+
+## 7. What is still open, and does not block Phase 1
+
+- **Provider rate limits, circuit breaking, cooldowns** — Phase 3, after the pipeline stages exist.
+- **Pipeline stages and backpressure** — the second increment; 1a proves the contract first.
+- **Batch sizing and writer concurrency** — benchmark work (§8), not a design decision.
+- **Licence and edition boundary** (§15.7) — a product-owner decision; no code touches it.
+- **Benchmarks against the reference workloads** — no NestJS or Talkwalker repository is available
+  here, so §14 stays unverified context.
 
 ## 8. What this audit did not establish
 

@@ -21,6 +21,8 @@ import (
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/errtext"
+	"github.com/gohorizon/gohorizon/internal/jobs"
+	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
@@ -2298,5 +2300,376 @@ func TestReprobeCapabilitiesPublishesTheAnswerItReadNow(t *testing.T) {
 	}
 	if !strings.Contains(lines[1].Detail, "read-only") {
 		t.Errorf("second detail = %q, want the forced read's failure", lines[1].Detail)
+	}
+}
+
+// fixtureJobsStream is the job transport without Redis: one queued batch, then blocking reads
+// that end with the context, and every acknowledgement recorded.
+type fixtureJobsStream struct {
+	mu      sync.Mutex
+	batches [][]redis.StreamMessage
+	acks    []string
+}
+
+func (f *fixtureJobsStream) EnsureJobsGroup(context.Context, string, string) error { return nil }
+
+func (f *fixtureJobsStream) ReadJobsGroup(ctx context.Context, _, _, _, id string, count int64, block time.Duration) ([]redis.StreamMessage, error) {
+	f.mu.Lock()
+	if id == "0" || len(f.batches) == 0 {
+		f.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(block):
+			return nil, nil
+		}
+	}
+	batch := f.batches[0]
+	f.batches = f.batches[1:]
+	f.mu.Unlock()
+
+	if int64(len(batch)) > count {
+		batch = batch[:count]
+	}
+	return batch, nil
+}
+
+func (f *fixtureJobsStream) ClaimJobsGroup(context.Context, string, string, string, time.Duration, int64) ([]redis.StreamMessage, error) {
+	return nil, nil
+}
+
+func (f *fixtureJobsStream) AckJobs(_ context.Context, _, _ string, ids ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acks = append(f.acks, ids...)
+	return nil
+}
+
+func (f *fixtureJobsStream) acked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.acks...)
+}
+
+// jobEnvelope is one published job for a configured pipeline.
+func jobEnvelope(t *testing.T, app config.Application, pipeline, handler string) redis.StreamMessage {
+	t.Helper()
+	body, err := json.Marshal(jobs.Envelope{
+		ProtocolVersion: jobs.Version,
+		JobID:           "01J00000000000000000000aa",
+		Application:     app.ID,
+		Pipeline:        pipeline,
+		Handler:         handler,
+		IdempotencyKey:  "fixture:1",
+		Payload:         json.RawMessage(`{"record_id":"1"}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return redis.StreamMessage{ID: "01J00000000000000000000aa", Fields: map[string]string{"payload": string(body)}}
+}
+
+// TestServicePipelinesRunBesideTheManagers is the wiring: a configured pipeline produces a
+// runner, the service starts it, a published job reaches its handler, and cancelling the
+// service's context stops the pipeline with the acknowledgement already written.
+func TestServicePipelinesRunBesideTheManagers(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	var handled atomic.Int32
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
+			handled.Add(1)
+			return nil
+		}),
+	}
+	streams := &fixtureJobsStream{
+		batches: [][]redis.StreamMessage{{jobEnvelope(t, app, "provider-ingestion", "provider.fetch-and-store")}},
+	}
+
+	runners, err := buildRunners(&app, keys, handlers, streams, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	if len(runners) != 1 {
+		t.Fatalf("built %d runners, want one per configured pipeline", len(runners))
+	}
+
+	service := &Service{log: logger, pipelines: runners}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	service.startPipelines(ctx, &wg)
+
+	waitUntil(t, 5*time.Second, func() bool { return handled.Load() == 1 }, "the job to reach its handler")
+
+	cancel()
+	stopped := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pipeline did not stop with the service")
+	}
+	if got := streams.acked(); len(got) != 1 {
+		t.Errorf("acks = %v, want the finished delivery acknowledged", got)
+	}
+}
+
+// TestServicePipelinesRefuseAHandlerThisBuildDoesNotImplement is the other half of the same
+// wiring: a pipeline names code, and naming code that is not in this binary is a refusal rather
+// than a runner that reads work it can never execute.
+func TestServicePipelinesRefuseAHandlerThisBuildDoesNotImplement(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	_, err = buildRunners(&app, keys, nil, &fixtureJobsStream{}, "owner-jobs", logger)
+	if err == nil {
+		t.Fatal("buildRunners accepted a pipeline whose handler this build does not implement")
+	}
+	for _, want := range []string{"provider-ingestion", "provider.fetch-and-store", "WithHandlers"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+// TestServiceWithoutPipelinesBuildsNoRunners pins the additive default: an application that
+// configures no pipeline starts no job runtime.
+func TestServiceWithoutPipelinesBuildsNoRunners(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := &config.Application{ID: "production", Environment: "production"}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	runners, err := buildRunners(app, keys, nil, &fixtureJobsStream{}, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	if len(runners) != 0 {
+		t.Errorf("built %d runners for an application with no pipelines", len(runners))
+	}
+}
+
+// TestNewAppliesTheAOFGuardToConfiguredPipelines runs the real startup path against the Redis on
+// this machine: a config with a pipeline either starts, when that server can keep a job, or is
+// refused with the guard's sentence, when it cannot. Either branch is the decision
+// (docs/adr/0015 item 4); the test asserts whichever the server in front of it requires.
+func TestNewAppliesTheAOFGuardToConfiguredPipelines(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	raw := goredis.NewClient(&goredis.Options{Addr: address})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer raw.Close()
+
+	persistenceInfo, err := raw.Info(ctx, "persistence").Result()
+	if err != nil {
+		t.Fatalf("INFO persistence: %v", err)
+	}
+	memoryInfo, err := raw.Info(ctx, "memory").Result()
+	if err != nil {
+		t.Fatalf("INFO memory: %v", err)
+	}
+	persistence := redis.ParsePersistence(persistenceInfo, memoryInfo)
+
+	t.Setenv("GOHORIZON_TEST_CAPABILITIES", capabilitiesPayload("90"))
+	cfg := preflightConfig(t, 60)
+	cfg.Redis.Address = address
+	cfg.Applications[0].ID = "jobsguard" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	cfg.Applications[0].Pipelines = []config.Pipeline{{
+		Name:     "provider-ingestion",
+		Handlers: []string{"fixture.handler"},
+	}}
+	handlers := WithHandlers(map[string]jobs.Handler{
+		"fixture.handler": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
+	})
+
+	service, err := New(ctx, cfg, logger, handlers)
+	guard := persistence.RequireForJobs()
+	switch {
+	case guard != nil:
+		if err == nil {
+			_ = service.Close()
+			t.Fatalf("New started the jobs runtime on a Redis that cannot keep a job (%v)", guard)
+		}
+		if !strings.Contains(err.Error(), "jobs runtime refuses to start") {
+			t.Errorf("startup error = %q, want the guard's sentence", err)
+		}
+	case err != nil:
+		t.Fatalf("New: %v", err)
+	default:
+		if len(service.pipelines) != 1 {
+			t.Errorf("built %d pipelines, want the configured one", len(service.pipelines))
+		}
+		if err := service.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}
+}
+
+// recordingSink stands in for the application's database: what the shipped handler asks it to
+// write, without a MySQL server on this machine.
+type recordingSink struct {
+	mu      sync.Mutex
+	records []provider.Record
+}
+
+func (s *recordingSink) Store(_ context.Context, record provider.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, record)
+	return nil
+}
+
+func (s *recordingSink) snapshot() []provider.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]provider.Record(nil), s.records...)
+}
+
+// TestConfiguredPipelineRunsItsHandlerEndToEnd is the whole path with nothing faked but the
+// database: a pipeline is configured with the shipped handler, an envelope is published to the
+// real Redis stream, the runner reads it, the handler validates it and hands it to its sink, and
+// the delivery is acknowledged. The AOF guard is the one thing this skips — the Redis on this
+// machine has aof_enabled:0, so the service would refuse to start the same pipeline, which
+// TestNewAppliesTheAOFGuardToConfiguredPipelines covers.
+func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	raw := goredis.NewClient(&goredis.Options{Addr: address})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer raw.Close()
+
+	app := config.Application{
+		ID:          "jobse2e" + strconv.FormatInt(time.Now().UnixNano(), 36),
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{provider.HandlerName},
+			Table:    "provider_records",
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs("provider-ingestion")
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	client, err := redis.Open(ctx, redis.Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = raw.Del(cleanup, stream).Err()
+		_ = client.Close()
+	}()
+
+	// Published before the runner starts, so the group is created at 0 and reads it: the same
+	// ordering a producer that got ahead of the service creates.
+	body, err := json.Marshal(jobs.Envelope{
+		ProtocolVersion: jobs.Version,
+		JobID:           "01J00000000000000000000e2",
+		Application:     app.ID,
+		Pipeline:        "provider-ingestion",
+		Handler:         provider.HandlerName,
+		IdempotencyKey:  "provider-a:record:12345",
+		Payload:         json.RawMessage(`{"source":"provider-a","record_id":"12345","data":{"total":420}}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	if err := raw.XAdd(ctx, &goredis.XAddArgs{
+		Stream: stream,
+		Values: map[string]any{"payload": string(body)},
+	}).Err(); err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+
+	sink := &recordingSink{}
+	runners, err := buildRunners(&app, keys, map[string]jobs.Handler{
+		provider.HandlerName: provider.FetchAndStore{Sink: sink},
+	}, client, "e2e-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+
+	service := &Service{log: logger, pipelines: runners}
+	runCtx, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	service.startPipelines(runCtx, &wg)
+	defer func() {
+		stop()
+		stopped := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(15 * time.Second):
+			t.Error("the pipeline did not stop")
+		}
+	}()
+
+	waitUntil(t, 10*time.Second, func() bool { return len(sink.snapshot()) == 1 }, "the handler to store the record")
+	waitUntil(t, 10*time.Second, func() bool {
+		pending, err := raw.XPending(ctx, stream, group).Result()
+		return err == nil && pending.Count == 0
+	}, "the delivery to be acknowledged")
+
+	records := sink.snapshot()
+	if records[0].IdempotencyKey != "provider-a:record:12345" {
+		t.Errorf("idempotency key = %q, want the envelope's", records[0].IdempotencyKey)
+	}
+	if records[0].Source != "provider-a" || records[0].RecordID != "12345" {
+		t.Errorf("record = %+v, want the payload's identifiers", records[0])
+	}
+	if string(records[0].Data) != `{"total":420}` {
+		t.Errorf("data = %s, want it unchanged", records[0].Data)
 	}
 }

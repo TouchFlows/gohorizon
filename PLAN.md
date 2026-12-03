@@ -16,6 +16,7 @@ measured rather than assumed, and what is left. The strategic handoff it follows
 | Lock-loss record | working, rehearsed | `internal/redis/loss.go`, ADR 0014 |
 | Prometheus export and rules | working, rule-tested | `internal/api/prometheus.go`, `deployments/prometheus/*.yml`, `promtool test rules` in CI |
 | Runbooks | current | `docs/runbook.md` |
+| Native job execution plane | first handler shipped (`provider.fetch-and-store`) | `internal/jobs`, `internal/jobs/provider`, ADR 0015 |
 | RabbitMQ, second runtime | not started | Phase 3 of the handoff |
 | ns3086 rehearsal host | unreachable from this machine | no SSH target or DNS record found; rehearsal run locally instead |
 
@@ -77,5 +78,9 @@ alert carries the outage, and `up` carries the exit.
   by running the real command against a real Redis, asserting the fence log, the failed write, the
   signal, the empty record and what pages. Silence is made by a proxy that drops the supervisor's
   bytes, because a `SIGSTOP`ped Redis applies its buffered write when it resumes.
-- **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not
-  started, and RabbitMQ is still Phase 3.
+- **Next product slice:** the extended handoff's job execution plane, whose six decisions are
+  [ADR 0015](docs/adr/0015-job-execution-plane.md), audited in
+  [docs/architecture/phase-0-audit.md](docs/architecture/phase-0-audit.md). Increment 1a is the
+  envelope, the `jobs:{pipeline}` stream key and the runner; the MariaDB sink and the Laravel
+  publisher follow it, and the worker telemetry protocol is still not started. RabbitMQ remains
+  Phase 3 of the original handoff.

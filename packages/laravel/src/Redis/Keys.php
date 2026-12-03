@@ -70,6 +70,18 @@ final class Keys
     }
 
     /**
+     * Job stream one pipeline's work is published to and the Go runtime reads
+     * (docs/adr/0015 item 4). The pipeline is a key segment, so it has to be a valid
+     * one: the Go service builds the same key and its test asserts the exact string.
+     */
+    public function jobs(string $pipeline): string
+    {
+        self::assertSegment($pipeline, 'pipeline');
+
+        return $this->scope().'jobs:'.$pipeline;
+    }
+
+    /**
      * Coordination keys (lock, supervisor control) belong to the Go service alone; the
      * application never writes them, so this is the only segment the package builds
      * beyond the stream.

@@ -1,0 +1,376 @@
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gohorizon/gohorizon/internal/redis"
+)
+
+// fakeStream stands in for Redis. Reads are served from batches, claims from claimed, and an
+// empty read waits like a real blocking read would, so a runner's loop is observable.
+type fakeStream struct {
+	mu      sync.Mutex
+	ensures int
+	batches [][]redis.StreamMessage
+	claimed []redis.StreamMessage
+	acks    []string
+	ackErr  error
+}
+
+func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensures++
+	return nil
+}
+
+func (f *fakeStream) ReadJobsGroup(ctx context.Context, _, _, _, _ string, count int64, block time.Duration) ([]redis.StreamMessage, error) {
+	f.mu.Lock()
+	if len(f.batches) == 0 {
+		f.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(block):
+			return nil, nil
+		}
+	}
+	batch := f.batches[0]
+	f.batches = f.batches[1:]
+	f.mu.Unlock()
+
+	if int64(len(batch)) > count {
+		batch = batch[:count]
+	}
+	return batch, nil
+}
+
+func (f *fakeStream) ClaimJobsGroup(context.Context, string, string, string, time.Duration, int64) ([]redis.StreamMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	messages := f.claimed
+	f.claimed = nil
+	return messages, nil
+}
+
+func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ackErr != nil {
+		return f.ackErr
+	}
+	f.acks = append(f.acks, ids...)
+	return nil
+}
+
+func (f *fakeStream) acked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.acks...)
+}
+
+func message(t *testing.T, envelope Envelope) redis.StreamMessage {
+	t.Helper()
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return redis.StreamMessage{ID: envelope.JobID, Fields: map[string]string{"payload": string(body)}}
+}
+
+func runnerFor(t *testing.T, streams Stream, handlers map[string]Handler) *Runner {
+	t.Helper()
+	runner, err := New(streams, Spec{
+		Application:   "example-app",
+		Pipeline:      "provider-ingestion",
+		Group:         "gohorizon:example-app:production:jobs:provider-ingestion:workers",
+		Consumer:      "worker-1",
+		Handlers:      handlers,
+		Concurrency:   2,
+		Batch:         8,
+		Block:         time.Millisecond,
+		ClaimIdle:     time.Hour,
+		ShutdownGrace: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return runner
+}
+
+// start runs the runner and returns its stop function and a channel closed when Run returns.
+func start(t *testing.T, runner *Runner) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runner.Run(ctx)
+		close(done)
+	}()
+	return cancel, done
+}
+
+func waitFor(t *testing.T, timeout time.Duration, condition func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func stop(t *testing.T, cancel context.CancelFunc, done <-chan struct{}) {
+	t.Helper()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+}
+
+// TestRunnerAcknowledgesOnlyAfterTheHandlerReturns is the ordering the whole delivery model
+// rests on: a delivery acknowledged before the write would lose the job on a crash at that
+// instant (docs/adr/0015 item 2).
+func TestRunnerAcknowledgesOnlyAfterTheHandlerReturns(t *testing.T) {
+	streams := &fakeStream{}
+	var mu sync.Mutex
+	ackedWhileRunning := -1
+	handler := HandlerFunc(func(context.Context, Envelope) error {
+		mu.Lock()
+		ackedWhileRunning = len(streams.acked())
+		mu.Unlock()
+		return nil
+	})
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Handled == 1 }, "the handler to run")
+	stop(t, cancel, done)
+
+	mu.Lock()
+	observed := ackedWhileRunning
+	mu.Unlock()
+	if observed != 0 {
+		t.Errorf("the delivery was acknowledged while the handler still ran (%d acks)", observed)
+	}
+	if got := streams.acked(); len(got) != 1 || got[0] != validEnvelope().JobID {
+		t.Errorf("acks = %v, want the one entry after the handler returned", got)
+	}
+}
+
+// TestRunnerLeavesAFailedDeliveryPending pins the retry: the entry is not acknowledged, so a
+// claim delivers it again and the handler's unique key absorbs the duplicate.
+func TestRunnerLeavesAFailedDeliveryPending(t *testing.T) {
+	streams := &fakeStream{}
+	var mu sync.Mutex
+	calls := 0
+	handler := HandlerFunc(func(context.Context, Envelope) error {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		return errors.New("the destination refused the batch")
+	})
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Failed == 1 }, "the handler to fail")
+	stop(t, cancel, done)
+
+	mu.Lock()
+	grants := calls
+	mu.Unlock()
+	if grants != 1 {
+		t.Fatalf("handler ran %d times, want once", grants)
+	}
+	if got := streams.acked(); len(got) != 0 {
+		t.Errorf("acks = %v, want none: a failed delivery must stay pending", got)
+	}
+}
+
+// TestRunnerDeliversADuplicateTwice pins decision 2: the runner does not deduplicate, because
+// only the application's transaction can make the effect and its key atomic.
+func TestRunnerDeliversADuplicateTwice(t *testing.T) {
+	streams := &fakeStream{}
+	var mu sync.Mutex
+	seen := 0
+	handler := HandlerFunc(func(context.Context, Envelope) error {
+		mu.Lock()
+		seen++
+		mu.Unlock()
+		return nil
+	})
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope()), message(t, validEnvelope())}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Handled == 2 }, "both deliveries")
+	stop(t, cancel, done)
+
+	mu.Lock()
+	delivered := seen
+	mu.Unlock()
+	if delivered != 2 {
+		t.Errorf("handler saw %d deliveries, want both: a duplicate is the handler's to absorb", delivered)
+	}
+	if got := streams.acked(); len(got) != 2 {
+		t.Errorf("acks = %v, want both entries", got)
+	}
+}
+
+// TestRunnerDiscardsWhatARedeliveryCannotFix covers the entries a retry would deliver forever:
+// a malformed payload, an envelope for another pipeline, and a handler nobody registered.
+func TestRunnerDiscardsWhatARedeliveryCannotFix(t *testing.T) {
+	streams := &fakeStream{}
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error {
+		return nil
+	})})
+
+	foreign := validEnvelope()
+	foreign.Pipeline = "another-pipeline"
+	unknown := validEnvelope()
+	unknown.JobID = "01J0000000000000000000001"
+	unknown.Handler = "no.such-handler"
+	broken := redis.StreamMessage{ID: "01J0000000000000000000002", Fields: map[string]string{"payload": "{not json"}}
+
+	streams.batches = [][]redis.StreamMessage{{broken, message(t, foreign), message(t, unknown)}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Discarded == 3 }, "the three discards")
+	stop(t, cancel, done)
+
+	if got := streams.acked(); len(got) != 3 {
+		t.Errorf("acks = %v, want every discarded entry acknowledged", got)
+	}
+}
+
+// TestRunnerBoundsConcurrency proves the pool is the spec's, not one goroutine per entry.
+func TestRunnerBoundsConcurrency(t *testing.T) {
+	streams := &fakeStream{}
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	handler := HandlerFunc(func(context.Context, Envelope) error {
+		mu.Lock()
+		inFlight++
+		if inFlight > peak {
+			peak = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		return nil
+	})
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	batch := make([]redis.StreamMessage, 6)
+	for i := range batch {
+		envelope := validEnvelope()
+		envelope.JobID = "01J000000000000000000000" + string(rune('a'+i))
+		batch[i] = message(t, envelope)
+	}
+	streams.batches = [][]redis.StreamMessage{batch}
+
+	cancel, done := start(t, runner)
+	waitFor(t, 2*time.Second, func() bool { return runner.Stats().Handled == 6 }, "all six deliveries")
+	stop(t, cancel, done)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if peak > 2 {
+		t.Errorf("peak concurrency = %d, want at most the spec's 2", peak)
+	}
+	if peak < 2 {
+		t.Errorf("peak concurrency = %d, want the pool to be used", peak)
+	}
+}
+
+// TestRunnerFinishesInFlightWorkOnStop pins the graceful half: a stop stops reading, and a
+// handler that has begun its write finishes and is acknowledged.
+func TestRunnerFinishesInFlightWorkOnStop(t *testing.T) {
+	streams := &fakeStream{}
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	handler := HandlerFunc(func(context.Context, Envelope) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
+
+	cancel, done := start(t, runner)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the handler never started")
+	}
+	cancel()
+
+	select {
+	case <-done:
+		t.Fatal("Run returned while a handler was still writing")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop after the handler finished")
+	}
+
+	if got := streams.acked(); len(got) != 1 {
+		t.Errorf("acks = %v, want the finished delivery acknowledged despite the stop", got)
+	}
+}
+
+// TestRunnerRunsClaimedWorkThroughThePool is the difference the pool makes to a recovered
+// delivery: two claimed entries must be able to run at the same time. Handled inline they would
+// run one after the other, so the barrier in the handler would never be satisfied and the
+// pipeline would sit behind a single attempt for as long as that attempt is allowed to take.
+func TestRunnerRunsClaimedWorkThroughThePool(t *testing.T) {
+	streams := &fakeStream{}
+
+	var barrier sync.WaitGroup
+	barrier.Add(2)
+	joined := make(chan struct{}, 2)
+	handler := HandlerFunc(func(ctx context.Context, _ Envelope) error {
+		barrier.Done()
+		barrier.Wait() // both claimed deliveries have to be in flight at once
+		joined <- struct{}{}
+		return nil
+	})
+
+	first := validEnvelope()
+	first.JobID = "01J000000000000000000000a"
+	second := validEnvelope()
+	second.JobID = "01J000000000000000000000b"
+	streams.claimed = []redis.StreamMessage{message(t, first), message(t, second)}
+
+	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	cancel, done := start(t, runner)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-joined:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a claimed delivery never ran: claims are not going through the pool")
+		}
+	}
+	stop(t, cancel, done)
+
+	if got := streams.acked(); len(got) != 2 {
+		t.Errorf("acks = %v, want both claimed deliveries acknowledged", got)
+	}
+}

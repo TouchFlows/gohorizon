@@ -333,3 +333,85 @@ func TestParseRejectsUnknownKeys(t *testing.T) {
 		t.Fatal("expected an error for an unknown key")
 	}
 }
+
+func TestParseReadsNativePipelines(t *testing.T) {
+	src := strings.Replace(minimal, "    redis_connection: default\n",
+		"    redis_connection: default\n"+
+			"    database:\n"+
+			"      dsn_env: GOHORIZON_APPLICATION_DSN\n"+
+			"    pipelines:\n"+
+			"      - name: provider-ingestion\n"+
+			"        handlers: [provider.fetch-and-store]\n"+
+			"        table: provider_records\n"+
+			"        concurrency: 4\n", 1)
+	cfg, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	pipelines := cfg.Application().Pipelines
+	if len(pipelines) != 1 {
+		t.Fatalf("pipelines = %+v, want one", pipelines)
+	}
+	if pipelines[0].Table != "provider_records" {
+		t.Errorf("table = %q, want the configured table", pipelines[0].Table)
+	}
+	if pipelines[0].Name != "provider-ingestion" || pipelines[0].Concurrency != 4 {
+		t.Errorf("pipeline = %+v, want the configured name and pool", pipelines[0])
+	}
+	if len(pipelines[0].Handlers) != 1 || pipelines[0].Handlers[0] != "provider.fetch-and-store" {
+		t.Errorf("handlers = %v, want the configured handler", pipelines[0].Handlers)
+	}
+}
+
+func TestValidateRefusesAPipelineWithoutADSNVariable(t *testing.T) {
+	src := strings.Replace(minimal, "    redis_connection: default\n",
+		"    redis_connection: default\n"+
+			"    pipelines:\n"+
+			"      - name: provider-ingestion\n"+
+			"        handlers: [provider.fetch-and-store]\n"+
+			"        table: provider_records\n", 1)
+	cfg, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "database.dsn_env") {
+		t.Fatalf("Validate = %v, want an error naming database.dsn_env", err)
+	}
+}
+
+func TestValidateRejectsBrokenPipelines(t *testing.T) {
+	cases := []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{"a name that would escape its key", "      - name: Provider\n        handlers: [a]\n        table: records\n", "jobs:{name} key segment"},
+		{"no handlers", "      - name: ingest\n        handlers: []\n        table: records\n", "at least one handler"},
+		{"a handler listed twice", "      - name: ingest\n        handlers: [a, a]\n        table: records\n", "listed twice"},
+		{"an impossible handler name", "      - name: ingest\n        handlers: [\"a b\"]\n        table: records\n", "not a valid handler name"},
+		{"a pool past the ceiling", "      - name: ingest\n        handlers: [a]\n        table: records\n        concurrency: 65\n", "between 0 and 64"},
+		{"the same pipeline twice", "      - name: ingest\n        handlers: [a]\n        table: records\n      - name: ingest\n        handlers: [b]\n        table: other\n", "listed twice"},
+		{"no table", "      - name: ingest\n        handlers: [a]\n", "table"},
+		{"a table that is not an identifier", "      - name: ingest\n        handlers: [a]\n        table: \"records; DROP TABLE users\"\n", "bare table name"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.Replace(minimal, "    redis_connection: default\n",
+				"    redis_connection: default\n    database:\n      dsn_env: GOHORIZON_APPLICATION_DSN\n    pipelines:\n"+tc.block, 1)
+			cfg, err := Parse([]byte(src))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			err = cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}

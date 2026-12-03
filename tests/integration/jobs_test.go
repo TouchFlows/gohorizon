@@ -1,0 +1,196 @@
+//go:build linux
+
+package integration_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/gohorizon/gohorizon/internal/jobs"
+	"github.com/gohorizon/gohorizon/internal/jobs/provider"
+	"github.com/gohorizon/gohorizon/internal/redis"
+)
+
+const (
+	phpJobsEnvironment = "production"
+	phpJobsPipeline    = "provider-ingestion"
+	phpJobsHandler     = "provider.fetch-and-store"
+	phpJobsRedisAddr   = "127.0.0.1:6379"
+	phpJobsRedisDB     = 15
+)
+
+// phpPublishSink stands in for the application's database: what the shipped handler asks it to
+// write, without a MySQL server behind it.
+type phpPublishSink struct {
+	mu      sync.Mutex
+	records []provider.Record
+}
+
+func (s *phpPublishSink) Store(_ context.Context, record provider.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, record)
+	return nil
+}
+
+func (s *phpPublishSink) snapshot() []provider.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]provider.Record(nil), s.records...)
+}
+
+// TestAPhPPublishRunsOnTheGoRunner is the cross-language path the two contract tests cannot
+// reach: the application's own publisher writes to Redis, and the Go runner reads, validates and
+// executes that entry. The field names, the stream key and the raw (unprefixed) XADD are proved
+// here by one process writing and another reading, not by two fixtures that mirror each other.
+//
+// It skips without PHP or the installed fixture, which the acceptance job never does.
+func TestAPhPPublishRunsOnTheGoRunner(t *testing.T) {
+	if os.Getenv("GOHORIZON_E2E") != "1" {
+		t.Skip("set GOHORIZON_E2E=1 after installing the fixture")
+	}
+	php, err := exec.LookPath("php")
+	if err != nil {
+		t.Skip("php is not installed")
+	}
+	root, err := filepath.Abs(filepath.Join("..", "fixtures", "laravel-app"))
+	if err != nil {
+		t.Fatalf("resolve the fixture path: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "vendor", "autoload.php")); err != nil {
+		t.Skipf("the acceptance fixture is not installed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	raw := goredis.NewClient(&goredis.Options{Addr: phpJobsRedisAddr, DB: phpJobsRedisDB})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", phpJobsRedisAddr, err)
+	}
+	defer raw.Close()
+
+	// A namespace of its own, so a stray entry from another run cannot be mistaken for this one.
+	app := "phpjobs" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	idempotencyKey := app + ":record:12345"
+	payload := `{"source":"provider-a","record_id":"12345","data":{"total":420}}`
+
+	command := exec.CommandContext(ctx, php,
+		filepath.Join(root, "publish-job.php"), phpJobsPipeline, phpJobsHandler, idempotencyKey, payload)
+	command.Dir = root
+	// APP_NAME supplies the prefix Laravel would add, and the publisher's raw XADD has to ignore
+	// it; the Go runner reads the literal key (docs/adr/0003).
+	command.Env = append(os.Environ(),
+		"APP_NAME=laravel-fixture",
+		"GOHORIZON_APPLICATION="+app,
+		"GOHORIZON_ENVIRONMENT="+phpJobsEnvironment,
+		"REDIS_CLIENT=predis",
+		"REDIS_HOST=127.0.0.1",
+		"REDIS_PORT=6379",
+		"REDIS_DB=15",
+	)
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("php publish-job.php: %v\n%s", err, out)
+	}
+
+	keys, err := redis.NewKeys(app, phpJobsEnvironment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs(phpJobsPipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup(phpJobsPipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		// The stream holds its consumer group, so one key is the whole fixture.
+		_ = raw.Del(cleanup, stream).Err()
+	}()
+
+	client, err := redis.Open(ctx, redis.Config{Address: phpJobsRedisAddr, DB: phpJobsRedisDB, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer client.Close()
+
+	sink := &phpPublishSink{}
+	runner, err := jobs.New(client, jobs.Spec{
+		Application:   app,
+		Pipeline:      phpJobsPipeline,
+		Group:         group,
+		Consumer:      "php-e2e",
+		Handlers:      map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
+		Concurrency:   1,
+		Batch:         8,
+		Block:         time.Second,
+		ClaimIdle:     time.Minute,
+		ShutdownGrace: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		runner.Run(runCtx)
+		close(done)
+	}()
+	defer func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the runner did not stop")
+		}
+	}()
+
+	eventually(t, 10*time.Second, "the PHP publish to reach the Go handler", func() error {
+		if len(sink.snapshot()) != 1 {
+			return errors.New("no record stored yet")
+		}
+		return nil
+	})
+	eventually(t, 10*time.Second, "the delivery to be acknowledged", func() error {
+		pending, err := raw.XPending(ctx, stream, group).Result()
+		if err != nil {
+			return err
+		}
+		if pending.Count != 0 {
+			return fmt.Errorf("%d deliveries are still pending", pending.Count)
+		}
+		return nil
+	})
+
+	records := sink.snapshot()
+	if records[0].IdempotencyKey != idempotencyKey {
+		t.Errorf("idempotency key = %q, want the one PHP published", records[0].IdempotencyKey)
+	}
+	if records[0].Source != "provider-a" || records[0].RecordID != "12345" {
+		t.Errorf("record = %+v, want the payload PHP published", records[0])
+	}
+	var data map[string]int
+	if err := json.Unmarshal(records[0].Data, &data); err != nil {
+		t.Fatalf("decode the stored data %s: %v", records[0].Data, err)
+	}
+	if data["total"] != 420 {
+		t.Errorf("data = %s, want the payload PHP published", records[0].Data)
+	}
+}

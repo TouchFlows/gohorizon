@@ -17,6 +17,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
@@ -139,6 +140,9 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
+	// They are started and stopped with the managers and hold no lock of their own.
+	pipelines []*jobs.Runner
 
 	inspector     queueInspector
 	failer        failedJobStore
@@ -226,7 +230,25 @@ type Service struct {
 	queueFailures int
 }
 
-func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, error) {
+// Option configures the service at construction. The job handlers are supplied this way
+// because a pipeline may only route to code the running binary contains, and the binary is
+// what knows it.
+type Option func(*options)
+
+// options is everything a caller can supply at construction. None of it outlives New: the
+// handler map is read once, when the runners are built, so it is not service state.
+type options struct {
+	handlers map[string]jobs.Handler
+}
+
+// WithHandlers registers the job handlers this build implements, by the name a pipeline
+// configures. A pipeline naming a handler absent here refuses startup rather than reading work
+// it cannot execute (docs/adr/0015).
+func WithHandlers(handlers map[string]jobs.Handler) Option {
+	return func(o *options) { o.handlers = handlers }
+}
+
+func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Option) (*Service, error) {
 	app := cfg.Application()
 	if app == nil {
 		return nil, errors.New("configuration has no application")
@@ -311,6 +333,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 		renewInterval: lockRenew,
 		fenceAfter:    lockSilenceAllowance,
 	}
+	var settings options
+	for _, opt := range opts {
+		opt(&settings)
+	}
 
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
@@ -345,6 +371,27 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
 		}
 		s.managers = append(s.managers, manager)
+	}
+
+	// The native job runtime (docs/adr/0015). The guard runs before a runner exists, so a
+	// Redis that cannot keep a published job refuses startup instead of accepting work it would
+	// lose; a configured pipeline with no handler here is the same kind of refusal.
+	if len(app.Pipelines) > 0 {
+		persistence, err := client.JobPersistence(ctx)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("jobs runtime: %w", err)
+		}
+		if err := persistence.RequireForJobs(); err != nil {
+			client.Close()
+			return nil, err
+		}
+		runners, err := buildRunners(app, keys, settings.handlers, client, s.owner+"-jobs", log)
+		if err != nil {
+			client.Close()
+			return nil, err
+		}
+		s.pipelines = runners
 	}
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
@@ -393,6 +440,58 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 	s.loadLockLoss(ctx)
 
 	return s, nil
+}
+
+// buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
+// handler this build does not implement. The group name is derived from the key layout rather
+// than configured, so the producer and the consumer cannot disagree about the address.
+func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]jobs.Handler, streams jobs.Stream, consumer string, log *slog.Logger) ([]*jobs.Runner, error) {
+	runners := make([]*jobs.Runner, 0, len(app.Pipelines))
+	for _, pipeline := range app.Pipelines {
+		routed := make(map[string]jobs.Handler, len(pipeline.Handlers))
+		for _, name := range pipeline.Handlers {
+			handler, ok := handlers[name]
+			if !ok {
+				return nil, fmt.Errorf("pipeline %q of application %q names handler %q, which this build does not implement; register it with supervisor.WithHandlers or remove it from applications[].pipelines[]",
+					pipeline.Name, app.ID, name)
+			}
+			routed[name] = handler
+		}
+
+		group, err := keys.JobsGroup(pipeline.Name)
+		if err != nil {
+			return nil, err
+		}
+		runner, err := jobs.New(streams, jobs.Spec{
+			Application: app.ID,
+			Pipeline:    pipeline.Name,
+			Group:       group,
+			Consumer:    consumer,
+			Handlers:    routed,
+			Concurrency: pipeline.Concurrency,
+			Logger:      log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("pipeline %q: %w", pipeline.Name, err)
+		}
+		runners = append(runners, runner)
+	}
+	return runners, nil
+}
+
+// startPipelines runs the configured pipelines until ctx ends. They are tracked by the
+// service's wait group, so Run does not return while a handler is still writing.
+func (s *Service) startPipelines(ctx context.Context, wg *sync.WaitGroup) {
+	for _, runner := range s.pipelines {
+		wg.Add(1)
+		go func(runner *jobs.Runner) {
+			defer wg.Done()
+			runner.Run(ctx)
+			stats := runner.Stats()
+			s.log.Info("job pipeline stopped",
+				"handled", stats.Handled, "failed", stats.Failed, "discarded", stats.Discarded)
+		}(runner)
+	}
 }
 
 // Buckets reads persisted queue history at one resolution for the read-only metrics
@@ -993,7 +1092,7 @@ func (s *Service) Run(ctx context.Context) error {
 	app := s.cfg.Application()
 	s.log.Info("supervisor lock acquired",
 		"application", app.ID, "environment", app.Environment,
-		"supervisors", len(s.managers), "owner", s.owner)
+		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "owner", s.owner)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1014,6 +1113,11 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}(manager)
 	}
+
+	// The pipelines share runCtx with the managers: the fence that stops the workers stops the
+	// job pool too, because this process must not keep executing jobs after it has lost
+	// ownership of the pool (docs/adr/0015 item 3).
+	s.startPipelines(runCtx, &wg)
 
 	// Telemetry is observation: Run never returns an error and never touches the
 	// workers, so a Redis outage degrades telemetry and nothing else (handoff §2.11).

@@ -3,6 +3,8 @@
 // Key ownership (docs/adr/0003-redis-namespace.md):
 //
 //	gohorizon:{application}:{environment}:events              telemetry stream
+//	gohorizon:{application}:{environment}:jobs:{pipeline}      native job stream (ADR 0015)
+//	gohorizon:{application}:{environment}:jobs:{pipeline}:workers consumer group for it
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
 //	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
@@ -53,6 +55,27 @@ func (k Keys) Events() string { return k.Scope() + "events" }
 
 // Coordinates returns the coordination namespace prefix, ending with ':'.
 func (k Keys) Coordinates() string { return k.Scope() + "coord:" }
+
+// Jobs is the native job transport for one pipeline (ADR 0015). It is a stream of its own
+// rather than part of the events stream: an event describes a job that ran, and losing one
+// costs history, while a job is work that has not run yet. The application's queue keys stay
+// the application's — this segment is GoHorizon's only place for work it executes itself.
+func (k Keys) Jobs(pipeline string) (string, error) {
+	if !segmentRE.MatchString(pipeline) {
+		return "", fmt.Errorf("pipeline %q must match %s", pipeline, segmentRE)
+	}
+	return k.Scope() + "jobs:" + pipeline, nil
+}
+
+// JobsGroup is the consumer group that reads one pipeline, named beside the stream it
+// consumes so an operator reading Redis sees which group belongs to which pipeline.
+func (k Keys) JobsGroup(pipeline string) (string, error) {
+	stream, err := k.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	return stream + ":workers", nil
+}
 
 // SupervisorLock is the single-instance ownership lock (ADR 0004).
 func (k Keys) SupervisorLock() string { return k.Coordinates() + "lock:supervisor" }

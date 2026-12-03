@@ -33,7 +33,9 @@ var (
 	usernameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	queueRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
 	artisanRE  = regexp.MustCompile(`^[A-Za-z0-9._=:-]+$`)
-	listenRE   = regexp.MustCompile(`^[A-Za-z0-9._-]+:\d{1,5}$`)
+	// pipelineTableRE is quoted into SQL, so it is a bare identifier and nothing else.
+	pipelineTableRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	listenRE        = regexp.MustCompile(`^[A-Za-z0-9._-]+:\d{1,5}$`)
 )
 
 // Validate checks every configuration invariant that does not need filesystem or
@@ -284,6 +286,50 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 		if sup.RestartBackoff < 0 {
 			errs.add("%s.restart_backoff: must be zero or positive", supLabel)
+		}
+	}
+
+	if len(a.Pipelines) > 0 && a.Database.DSNEnv == "" {
+		errs.add("%s.database.dsn_env: required when a pipeline is configured; it names the environment variable holding the application DSN", label)
+	}
+
+	seenPipelines := map[string]bool{}
+	for i := range a.Pipelines {
+		pipeline := &a.Pipelines[i]
+		pipelineLabel := fmt.Sprintf("%s.pipelines[%s]", label, pipeline.Name)
+
+		if !slugRE.MatchString(pipeline.Name) {
+			errs.add("%s.name: %q must match %s; it is the jobs:{name} key segment", pipelineLabel, pipeline.Name, slugRE)
+		} else if seenPipelines[pipeline.Name] {
+			errs.add("%s.name: %q is listed twice", pipelineLabel, pipeline.Name)
+		} else {
+			seenPipelines[pipeline.Name] = true
+		}
+
+		if !pipelineTableRE.MatchString(pipeline.Table) {
+			errs.add("%s.table: %q must be a bare table name (letters, digits, underscore)", pipelineLabel, pipeline.Table)
+		}
+
+		if len(pipeline.Handlers) == 0 {
+			errs.add("%s.handlers: at least one handler is required", pipelineLabel)
+		}
+		seenHandlers := map[string]bool{}
+		for _, handler := range pipeline.Handlers {
+			// The same alphabet the envelope accepts, because the name has to survive the wire
+			// and the runner routes on it.
+			if !queueRE.MatchString(handler) {
+				errs.add("%s.handlers: %q is not a valid handler name", pipelineLabel, handler)
+			}
+			if seenHandlers[handler] {
+				errs.add("%s.handlers: %q is listed twice", pipelineLabel, handler)
+			}
+			seenHandlers[handler] = true
+		}
+
+		// A pool larger than this is not a throughput setting: it is a bug in the pipeline's
+		// shape, and the runner's memory is bounded by it.
+		if pipeline.Concurrency < 0 || pipeline.Concurrency > 64 {
+			errs.add("%s.concurrency: must be between 0 and 64, got %d", pipelineLabel, pipeline.Concurrency)
 		}
 	}
 }

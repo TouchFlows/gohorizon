@@ -1,0 +1,175 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+)
+
+// The job transport (docs/adr/0015). It is a stream per pipeline with one consumer group, so
+// an entry no consumer acknowledged is visible as pending and can be claimed again: at-least-once
+// delivery, with the application's unique key making the repeat harmless.
+
+// Persistence is the part of the server's own configuration the job transport depends on. A
+// telemetry entry is an observation and can be lost; a job is work that has not run yet, and
+// nothing recreates it, so the stream it waits in has to survive a restart of Redis
+// (docs/adr/0015 item 4).
+type Persistence struct {
+	AOFEnabled      bool
+	MaxMemoryPolicy string
+}
+
+// RequireForJobs refuses a server whose durability cannot be trusted with a job stream. The
+// message names the INFO field and the fix, because the operator reading it is holding the
+// Redis configuration at the same time.
+func (p Persistence) RequireForJobs() error {
+	var problems []string
+	if !p.AOFEnabled {
+		problems = append(problems, "INFO persistence reports aof_enabled:0, so a published job is lost when Redis restarts; enable appendonly (appendonly yes, then CONFIG REWRITE)")
+	}
+	if strings.HasPrefix(p.MaxMemoryPolicy, "allkeys-") || strings.HasPrefix(p.MaxMemoryPolicy, "volatile-") {
+		problems = append(problems, fmt.Sprintf("maxmemory_policy is %q, which may evict a job stream before it is executed; use noeviction", p.MaxMemoryPolicy))
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("the jobs runtime refuses to start: %s (docs/adr/0015)", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// JobPersistence reads the two INFO sections the guard needs. INFO is answered by every Redis
+// and by Valkey, so no CONFIG permission is required of the service's user.
+func (c *Client) JobPersistence(ctx context.Context) (Persistence, error) {
+	persistenceInfo, err := c.rdb.Info(ctx, "persistence").Result()
+	if err != nil {
+		return Persistence{}, fmt.Errorf("read INFO persistence: %w", err)
+	}
+	memoryInfo, err := c.rdb.Info(ctx, "memory").Result()
+	if err != nil {
+		return Persistence{}, fmt.Errorf("read INFO memory: %w", err)
+	}
+	return ParsePersistence(persistenceInfo, memoryInfo), nil
+}
+
+// ParsePersistence reads the two INFO answers. It tolerates an answer without the fields —
+// an empty section reads as AOF off, which the guard refuses rather than assumes.
+func ParsePersistence(persistenceInfo, memoryInfo string) Persistence {
+	persistence := infoFields(persistenceInfo)
+	memory := infoFields(memoryInfo)
+	return Persistence{
+		AOFEnabled:      persistence["aof_enabled"] == "1",
+		MaxMemoryPolicy: memory["maxmemory_policy"],
+	}
+}
+
+// infoFields turns an INFO answer into its key/value lines. Values may contain colons (a
+// human-readable timestamp does), so only the first separator counts.
+func infoFields(info string) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(info, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields[name] = value
+	}
+	return fields
+}
+
+// EnsureJobsGroup creates the consumer group that reads one pipeline's job stream, and the
+// stream itself when it does not exist yet. An existing group is not an error, so a restarted
+// runner resumes the entries it has not acknowledged.
+func (c *Client) EnsureJobsGroup(ctx context.Context, pipeline, group string) error {
+	if group == "" {
+		return errors.New("consumer group must not be empty")
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return err
+	}
+	err = c.rdb.XGroupCreateMkStream(ctx, stream, group, "0").Err()
+	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+		return fmt.Errorf("create consumer group %q on %s: %w", group, stream, err)
+	}
+	return nil
+}
+
+// ReadJobsGroup reads at most count entries for one consumer. id is ">" for entries no
+// consumer has seen; "0" replays this consumer's own pending entries. A negative block
+// returns immediately; zero blocks until an entry arrives.
+func (c *Client) ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]StreamMessage, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	streams, err := c.rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
+		Group:    group,
+		Consumer: consumer,
+		Streams:  []string{stream, id},
+		Count:    count,
+		Block:    block,
+	}).Result()
+	if errors.Is(err, goredis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read group %q from %s: %w", group, stream, err)
+	}
+
+	var messages []StreamMessage
+	for _, batch := range streams {
+		messages = append(messages, streamMessages(batch.Messages)...)
+	}
+	return messages, nil
+}
+
+// ClaimJobsGroup takes over entries that have been pending longer than minIdle, whoever
+// delivered them: that is how work left by a runner that stopped, or by a consumer that read
+// an entry and died before acknowledging it, is retried instead of waiting forever. Entries
+// claimed here belong to this consumer afterwards, so the same ack applies.
+func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]StreamMessage, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	if minIdle < 0 {
+		return nil, fmt.Errorf("claim idle must be zero or positive, got %s", minIdle)
+	}
+	// "0-0" starts at the first pending entry: with a small count the claim walks the pending
+	// list rather than skipping any. An empty list answers with no messages, not an error.
+	messages, _, err := c.rdb.XAutoClaim(ctx, &goredis.XAutoClaimArgs{
+		Stream:   stream,
+		Group:    group,
+		Consumer: consumer,
+		MinIdle:  minIdle,
+		Start:    "0-0",
+		Count:    count,
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("claim pending entries of group %q on %s: %w", group, stream, err)
+	}
+	return streamMessages(messages), nil
+}
+
+// AckJobs marks entries as handled. An entry that is never acknowledged stays pending and is
+// claimed again, so only work whose write has returned is acknowledged.
+func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return err
+	}
+	if err := c.rdb.XAck(ctx, stream, group, ids...).Err(); err != nil {
+		return fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
+	}
+	return nil
+}
