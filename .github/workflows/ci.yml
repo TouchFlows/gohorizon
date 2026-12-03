@@ -25,20 +25,44 @@ jobs:
     timeout-minutes: 20
 
     # The acceptance suite supervises real `php artisan queue:work` processes against
-    # Redis on 127.0.0.1:6379, in database 15.
-    services:
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-
+    # Redis on 127.0.0.1:6379, in database 15. Redis runs inside the job rather than as a
+    # service container with a published port: a published 6379 fails to start on any machine
+    # whose own Redis holds it, which made `act push` impossible on a developer's machine,
+    # while a job-local process answers at the same address in both places. Locally, run it as
+    # `act push --container-options --init`: the suite checks that an adopted worker's pid is gone,
+    # and a container whose pid 1 never reaps leaves it a zombie that the check still sees.
     steps:
       - uses: actions/checkout@v5
+
+      - name: Start Redis
+        run: |
+          set -euo pipefail
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends redis-server
+          fi
+          if redis-cli -p 6379 ping >/dev/null 2>&1; then
+            echo "Redis is already answering on 127.0.0.1:6379"
+            exit 0
+          fi
+          redis-server --port 6379 --save '' --appendonly no --daemonize yes
+          for attempt in $(seq 1 20); do
+            if redis-cli -p 6379 ping >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          redis-cli -p 6379 ping
+
+      # The acceptance suite and the browser smoke run the fixture through PHP and composer.
+      # Ubuntu's packages are the same PHP 8.3 the runner image already provided, so the suite
+      # behaves identically while `act push` can install them too.
+      - name: Install the acceptance runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            php-cli php-mbstring php-xml php-curl composer
+          php -v
+          composer --version
 
       - uses: actions/setup-go@v6
         with:

@@ -35,6 +35,7 @@ jobs:
       # against, so a nightly failure is about the rules rather than about a newer Prometheus.
       PROMETHEUS_VERSION: "3.16.0"
       ALERTMANAGER_VERSION: "0.28.1"
+      PHP_VERSION: "8.4"
 
     steps:
       - uses: actions/checkout@v5
@@ -44,17 +45,33 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # The job installs its own PHP, composer and Redis rather than trusting the runner image: the
-      # nightly should fail because a rehearsal regressed, not because a runner image changed. The
-      # versions are Ubuntu's, which satisfy the fixture's `php: ^8.3` requirement.
-      - name: Install the rehearsal's runtime
+      # PHP is pinned by the action rather than taken from the runner image: the nightly should
+      # fail because a rehearsal regressed, not because a runner image moved to a new PHP. The pin
+      # follows the fixture's lock file, not its `php: ^8.3` floor: the locked Symfony 8.1 needs
+      # >= 8.4.1, which is what the runner image's ondrej PPA provided until now.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer
+          coverage: none
+
+      - name: Check the pinned PHP
+        run: |
+          set -euo pipefail
+          php -v
+          installed="$(php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')"
+          if [ "$installed" != "$PHP_VERSION" ]; then
+            echo "::error::PHP $installed is installed, but the rehearsal pins $PHP_VERSION"
+            exit 1
+          fi
+
+      # Redis is installed here because the runner image does not promise it; the fixture starts
+      # its own instance on a port it reserves, so this is the only binary it needs.
+      - name: Install Redis
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            php-cli php-mbstring php-xml php-curl composer redis-server
-          php -v
-          composer --version
+          sudo apt-get install -y --no-install-recommends redis-server
           redis-server --version
 
       # The supervisor the real-binary scenarios run supervises this application, so its
