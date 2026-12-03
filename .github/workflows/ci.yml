@@ -41,9 +41,9 @@ jobs:
     # impossible on a developer's machine, while a job-local server answers at the same
     # address in both places. Locally, run it as `act push --container-options "--init"`:
     # the suite checks that an adopted worker's pid is gone, and a container whose pid 1
-    # never reaps leaves it a zombie that the check still sees. That run shares the
-    # machine's network, so the Redis the developer already has answers on 6379 and the
-    # pinned one is only started when nothing does.
+    # never reaps leaves it a zombie that the check still sees, so append `--init`. A
+    # container that shares this machine's network also cannot bind 6379 next to the
+    # developer's own Redis, so append `--network bridge` too.
     steps:
       - uses: actions/checkout@v5
 
@@ -57,12 +57,6 @@ jobs:
       - name: Start Redis
         run: |
           set -euo pipefail
-          if redis-cli -p 6379 ping >/dev/null 2>&1; then
-            # `act` runs the job in the machine's own network, so a Redis the developer already
-            # has is what answers and the pinned server cannot bind; a runner has none.
-            echo "Redis is already answering on 127.0.0.1:6379"
-            exit 0
-          fi
           redis-server --port 6379 --save '' --appendonly no --daemonize yes
           for attempt in $(seq 1 20); do
             if redis-cli -p 6379 ping >/dev/null 2>&1; then break; fi
