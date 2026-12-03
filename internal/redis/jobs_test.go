@@ -113,6 +113,57 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 	}
 }
 
+// TestTheDiscardedCountOutlivesTheClient is the record's half: a count written by one client
+// is what the next one reads before it serves anything, which is the restart no in-memory count
+// survives.
+func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("jobstest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	discarded, err := keys.JobsDiscarded("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsDiscarded: %v", err)
+	}
+
+	first, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = first.rdb.Del(cleanup, discarded).Err()
+		_ = first.Close()
+	}()
+
+	if got, err := first.DiscardedJobs(ctx, "provider-ingestion"); err != nil || got != 0 {
+		t.Fatalf("DiscardedJobs before any discard = %d, %v; want a zero and no error", got, err)
+	}
+	for want := 1; want <= 2; want++ {
+		count, err := first.RecordDiscardedJob(ctx, "provider-ingestion")
+		if err != nil {
+			t.Fatalf("RecordDiscardedJob: %v", err)
+		}
+		if count != want {
+			t.Fatalf("RecordDiscardedJob returned %d, want %d", count, want)
+		}
+	}
+
+	second, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open after the restart: %v", err)
+	}
+	defer second.Close()
+	if got, err := second.DiscardedJobs(ctx, "provider-ingestion"); err != nil || got != 2 {
+		t.Errorf("DiscardedJobs after the restart = %d, %v; want the recorded 2", got, err)
+	}
+}
+
 func TestParsePersistenceReadsTheGuardFields(t *testing.T) {
 	persistence := ParsePersistence(
 		"# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:12\r\n"+

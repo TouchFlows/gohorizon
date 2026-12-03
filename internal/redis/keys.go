@@ -5,6 +5,7 @@
 //	gohorizon:{application}:{environment}:events              telemetry stream
 //	gohorizon:{application}:{environment}:jobs:{pipeline}      native job stream (ADR 0015)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:workers consumer group for it
+//	gohorizon:{application}:{environment}:jobs:{pipeline}:discarded durable discard count (ADR 0015)
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
 //	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
@@ -75,6 +76,18 @@ func (k Keys) JobsGroup(pipeline string) (string, error) {
 		return "", err
 	}
 	return stream + ":workers", nil
+}
+
+// JobsDiscarded is the durable count of entries one pipeline's runner acknowledged without
+// handling (ADR 0015). It is a plain counter beside the stream it counts, like the lock loss
+// record: the in-memory count a restart resets would hide a discard that happened before the
+// next scrape, and the work it counts will never run.
+func (k Keys) JobsDiscarded(pipeline string) (string, error) {
+	stream, err := k.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	return stream + ":discarded", nil
 }
 
 // SupervisorLock is the single-instance ownership lock (ADR 0004).

@@ -32,10 +32,12 @@ type Report struct {
 	Jobs []JobPipeline `json:"jobs,omitempty"`
 }
 
-// JobPipeline is one pipeline's deliveries since this process started. A discard is a
-// delivery acknowledged without being handled — a malformed envelope, another pipeline's job,
-// or a handler this build does not register — so it is the count that says work was dropped
-// rather than retried.
+// JobPipeline is one pipeline's deliveries: Handled and Failed are since this process started,
+// while Discarded is read from the record that survives a restart. A discard is a delivery
+// acknowledged without being handled — a malformed envelope, another pipeline's job, or a handler
+// this build does not register — so it is the count that says work was dropped rather than
+// retried, and it is kept in Redis because a restart before the next scrape would otherwise
+// hide it (docs/adr/0015).
 type JobPipeline struct {
 	Pipeline  string `json:"pipeline"`
 	Handled   int    `json:"handled"`

@@ -26,7 +26,8 @@ restarts), from the workers screen, and from the service log, which names the lo
 that crashed a worker and its next start.
 
 The job pipeline entries are answered from `jobs[]` in `GET /api/v1/health` — each configured
-pipeline's `handled`, `failed` and `discarded` counts since this process started — and from the
+pipeline's `handled` and `failed` counts since this process started, and its `discarded` count
+from the record that survives a restart (`jobs:{pipeline}:discarded`) — and from the
 `discarding a job this runner cannot route` line in the service log, which names the entry and why a
 redelivery cannot fix it. `/metrics` exports the same three counts as
 `gohorizon_jobs_*_total` labelled by `pipeline`.
@@ -117,7 +118,7 @@ state, not something that pages.
 
 **Means:** the job plane acknowledged at least one native delivery without handling it, so that job will not run and a redelivery will not fix it — `gohorizon_jobs_discarded_total` rose within the last fifteen minutes for at least one pipeline. A delivery is discarded only when a retry cannot change it: an entry with no `payload` field, an entry that does not decode or names another protocol version, an envelope for another application or pipeline, or a handler this build does not register. The log line `discarding a job this runner cannot route` names the entry id and the reason. Nothing was written for it: the row the job would have produced does not exist.
 
-**Do:** read the reason in that log line. `no handler is registered` is a configuration the deployment does not match — the pipeline lists a handler this binary does not implement, so deploy the build that registers it or correct `applications[].pipelines[].handlers` and restart; the discarded jobs are not replayed. `envelope belongs to` another application or pipeline means a producer is publishing to the wrong stream, usually a stale `GOHORIZON_APPLICATION` or pipeline name in the publisher; fix the publisher, and stop it publishing before restarting, since the entries already published are gone. A decode or `protocol_version` failure means the producer and this service disagree on the envelope: upgrade the package and the service together, as a mixed pair keeps discarding. A missing `payload` field is the producer's own bug, not a Redis one. The counter is cumulative since this process started and does not fall, so the alert clears by itself once fifteen minutes pass without another discard; if it keeps firing, the producer is still publishing what this service cannot route.
+**Do:** read the reason in that log line. `no handler is registered` is a configuration the deployment does not match — the pipeline lists a handler this binary does not implement, so deploy the build that registers it or correct `applications[].pipelines[].handlers` and restart; the discarded jobs are not replayed. `envelope belongs to` another application or pipeline means a producer is publishing to the wrong stream, usually a stale `GOHORIZON_APPLICATION` or pipeline name in the publisher; fix the publisher, and stop it publishing before restarting, since the entries already published are gone. A decode or `protocol_version` failure means the producer and this service disagree on the envelope: upgrade the package and the service together, as a mixed pair keeps discarding. A missing `payload` field is the producer's own bug, not a Redis one. The count is kept in Redis and does not fall, and it survives a restart, so an instance that restarts before the next scrape still fires; it clears by itself once fifteen minutes pass without another discard. If it keeps firing, the producer is still publishing what this service cannot route.
 
 ## Redis cannot keep a published job
 

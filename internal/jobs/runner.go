@@ -33,6 +33,10 @@ const (
 	// cancelled context: the whole point is that a finished job is not redelivered because the
 	// service stopped at that instant.
 	ackTimeout = 5 * time.Second
+	// discardTimeout bounds the reads and writes that keep a discarded count across restarts.
+	// They are the acknowledgement's bound, not the caller's: a discard that arrives during a
+	// stop still has to be written, or the restart it races would hide it.
+	discardTimeout = 5 * time.Second
 	// minBackoff and maxBackoff pace a Redis that is not answering, as they do for the
 	// telemetry consumer: retries stay in this runner and never reach the supervisors.
 	minBackoff = 100 * time.Millisecond
@@ -52,13 +56,20 @@ type HandlerFunc func(ctx context.Context, envelope Envelope) error
 // Handle implements Handler.
 func (f HandlerFunc) Handle(ctx context.Context, envelope Envelope) error { return f(ctx, envelope) }
 
-// Stream is the Redis surface a Runner needs. *redis.Client implements it; tests supply a
-// fake, so the runner's ordering is provable without a server.
+// Stream is the Redis surface a Runner needs: the delivery itself, and the count that says a
+// discarded delivery will never run. *redis.Client implements it; tests supply a fake, so the
+// runner's ordering is provable without a server.
 type Stream interface {
 	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
 	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
 	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
 	AckJobs(ctx context.Context, pipeline, group string, ids ...string) error
+	// DiscardedJobs is how many entries this pipeline has discarded, from the record that
+	// survives a restart; zero means it never has.
+	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
+	// RecordDiscardedJob counts one discard and returns the new total, which a restart does
+	// not reset.
+	RecordDiscardedJob(ctx context.Context, pipeline string) (int, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -88,7 +99,8 @@ type Stats struct {
 	Failed  int
 	// Discarded counts the entries acknowledged without being handled, because a redelivery
 	// could not fix them: a malformed envelope, another pipeline's job, or an unregistered
-	// handler.
+	// handler. Its record outlives the process, so a discard followed by a restart before the
+	// next scrape still pages; Handled and Failed are per run.
 	Discarded int
 }
 
@@ -181,6 +193,7 @@ func (r *Runner) Stats() Stats {
 // handlers already running keep their bound (ShutdownGrace) and are acknowledged if they
 // finish inside it.
 func (r *Runner) Run(ctx context.Context) {
+	r.loadDiscarded(ctx)
 	r.ensureGroup(ctx)
 
 	backoff := minBackoff
@@ -248,6 +261,21 @@ func (r *Runner) dispatch(ctx context.Context, wg *sync.WaitGroup, slots chan st
 			r.handle(message)
 		}(message)
 	}
+}
+
+// loadDiscarded seeds the count from the record that survives a restart, so a discard
+// followed by a restart before the next scrape is still the increase the alert reads. It reads
+// once, like the supervisor's loss record: a Redis that is not answering leaves the count at
+// zero and this launch reports only what it discards itself.
+func (r *Runner) loadDiscarded(ctx context.Context) {
+	loadCtx, cancel := context.WithTimeout(ctx, discardTimeout)
+	defer cancel()
+	count, err := r.streams.DiscardedJobs(loadCtx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not read its discarded count", err)
+		return
+	}
+	r.count(func(s *Stats) { s.Discarded = count })
 }
 
 // ensureGroup creates the consumer group, retrying a Redis that is not answering. A pipeline
@@ -326,9 +354,24 @@ func (r *Runner) handle(message redis.StreamMessage) {
 
 // discard acknowledges an entry a redelivery cannot help, and says why once.
 func (r *Runner) discard(id, reason string) {
-	r.count(func(s *Stats) { s.Discarded++ })
+	r.recordDiscard()
 	r.log.Warn("discarding a job this runner cannot route", "entry", id, "reason", reason)
 	r.ack(id)
+}
+
+// recordDiscard writes the count where the next launch reads it, before the acknowledgement:
+// a discard followed by a restart has to be the increase the alert sees, and the fallback keeps
+// the count visible in this process when Redis is the thing that failed.
+func (r *Runner) recordDiscard() {
+	ctx, cancel := context.WithTimeout(context.Background(), discardTimeout)
+	defer cancel()
+	count, err := r.streams.RecordDiscardedJob(ctx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not record a discarded job; counting it here", err)
+		r.count(func(s *Stats) { s.Discarded++ })
+		return
+	}
+	r.count(func(s *Stats) { s.Discarded = count })
 }
 
 // ack writes the acknowledgement even when the caller has stopped, because a finished job is

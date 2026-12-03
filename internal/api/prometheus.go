@@ -272,8 +272,9 @@ func exposition(report health.Report, now time.Time) string {
 	}
 
 	// One sample per configured pipeline, zero included: a rules file compares the count, and
-	// a pipeline that has not run is a zero rather than a missing series. These are counters
-	// since start, so a restart resets them and a rule uses increase() rather than a raw value.
+	// a pipeline that has not run is a zero rather than a missing series. Handled and failed
+	// are counters since start; discarded is read from its record in Redis, so a restart before
+	// the next scrape still moves it, and the rule compares the increase, not a raw value.
 	pipelines := sortedPipelines(report.Jobs)
 	writeFamily(&b, metricJobsHandled, "counter",
 		"Native jobs a handler completed and this runner acknowledged, per pipeline.")

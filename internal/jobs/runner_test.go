@@ -20,6 +20,10 @@ type fakeStream struct {
 	claimed []redis.StreamMessage
 	acks    []string
 	ackErr  error
+	// discarded and recordErr stand in for the record that outlives the runner: the same fake
+	// across two runners is the restart, and the error is a Redis that is not answering.
+	discarded int
+	recordErr error
 }
 
 func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
@@ -66,6 +70,22 @@ func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) erro
 	}
 	f.acks = append(f.acks, ids...)
 	return nil
+}
+
+func (f *fakeStream) DiscardedJobs(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.discarded, nil
+}
+
+func (f *fakeStream) RecordDiscardedJob(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordErr != nil {
+		return 0, f.recordErr
+	}
+	f.discarded++
+	return f.discarded, nil
 }
 
 func (f *fakeStream) acked() []string {
@@ -225,6 +245,62 @@ func TestRunnerDeliversADuplicateTwice(t *testing.T) {
 	}
 	if got := streams.acked(); len(got) != 2 {
 		t.Errorf("acks = %v, want both entries", got)
+	}
+}
+
+// TestTheDiscardedCountSurvivesARestart is why the count is written to Redis: a restart
+// resets every in-memory sample, so a discard followed by one before the next scrape would
+// otherwise never be the increase the alert reads.
+func TestTheDiscardedCountSurvivesARestart(t *testing.T) {
+	handlers := map[string]Handler{
+		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	}
+	streams := &fakeStream{batches: [][]redis.StreamMessage{{
+		// No payload: a redelivery cannot fix it, so it is discarded.
+		{ID: "01J0000000000000000000a1", Fields: map[string]string{}},
+	}}}
+
+	first := runnerFor(t, streams, handlers)
+	stop, done := start(t, first)
+	waitFor(t, time.Second, func() bool { return first.Stats().Discarded == 1 }, "the first discard")
+	stop()
+	<-done
+
+	// The restart: a new runner reads the count the first one wrote before it serves anything.
+	second := runnerFor(t, streams, handlers)
+	stop, done = start(t, second)
+	waitFor(t, 2*time.Second, func() bool { return second.Stats().Discarded == 1 }, "the count the first runner wrote")
+
+	streams.mu.Lock()
+	streams.batches = [][]redis.StreamMessage{{
+		{ID: "01J0000000000000000000a2", Fields: map[string]string{}},
+	}}
+	streams.mu.Unlock()
+	waitFor(t, 2*time.Second, func() bool { return second.Stats().Discarded == 2 }, "the second discard, counted on top of the first")
+	stop()
+	<-done
+}
+
+// TestTheDiscardIsAcknowledgedWhenItsCountCannotBeRecorded is the failure mode the fallback
+// exists for: a discard Redis cannot count is still work that will never run, so it must not stay
+// pending and block the pipeline behind it.
+func TestTheDiscardIsAcknowledgedWhenItsCountCannotBeRecorded(t *testing.T) {
+	streams := &fakeStream{
+		batches: [][]redis.StreamMessage{{
+			{ID: "01J0000000000000000000a3", Fields: map[string]string{}},
+		}},
+		recordErr: errors.New("redis is not answering"),
+	}
+	runner := runnerFor(t, streams, map[string]Handler{
+		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	})
+	stop, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Discarded == 1 }, "the discard counted in this process")
+	stop()
+	<-done
+
+	if got := streams.acked(); len(got) != 1 {
+		t.Errorf("acks = %v, want the discard acknowledged anyway", got)
 	}
 }
 

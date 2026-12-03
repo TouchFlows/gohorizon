@@ -83,6 +83,39 @@ func infoFields(info string) map[string]string {
 	return fields
 }
 
+// RecordJobDiscard counts one entry this runner acknowledged without handling it and returns
+// the new total. The key has no TTL, like the lock loss record: a count that expired is a
+// discard the next instance cannot report, and it is one integer per pipeline rather than a
+// growing log.
+func (c *Client) RecordDiscardedJob(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsDiscarded(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return 0, fmt.Errorf("record discarded job on %s: %w", key, err)
+	}
+	return int(count), nil
+}
+
+// DiscardedJobs reads one pipeline's discarded count, zero for a deployment that has never
+// discarded: a missing key is not an error, it is the state before the first discard.
+func (c *Client) DiscardedJobs(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsDiscarded(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.Get(ctx, key).Int()
+	if errors.Is(err, goredis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read discarded jobs on %s: %w", key, err)
+	}
+	return count, nil
+}
+
 // EnsureJobsGroup creates the consumer group that reads one pipeline's job stream, and the
 // stream itself when it does not exist yet. An existing group is not an error, so a restarted
 // runner resumes the entries it has not acknowledged.
