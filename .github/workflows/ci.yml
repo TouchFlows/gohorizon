@@ -57,6 +57,13 @@ jobs:
       - name: Start Redis
         run: |
           set -euo pipefail
+          if redis-cli -p 6379 ping >/dev/null 2>&1; then
+            echo "::error::something already answers on 127.0.0.1:6379, so the pinned Redis cannot start"
+            echo "This step has to run the Redis it starts itself; reusing another server would skip the pin."
+            echo "Locally, that means giving the job its own network instead of this machine's:"
+            echo '  act push -W .github/workflows/ci.yml --container-options "--init --network bridge"'
+            exit 1
+          fi
           redis-server --port 6379 --save '' --appendonly no --daemonize yes
           for attempt in $(seq 1 20); do
             if redis-cli -p 6379 ping >/dev/null 2>&1; then break; fi
