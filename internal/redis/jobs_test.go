@@ -93,7 +93,7 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 		t.Errorf("claimed %v, want the entries runner-a left pending %v", claimed, read)
 	}
 
-	if err := client.AckJobs(ctx, "provider-ingestion", group, claimed[0].ID, claimed[1].ID); err != nil {
+	if _, err := client.AckJobs(ctx, "provider-ingestion", group, claimed[0].ID, claimed[1].ID); err != nil {
 		t.Fatalf("AckJobs: %v", err)
 	}
 	time.Sleep(2 * time.Millisecond)
@@ -105,10 +105,10 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 		t.Errorf("claimed %v after acknowledging everything, want nothing", after)
 	}
 
-	if err := client.AckJobs(ctx, "provider-ingestion", group); err != nil {
+	if _, err := client.AckJobs(ctx, "provider-ingestion", group); err != nil {
 		t.Errorf("AckJobs with no ids: %v, want a no-op", err)
 	}
-	if err := client.AckJobs(ctx, "Unsafe:Pipeline", group, "1-1"); err == nil {
+	if _, err := client.AckJobs(ctx, "Unsafe:Pipeline", group, "1-1"); err == nil {
 		t.Error("AckJobs accepted an unsafe pipeline")
 	}
 }

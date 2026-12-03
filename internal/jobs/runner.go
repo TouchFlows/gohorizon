@@ -63,7 +63,9 @@ type Stream interface {
 	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
 	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
 	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
-	AckJobs(ctx context.Context, pipeline, group string, ids ...string) error
+	// AckJobs acknowledges entries and reports how many were still pending, which is the
+	// count the handled jobs follow: a repeat of an acknowledged entry is not one.
+	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
 	// DiscardedJobs is how many entries this pipeline has discarded, from the record that
 	// survives a restart; zero means it never has.
 	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
@@ -95,6 +97,8 @@ type Spec struct {
 
 // Stats is what this runner has observed since it started.
 type Stats struct {
+	// Handled counts the deliveries whose handler returned and whose acknowledgement
+	// succeeded: a retried delivery whose first ack failed is one, not two.
 	Handled int
 	Failed  int
 	// Discarded counts the entries acknowledged without being handled, because a redelivery
@@ -349,7 +353,10 @@ func (r *Runner) handle(message redis.StreamMessage) {
 		return
 	}
 
-	r.ack(message.ID)
+	acked, err := r.ack(message.ID)
+	if err != nil || acked == 0 {
+		return
+	}
 	r.count(func(s *Stats) { s.Handled++ })
 }
 
@@ -370,13 +377,18 @@ func (r *Runner) discard(id, reason string) {
 }
 
 // ack writes the acknowledgement even when the caller has stopped, because a finished job is
-// not redelivered by a shutdown at that instant.
-func (r *Runner) ack(id string) {
+// not redelivered by a shutdown at that instant. It reports how many entries were still
+// pending, which is zero for one acknowledged before: a retried delivery whose first ack
+// failed is counted once, by the ack that succeeded.
+func (r *Runner) ack(id string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ackTimeout)
 	defer cancel()
-	if err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, id); err != nil {
+	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
+	if err != nil {
 		r.warn("jobs runner could not acknowledge a delivery", err)
+		return 0, err
 	}
+	return acked, nil
 }
 
 func (r *Runner) warn(message string, err error) {

@@ -213,18 +213,21 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 	return streamMessages(messages), nil
 }
 
-// AckJobs marks entries as handled. An entry that is never acknowledged stays pending and is
-// claimed again, so only work whose write has returned is acknowledged.
-func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) error {
+// AckJobs marks entries as handled and reports how many were still pending: an entry the
+// group no longer holds was acknowledged before, so its repeat must not be counted again. An
+// entry that is never acknowledged stays pending and is claimed again, so only work whose
+// write has returned is acknowledged.
+func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error) {
 	if len(ids) == 0 {
-		return nil
+		return 0, nil
 	}
 	stream, err := c.keys.Jobs(pipeline)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if err := c.rdb.XAck(ctx, stream, group, ids...).Err(); err != nil {
-		return fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
+	acked, err := c.rdb.XAck(ctx, stream, group, ids...).Result()
+	if err != nil {
+		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
 	}
-	return nil
+	return int(acked), nil
 }

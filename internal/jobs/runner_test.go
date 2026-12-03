@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,14 +63,14 @@ func (f *fakeStream) ClaimJobsGroup(context.Context, string, string, string, tim
 	return messages, nil
 }
 
-func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) error {
+func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.ackErr != nil {
-		return f.ackErr
+		return 0, f.ackErr
 	}
 	f.acks = append(f.acks, ids...)
-	return nil
+	return len(ids), nil
 }
 
 func (f *fakeStream) DiscardedJobs(context.Context, string) (int, error) {
@@ -186,6 +187,43 @@ func TestRunnerAcknowledgesOnlyAfterTheHandlerReturns(t *testing.T) {
 	}
 	if got := streams.acked(); len(got) != 1 || got[0] != validEnvelope().JobID {
 		t.Errorf("acks = %v, want the one entry after the handler returned", got)
+	}
+}
+
+// TestTheRetriedDeliveryIsHandledOnce is the count's retry: an ack that fails leaves the
+// entry pending and the handler runs again, so the handled job is the one whose ack succeeded.
+func TestTheRetriedDeliveryIsHandledOnce(t *testing.T) {
+	streams := &fakeStream{ackErr: errors.New("redis is not answering")}
+	var runs atomic.Int32
+	runner := runnerFor(t, streams, map[string]Handler{
+		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error {
+			runs.Add(1)
+			return nil
+		}),
+	})
+	delivery := message(t, validEnvelope())
+
+	runner.handle(delivery)
+	if got := runner.Stats().Handled; got != 0 {
+		t.Errorf("handled = %d after a failed ack, want 0", got)
+	}
+	if got := streams.acked(); len(got) != 0 {
+		t.Errorf("acks = %v after a failed ack, want the delivery still pending", got)
+	}
+
+	// The retried delivery, now that the acknowledgement succeeds.
+	streams.mu.Lock()
+	streams.ackErr = nil
+	streams.mu.Unlock()
+	runner.handle(delivery)
+	if got := runner.Stats().Handled; got != 1 {
+		t.Errorf("handled = %d after the retried ack, want 1", got)
+	}
+	if got := streams.acked(); len(got) != 1 || got[0] != delivery.ID {
+		t.Errorf("acks = %v after the retried ack, want the delivery acknowledged once", got)
+	}
+	if got := runs.Load(); got != 2 {
+		t.Errorf("the handler ran %d times, want the retry to run it again", got)
 	}
 }
 

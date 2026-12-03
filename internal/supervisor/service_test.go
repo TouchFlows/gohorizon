@@ -2341,11 +2341,11 @@ func (f *fixtureJobsStream) ClaimJobsGroup(context.Context, string, string, stri
 	return nil, nil
 }
 
-func (f *fixtureJobsStream) AckJobs(_ context.Context, _, _ string, ids ...string) error {
+func (f *fixtureJobsStream) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.acks = append(f.acks, ids...)
-	return nil
+	return len(ids), nil
 }
 
 func (f *fixtureJobsStream) DiscardedJobs(_ context.Context, pipeline string) (int, error) {
