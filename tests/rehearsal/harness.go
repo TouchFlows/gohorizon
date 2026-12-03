@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,7 +113,7 @@ gohorizon_lock_last_loss_timestamp_seconds %d
 
 // waitScrape waits for the next scrape attempt and returns its instant, which is the edge a life has
 // to fall after and the next one has to come after the life.
-func (f *fakeTarget) waitScrape(t *testing.T, within time.Duration) time.Time {
+func (f *fakeTarget) waitScrape(t *testing.T, within time.Duration) {
 	t.Helper()
 	began := time.Now()
 	deadline := began.Add(within)
@@ -121,20 +122,25 @@ func (f *fakeTarget) waitScrape(t *testing.T, within time.Duration) time.Time {
 		at := f.lastScrape
 		f.mu.Unlock()
 		if at.After(began) {
-			return at
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("no scrape arrived within %s", within)
-	return time.Time{}
 }
 
 // env is one rehearsal: a target, a throwaway Prometheus and Alertmanager, and the shipped rules.
 type env struct {
+	// target is the scripted supervisor the scrape-level scenarios drive. The real-binary
+	// rehearsals leave it nil and let Prometheus scrape the process they started instead.
 	target   *fakeTarget
 	promURL  string
 	amURL    string
 	delivers *atomic.Int64
+	dir      string
+	// redisAddr is this rehearsal's own Redis. The real-binary scenarios reach it through their proxy,
+	// which is where the silence is made.
+	redisAddr string
 }
 
 // bin returns the value of an environment variable, or the default the rehearsals used.
@@ -162,6 +168,20 @@ func freePort(t *testing.T) int {
 // one for a burst that lands between scrapes, a long one for lives shorter than a scrape.
 func startEnv(t *testing.T, scrapeEvery time.Duration) *env {
 	t.Helper()
+	target := &fakeTarget{lockHeld: true, starts: 1, startedAt: time.Now().Unix()}
+	server := httptest.NewServer(target)
+	t.Cleanup(server.Close)
+
+	e := startStack(t, scrapeEvery, strings.TrimPrefix(server.URL, "http://"))
+	e.target = target
+	return e
+}
+
+// startStack starts the throwaway Prometheus, Alertmanager and Redis one rehearsal owns. targetHost
+// is what Prometheus scrapes: the scripted target's address, or the real binary's — the only
+// difference between the two halves of the fixture.
+func startStack(t *testing.T, scrapeEvery time.Duration, targetHost string) *env {
+	t.Helper()
 	prometheus := bin("PROMETHEUS_BIN", "/tmp/prometheus-3.16.0.linux-amd64/prometheus")
 	alertmanager := bin("ALERTMANAGER_BIN", "/tmp/alertmanager-0.28.1.linux-amd64/alertmanager")
 	redisServer := bin("REDIS_SERVER_BIN", "redis-server")
@@ -182,9 +202,6 @@ func startEnv(t *testing.T, scrapeEvery time.Duration) *env {
 	}
 
 	dir := t.TempDir()
-	target := &fakeTarget{lockHeld: true, starts: 1, startedAt: time.Now().Unix()}
-	targetServer := httptest.NewServer(target)
-	t.Cleanup(targetServer.Close)
 
 	// The webhook sink is in-process, so a delivery is a counter rather than a file to parse.
 	delivers := &atomic.Int64{}
@@ -250,7 +267,7 @@ scrape_configs:
     scrape_timeout: %s
     static_configs:
       - targets: ["%s"]
-`, scrapeEvery, rules, amPort, timeoutFor(scrapeEvery), strings.TrimPrefix(targetServer.URL, "http://")))
+`, scrapeEvery, rules, amPort, timeoutFor(scrapeEvery), targetHost))
 
 	promLog, err := os.Create(filepath.Join(dir, "prometheus.log"))
 	if err != nil {
@@ -268,10 +285,11 @@ scrape_configs:
 	t.Cleanup(func() { _ = prom.Process.Kill(); _, _ = prom.Process.Wait() })
 
 	e := &env{
-		target:   target,
-		promURL:  "http://127.0.0.1:" + fmt.Sprint(promPort),
-		amURL:    "http://127.0.0.1:" + fmt.Sprint(amPort),
-		delivers: delivers,
+		promURL:   "http://127.0.0.1:" + fmt.Sprint(promPort),
+		amURL:     "http://127.0.0.1:" + fmt.Sprint(amPort),
+		delivers:  delivers,
+		dir:       dir,
+		redisAddr: "127.0.0.1:" + fmt.Sprint(redisPort),
 	}
 	waitHTTP(t, e.promURL+"/-/ready", filepath.Join(dir, "prometheus.log"))
 	waitHTTP(t, e.amURL+"/-/ready", filepath.Join(dir, "alertmanager.log"))
@@ -331,37 +349,18 @@ func tail(t *testing.T, path string) string {
 // rehearsal that asserts nothing is worse than one that does not run.
 func (e *env) query(t *testing.T, expr string) float64 {
 	t.Helper()
-	body := e.get(t, e.promURL+"/api/v1/query?query="+urlQueryEscape(expr))
-	var answer struct {
-		Status string `json:"status"`
-		Data   struct {
-			Result []struct {
-				Value []any `json:"value"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &answer); err != nil {
-		t.Fatalf("decode %s: %v", expr, err)
-	}
-	if len(answer.Data.Result) == 0 {
+	value, ok := e.queryMaybe(t, expr)
+	if !ok {
 		t.Fatalf("query %s returned no samples", expr)
 	}
-	value, ok := answer.Data.Result[0].Value[1].(string)
-	if !ok {
-		t.Fatalf("query %s returned %v", expr, answer.Data.Result[0].Value)
-	}
-	var number float64
-	if _, err := fmt.Sscan(value, &number); err != nil {
-		t.Fatalf("query %s value %q: %v", expr, value, err)
-	}
-	return number
+	return value
 }
 
 // queryMaybe reads a query that is allowed to have no sample: the residual of the launch counter is
 // exactly that, a series with one sample and therefore no delta to return.
 func (e *env) queryMaybe(t *testing.T, expr string) (float64, bool) {
 	t.Helper()
-	body := e.get(t, e.promURL+"/api/v1/query?query="+urlQueryEscape(expr))
+	body := e.get(t, e.promURL+"/api/v1/query?"+url.Values{"query": {expr}}.Encode())
 	var answer struct {
 		Data struct {
 			Result []struct {
@@ -422,12 +421,6 @@ func (e *env) get(t *testing.T, url string) []byte {
 		t.Fatalf("read %s: %v", url, err)
 	}
 	return body
-}
-
-func urlQueryEscape(value string) string {
-	replacer := strings.NewReplacer(" ", "%20", "\"", "%22", "{", "%7B", "}", "%7D",
-		"[", "%5B", "]", "%5D", "(", "%28", ")", "%29", ",", "%2C", "=", "%3D", ">", "%3E")
-	return replacer.Replace(value)
 }
 
 // waitFor polls a condition and fails with what was measured when it never held.

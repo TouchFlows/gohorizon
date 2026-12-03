@@ -29,34 +29,44 @@ Prometheus or Redis, and nothing is left running.
 
 ## What each scenario asserts
 
+Two kinds of scenario share the harness. The first three drive a scripted target at the scrape
+level; the last two run the real command against a real Redis, because what they rehearse is the
+supervisor's own behaviour under a failure — the fence, the record write it starts, and the drain
+beside it.
+
 | Scenario | Gap | Assertion |
 | --- | --- | --- |
-| `TestShortLivesBetweenScrapes` | Six lives that begin and end between two scrapes | The start series has one sample; `increase(gohorizon_supervisor_starts_total[15m])` is 0 because the first sample is already the total (the residual); the restart rule stays quiet; the recorded loss is pending, which is the page that carries the loop |
+| `TestShortLivesBetweenScrapes` | Six lives that begin and end between two scrapes | The start series has one sample; `increase(gohorizon_supervisor_starts_total[15m])` returns nothing because the first sample is already the total (the residual); the restart rule stays quiet; the recorded loss is pending, which is the page that carries the loop |
 | `TestBurstBetweenScrapesIsCounted` | Five launches between two scrapes | The counter's delta is five, and `GoHorizonSupervisorRestartLoop` is pending on it |
 | `TestLossBetweenScrapesIsPaged` | A loss over before the next scrape | `GoHorizonSupervisorLockLost` becomes pending on the record, fires after its minute, and Alertmanager delivers it |
+| `TestUnrecordableFencePagesWithoutTheRecord` | Redis silent, so no loss can be recorded | The fence line and a `could not record the supervisor lock loss` line in the real binary's log; `GoHorizonSupervisorLockUnconfirmed` pages and is delivered; `lock_losses_total` and the last-loss instant stay 0; `GoHorizonSupervisorLockLost` never appears; the record stays empty |
+| `TestSIGKILLAtTheFenceLeavesNoRecord` | The write cut off by a kill | The process dies by SIGKILL on the fence line, with no drain line and no failed-write line; the record is empty; a restart reads `loss_count` 0 and no last-loss instant, so nothing pages for the loss |
 
 Holds are the shipped ones, so a scenario waits for them: `GoHorizonSupervisorLockLost` has a
-one-minute hold and `GoHorizonSupervisorRestartLoop` five. The burst scenario therefore asserts
-*pending*, not firing — the rule's five minutes are not a fixture's to shorten, and shortening them
-would rehearse a different rule.
+one-minute hold, `GoHorizonSupervisorRestartLoop` five, and the fence waits its 45-second silence
+allowance. The scenarios therefore assert *pending* where a hold has not elapsed — the rules are not
+a fixture's to shorten, and shortening them would rehearse different rules.
 
-## Still to build
+## How the silence is made
 
-Two of the four gaps need the real binary rather than a scripted target, because what they rehearse
-is the supervisor's own behaviour under a failure:
+The real-binary scenarios put a TCP proxy between the supervisor and the rehearsal's Redis and make
+the proxy drop the supervisor's bytes. A frozen Redis (`SIGSTOP`) was tried first and is wrong for
+this: it keeps its socket buffer, so a write that timed out still executes when the process resumes,
+and "no record was written" becomes a race the fixture sometimes loses. Measured once, that is exactly
+what the first version of the fixture did — the loss key was there after the resume. The proxy makes
+the absence a fact: the bytes never reach Redis, and nothing can land later.
 
-- **The unrecordable fence** (Redis stops answering, so no loss can be recorded): a real supervisor
-  with `redis.password_env` pointing at a Redis that is stopped or silent, asserting that
-  `GoHorizonSupervisorLockUnconfirmed` pages and `GoHorizonSupervisorLockLost` never does.
-- **SIGKILL at the fence** (the record write cut off): the supervisor killed while draining, with
-  Redis frozen (`SIGSTOP`) so its memory survives the check that no record landed, then
-  `SIGCONT`/restart to show `lock.loss_count` 0 and no `last_loss_at`.
+Workers reach Redis through the same proxy, so the fixture's silence is one outage for the whole
+process rather than a control-plane-only failure the workers do not share.
 
-Both were rehearsed by hand and recorded in ADR 0014; neither is in the fixture yet. The harness
-already has the pieces they need (throwaway Redis on a known port, webhook sink, alert-state
-assertions) — the missing piece is starting the repository's binary against a generated config
-instead of the scripted target.
+## Adding a scenario
 
+Use `startEnv(t, scrapeEvery)` for a scripted target, or `startRealSupervisor(t)` for the real
+binary. `e.target` drives `setUp`, `setLoss` and `setLock`; `realSetup.start` returns a supervisor
+with `waitLog`, `wait` and `kill`. Read metrics with `e.query`/`e.queryMaybe`, alert states with
+`e.alertState`, and waits with `e.waitFor`. Assert the state the shipped hold allows — pending where a
+hold has not elapsed — and cite the ADR section the number belongs to in the test's comment, because
+that is what keeps the docs and the fixture from drifting.
 ## Adding a scenario
 
 Use `startEnv(t, scrapeEvery)` and drive `e.target`: `setUp`, `setLoss`, `setLock`. Read metrics

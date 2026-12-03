@@ -360,11 +360,15 @@ operator and a refusal would be the 503 the action returns.
   as good as its write: a launch that cannot reach Redis logs `could not record this supervisor
   start; the restart count undercounts` and supervises anyway, because Redis that cannot answer
   refuses the lock a moment later.
-  The three scrape-level outcomes this section quotes — six lives no scrape saw, five launches between
-  two scrapes, and a loss over before the next scrape — are cases in the repo-owned fixture at
-  `tests/rehearsal`, behind the `rehearsal` build tag, which replays each against these rules through
-  a real Prometheus and Alertmanager. The two gaps that need the real binary rather than a scripted
-  target — an unrecordable fence and a SIGKILL at the fence — are named there as still to build.
+  All five outcomes this section quotes are cases in the repo-owned fixture at `tests/rehearsal`,
+  behind the `rehearsal` build tag, which replays them against these rules through a real Prometheus
+  and Alertmanager: six lives no scrape saw, five launches between two scrapes, a loss over before the
+  next scrape, an unrecordable fence, and a SIGKILL at the fence. The last two run the real command
+  against a real Redis, because they are about what the supervisor does under a failure rather than
+  about what a scripted target can be made to say. They also settled a question the manual rehearsal
+  could not: freezing Redis with `SIGSTOP` does not discard the write, because a paused Redis applies
+  its socket buffer when it resumes, so the fixture makes the control plane silent through a proxy
+  that drops the bytes. "No record was written" is then a fact, not a race.
 - The launch preflight has a second life. Every re-read runs `adapter.Check` again, so an
   application that lowers a `retry_after` under a worker's timeout, or loses pcntl under a
   `--timeout`, is the contradiction the launch would have been refused over — found after the

@@ -72,10 +72,10 @@ alert carries the outage, and `up` carries the exit.
   loop a scrape brackets, but six lives that both begin and end before the first sample leave the
   counter's first sample already at the total, so `increase()` has no delta. That is pinned in
   promtool and in the fixture, and `GoHorizonSupervisorLockLost` remains the page for it.
-- **The rehearsals are a fixture.** `tests/rehearsal` replays three of the five gaps — short lives
-  between scrapes, five launches between two scrapes, a loss between scrapes — through a real
-  Prometheus and Alertmanager, asserting metrics, alert states and a webhook delivery. The
-  unrecordable fence and the SIGKILL are documented there as the remaining two, because they need
-  the real binary rather than a scripted target.
+- **The rehearsals are a fixture.** `tests/rehearsal` replays all five gaps through a real
+  Prometheus and Alertmanager: three at the scrape level, and the unrecordable fence and the SIGKILL
+  by running the real command against a real Redis, asserting the fence log, the failed write, the
+  signal, the empty record and what pages. Silence is made by a proxy that drops the supervisor's
+  bytes, because a `SIGSTOP`ped Redis applies its buffered write when it resumes.
 - **Next product slice:** the handoff's Phase 1 remainder — the worker telemetry protocol is not
   started, and RabbitMQ is still Phase 3.
