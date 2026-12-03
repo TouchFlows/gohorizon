@@ -24,6 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    env:
+      # Pinned like the nightly: the fixture's lock file needs >= 8.4.1, and the runner image's
+      # PHP may move to a different minor without the suite changing.
+      PHP_VERSION: "8.4"
+
     # The acceptance suite supervises real `php artisan queue:work` processes against
     # Redis on 127.0.0.1:6379, in database 15. Redis runs inside the job rather than as a
     # service container with a published port: a published 6379 fails to start on any machine
@@ -53,16 +58,23 @@ jobs:
           redis-cli -p 6379 ping
 
       # The acceptance suite and the browser smoke run the fixture through PHP and composer.
-      # Ubuntu's packages are the same PHP 8.3 the runner image already provided, so the suite
-      # behaves identically while `act push` can install them too.
-      - name: Install the acceptance runtime
+      # The action pins them rather than trusting the runner image, and `act push` can install
+      # them too.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer
+          coverage: none
+
+      - name: Check the pinned PHP
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            php-cli php-mbstring php-xml php-curl composer
           php -v
-          composer --version
+          installed="$(php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')"
+          if [ "$installed" != "$PHP_VERSION" ]; then
+            echo "::error::PHP $installed is installed, but CI pins $PHP_VERSION"
+            exit 1
+          fi
 
       - uses: actions/setup-go@v6
         with:
