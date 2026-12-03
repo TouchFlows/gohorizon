@@ -34,6 +34,10 @@ jobs:
       # change what those records look like without the suite changing.
       REDIS_VERSION: "7.4"
 
+      # The MySQL sink's scratch schema, which the test creates and removes its own table in.
+      # The sink's user has rights on this database only (docs/adr/0015 item 1).
+      GOHORIZON_TEST_APPLICATION_DSN: "gohorizon:gohorizon@tcp(127.0.0.1:3306)/gohorizon_test?parseTime=true"
+
     # The acceptance suite supervises real `php artisan queue:work` processes against
     # Redis on 127.0.0.1:6379, in database 15. Both are pinned by setup actions and run
     # inside the job rather than as a service container with a published port: a published
@@ -74,6 +78,47 @@ jobs:
             echo "::error::Redis $installed is running, but CI pins $REDIS_VERSION"
             exit 1
           fi
+
+      # The job plane's one write that no fake proves: the row lands once because the
+      # application's unique key makes a redelivery a no-op, and only a real server shows that.
+      # It runs inside the job, like Redis above, so act and GitHub reach it at the same
+      # 127.0.0.1:3306 without a published port either place. The test owns its table, so the
+      # schema is scratch and this user has rights on nothing else.
+      - name: Install MariaDB
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server
+
+      - name: Start MariaDB
+        run: |
+          set -euo pipefail
+          # A runner image that ships a MySQL of its own is not the server this job pins, so it is
+          # stopped rather than shared with.
+          sudo service mysql stop >/dev/null 2>&1 || true
+          sudo service mariadb start
+          # The package's root account authenticates over the unix socket, so the wait and the
+          # setup use that; only the sink's own user is created for TCP.
+          for attempt in $(seq 1 30); do
+            if sudo mariadb-admin ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          version="$(sudo mariadb -N -B -e 'SELECT VERSION()' || true)"
+          case "$version" in
+            *MariaDB*) echo "MariaDB $version is running" ;;
+            *)
+              echo "::error::expected MariaDB, but ${version:-nothing} answered"
+              exit 1
+              ;;
+          esac
+          sudo mariadb -e "
+            CREATE DATABASE IF NOT EXISTS gohorizon_test;
+            CREATE USER IF NOT EXISTS 'gohorizon'@'%' IDENTIFIED BY 'gohorizon';
+            GRANT ALL PRIVILEGES ON gohorizon_test.* TO 'gohorizon'@'%';
+            FLUSH PRIVILEGES;"
+          mysql --protocol=TCP --host=127.0.0.1 --port=3306 --user=gohorizon --password=gohorizon --database=gohorizon_test -e 'SELECT 1' >/dev/null
 
       # The acceptance suite and the browser smoke run the fixture through PHP and composer.
       # The action pins them rather than trusting the runner image, and `act push` can install
@@ -185,6 +230,17 @@ jobs:
 
       - name: go test
         run: go test -race -count=1 ./...
+
+      # The row test skips when the DSN is unset, and a skip here would make the job prove
+      # nothing about the one behaviour no other test reaches. Run it alone and fail on a skip.
+      - name: The MySQL sink writes one row per key
+        run: |
+          set -o pipefail
+          go test -count=1 -v -run TestMySQLSinkStoresOneRowForOneIdempotencyKey ./internal/jobs/provider 2>&1 | tee mysql-sink.log
+          if grep -q -- '--- SKIP' mysql-sink.log; then
+            echo "::error::the MySQL sink test skipped: the job's MariaDB was unavailable"
+            exit 1
+          fi
 
       # The fixture's lock file is tracked, so this replays the exact dependency set
       # the suite was last run against. Validate first, so a manifest the install

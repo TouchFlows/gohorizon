@@ -45,8 +45,8 @@ func TestOpenMySQLReportsAnUnreachableDatabase(t *testing.T) {
 }
 
 // TestMySQLSinkStoresOneRowForOneIdempotencyKey is the write the handler promises, against a
-// real MariaDB. It is opt-in because CI has no database: set GOHORIZON_TEST_APPLICATION_DSN to a
-// scratch schema and the test creates its own table (GOHORIZON_TEST_APPLICATION_TABLE, default
+// real MariaDB. CI starts one and sets GOHORIZON_TEST_APPLICATION_DSN to a scratch schema; without
+// it the test skips. The test creates its own table (GOHORIZON_TEST_APPLICATION_TABLE, default
 // gohorizon_provider_records_test) and removes its row afterwards.
 //
 // The second write is the point: a redelivery carries the same idempotency key and different

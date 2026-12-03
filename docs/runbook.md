@@ -25,11 +25,12 @@ for the process itself (exported as `gohorizon_process_start_time_seconds`, whos
 restarts), from the workers screen, and from the service log, which names the lock loss, the exit
 that crashed a worker and its next start.
 
-The sections below are the alerts, in the order they can fire, apart from two procedures that sit
+The sections below are the alerts, in the order they can fire, apart from three procedures that sit
 beside the states which send an operator to them: `Pressed Re-read and the descriptor is still
-read-only`, after the read-only entries whose repair it confirms, and `A job went missing after a
-restart without pcntl`, after that. Neither is a rule, and no alert annotation links to either: they
-are what to do once an operator is already in the state, not something that pages.
+read-only`, after the read-only entries whose repair it confirms; `A job went missing after a
+restart without pcntl`, after that; and `Redis cannot keep a published job`, after the pool. None is
+a rule, and no alert annotation links to any: they are what to do once an operator is already in the
+state, not something that pages.
 
 ## GoHorizonCapabilitiesReadOnly
 
@@ -105,3 +106,16 @@ are what to do once an operator is already in the state, not something that page
 
 **Means:** `crash_looping=true` for at least one worker, which the process manager only sets after three consecutive exits that were all premature — the worker has not completed a stable run between attempts. The pool keeps replacing it, so this is not a stuck manager: it is a worker that starts well enough to be launched and then dies, losing whatever job it had picked up (and the job returns to the queue once the connection's `retry_after` expires).
 **Do:** read `last_exit_code` and `last_exit_reason` for that worker — a memory limit (`Allowed memory size exhausted` with exit 255) needs the supervisor's `--memory` raised or the job made smaller, a timeout (`--timeout` reached) needs the job's own timeout or the supervisor's raised, and a missing `pcntl` shows up as a kill rather than a clean exit. The service log has one `worker is crash looping` line per streak, with the same reason and `next_start_in`. Reproduce it as the supervisor does — the same PHP, artisan path and connection — and the job's own failure will be in the application's log or in **Failed jobs** once it exhausts its attempts. A repair needs no restart of GoHorizon: the next stable run resets the streak and this clears.
+
+## Redis cannot keep a published job
+
+**Means:** `applications[].pipelines[]` is configured, so this service executes native jobs, and it
+refused to start because of the server in front of it: `INFO persistence` reports `aof_enabled:0`, or
+`INFO memory`'s `maxmemory_policy` is `allkeys-*` or `volatile-*`. A published job is work that has
+not run, and nothing recreates it, so a Redis restart or an eviction would lose it; the refusal is
+the guard, and its message names which of the two facts failed (docs/adr/0015 item 4).
+**Do:** turn AOF on (`appendonly yes`, then `CONFIG REWRITE`, and let the rewrite finish —
+`aof_rewrite_in_progress` back to 0 — before starting the service), and set `maxmemory-policy
+noeviction`. Start the service afterwards; it starts once both report as required. Telemetry events
+are unaffected, because an observation can be trimmed, so a deployment with no pipelines configured
+never sees this refusal.

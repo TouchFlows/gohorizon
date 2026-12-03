@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,29 @@ import (
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/redis"
 )
+
+// publishThroughPHP publishes one job through the fixture's own JobPublisher, so the producer
+// under test is the application's code and not a Go stand-in for it.
+func publishThroughPHP(t *testing.T, ctx context.Context, php, root, app, idempotencyKey, payload string) {
+	t.Helper()
+	command := exec.CommandContext(ctx, php,
+		filepath.Join(root, "publish-job.php"), phpJobsPipeline, phpJobsHandler, idempotencyKey, payload)
+	command.Dir = root
+	// APP_NAME supplies the prefix Laravel would add, and the publisher's raw XADD has to ignore
+	// it; the Go runner reads the literal key (docs/adr/0003).
+	command.Env = append(os.Environ(),
+		"APP_NAME=laravel-fixture",
+		"GOHORIZON_APPLICATION="+app,
+		"GOHORIZON_ENVIRONMENT="+phpJobsEnvironment,
+		"REDIS_CLIENT=predis",
+		"REDIS_HOST=127.0.0.1",
+		"REDIS_PORT=6379",
+		"REDIS_DB=15",
+	)
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("php publish-job.php: %v\n%s", err, out)
+	}
+}
 
 const (
 	phpJobsEnvironment = "production"
@@ -87,23 +111,7 @@ func TestAPhPPublishRunsOnTheGoRunner(t *testing.T) {
 	idempotencyKey := app + ":record:12345"
 	payload := `{"source":"provider-a","record_id":"12345","data":{"total":420}}`
 
-	command := exec.CommandContext(ctx, php,
-		filepath.Join(root, "publish-job.php"), phpJobsPipeline, phpJobsHandler, idempotencyKey, payload)
-	command.Dir = root
-	// APP_NAME supplies the prefix Laravel would add, and the publisher's raw XADD has to ignore
-	// it; the Go runner reads the literal key (docs/adr/0003).
-	command.Env = append(os.Environ(),
-		"APP_NAME=laravel-fixture",
-		"GOHORIZON_APPLICATION="+app,
-		"GOHORIZON_ENVIRONMENT="+phpJobsEnvironment,
-		"REDIS_CLIENT=predis",
-		"REDIS_HOST=127.0.0.1",
-		"REDIS_PORT=6379",
-		"REDIS_DB=15",
-	)
-	if out, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("php publish-job.php: %v\n%s", err, out)
-	}
+	publishThroughPHP(t, ctx, php, root, app, idempotencyKey, payload)
 
 	keys, err := redis.NewKeys(app, phpJobsEnvironment)
 	if err != nil {
@@ -192,5 +200,161 @@ func TestAPhPPublishRunsOnTheGoRunner(t *testing.T) {
 	}
 	if data["total"] != 420 {
 		t.Errorf("data = %s, want the payload PHP published", records[0].Data)
+	}
+}
+
+// TestAPhPPublishLandsInTheApplicationTable is the whole plane with nothing faked: the
+// application's publisher writes the envelope, the Go runner executes the shipped handler, and
+// the handler's MySQL sink writes the row into the application's own schema. It needs
+// GOHORIZON_TEST_APPLICATION_DSN, which CI sets against the MariaDB it starts; elsewhere it
+// skips.
+func TestAPhPPublishLandsInTheApplicationTable(t *testing.T) {
+	if os.Getenv("GOHORIZON_E2E") != "1" {
+		t.Skip("set GOHORIZON_E2E=1 after installing the fixture")
+	}
+	dsn := os.Getenv("GOHORIZON_TEST_APPLICATION_DSN")
+	if dsn == "" {
+		t.Skip("set GOHORIZON_TEST_APPLICATION_DSN to run the plane against a real database")
+	}
+	php, err := exec.LookPath("php")
+	if err != nil {
+		t.Skip("php is not installed")
+	}
+	root, err := filepath.Abs(filepath.Join("..", "fixtures", "laravel-app"))
+	if err != nil {
+		t.Fatalf("resolve the fixture path: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "vendor", "autoload.php")); err != nil {
+		t.Skipf("the acceptance fixture is not installed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	raw := goredis.NewClient(&goredis.Options{Addr: phpJobsRedisAddr, DB: phpJobsRedisDB})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", phpJobsRedisAddr, err)
+	}
+	defer raw.Close()
+
+	const table = "gohorizon_php_publish_test"
+	fixture, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("open the fixture connection: %v", err)
+	}
+	defer fixture.Close()
+	// The table is the application's, not the sink's: this test stands in for its migration
+	// (docs/adr/0015 item 1).
+	if _, err := fixture.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS `"+table+"` ("+
+		"idempotency_key VARCHAR(200) NOT NULL PRIMARY KEY,"+
+		"source VARCHAR(200) NOT NULL,"+
+		"record_id VARCHAR(200) NOT NULL,"+
+		"payload JSON NOT NULL,"+
+		"observed_at DATETIME(6) NOT NULL"+
+		")"); err != nil {
+		t.Fatalf("create the fixture table: %v", err)
+	}
+
+	app := "phpjobs" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	idempotencyKey := app + ":record:12345"
+	payload := `{"source":"provider-a","record_id":"12345","data":{"total":420}}`
+
+	sink, err := provider.OpenMySQL(ctx, dsn, table)
+	if err != nil {
+		t.Fatalf("OpenMySQL: %v", err)
+	}
+	defer sink.Close()
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, _ = fixture.ExecContext(cleanup, "DELETE FROM `"+table+"` WHERE idempotency_key = ?", idempotencyKey)
+	}()
+
+	keys, err := redis.NewKeys(app, phpJobsEnvironment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs(phpJobsPipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup(phpJobsPipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = raw.Del(cleanup, stream).Err()
+	}()
+
+	client, err := redis.Open(ctx, redis.Config{Address: phpJobsRedisAddr, DB: phpJobsRedisDB, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer client.Close()
+
+	runner, err := jobs.New(client, jobs.Spec{
+		Application:   app,
+		Pipeline:      phpJobsPipeline,
+		Group:         group,
+		Consumer:      "php-mysql-e2e",
+		Handlers:      map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
+		Concurrency:   1,
+		Batch:         8,
+		Block:         time.Second,
+		ClaimIdle:     time.Minute,
+		ShutdownGrace: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		runner.Run(runCtx)
+		close(done)
+	}()
+	defer func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the runner did not stop")
+		}
+	}()
+
+	publishThroughPHP(t, ctx, php, root, app, idempotencyKey, payload)
+
+	var (
+		source, recordID string
+		stored           []byte
+	)
+	eventually(t, 10*time.Second, "the PHP publish to become a row", func() error {
+		return fixture.QueryRowContext(ctx,
+			"SELECT source, record_id, payload FROM `"+table+"` WHERE idempotency_key = ?", idempotencyKey,
+		).Scan(&source, &recordID, &stored)
+	})
+	eventually(t, 10*time.Second, "the delivery to be acknowledged", func() error {
+		pending, err := raw.XPending(ctx, stream, group).Result()
+		if err != nil {
+			return err
+		}
+		if pending.Count != 0 {
+			return fmt.Errorf("%d deliveries are still pending", pending.Count)
+		}
+		return nil
+	})
+
+	if source != "provider-a" || recordID != "12345" {
+		t.Errorf("row = %s/%s, want provider-a/12345", source, recordID)
+	}
+	var data map[string]int
+	if err := json.Unmarshal(stored, &data); err != nil {
+		t.Fatalf("decode the stored payload %s: %v", stored, err)
+	}
+	if data["total"] != 420 {
+		t.Errorf("payload = %s, want the payload PHP published", stored)
 	}
 }
