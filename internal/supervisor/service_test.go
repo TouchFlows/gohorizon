@@ -2801,6 +2801,65 @@ func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
 	}
 }
 
+// failingBacklogStream answers one pipeline's backlog with an error, as a store that refuses one read
+// does, and every other pipeline's with the fixture's empty answer.
+type failingBacklogStream struct {
+	*fixtureJobsStream
+	failing string
+}
+
+func (f failingBacklogStream) DeadLetterBacklog(_ context.Context, pipeline string) (int, error) {
+	if pipeline == f.failing {
+		return 0, errors.New("the store refused the read")
+	}
+	return 0, nil
+}
+
+// TestJobPipelinesLeaveOutOnlyTheBacklogThatFailedToRead: a refused read omits that pipeline's
+// backlog and nothing else. Its counters and the other pipelines' backlogs are reported as usual, so
+// one failed read does not hide the rest of the report.
+func TestJobPipelinesLeaveOutOnlyTheBacklogThatFailedToRead(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{ID: "production", Environment: "production"}
+	for _, name := range []string{"fine", "broken"} {
+		app.Pipelines = append(app.Pipelines, config.Pipeline{Name: name, Handlers: []string{"provider.fetch-and-store"}})
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+	}
+	streams := failingBacklogStream{fixtureJobsStream: &fixtureJobsStream{}, failing: "broken"}
+	runners, err := buildRunners(&app, keys, handlers, streams, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+
+	rows := jobPipelines(runners)
+	if len(rows) != 2 {
+		t.Fatalf("jobPipelines returned %d rows, want 2", len(rows))
+	}
+	for _, row := range rows {
+		switch row.Pipeline {
+		case "fine":
+			if row.DeadLetterBacklog == nil || *row.DeadLetterBacklog != health.Current(0) {
+				t.Errorf("pipeline %q backlog = %v, want it reported as zero", row.Pipeline, row.DeadLetterBacklog)
+			}
+		case "broken":
+			if row.DeadLetterBacklog != nil {
+				t.Errorf("pipeline %q reports a backlog its read refused: %+v", row.Pipeline, *row.DeadLetterBacklog)
+			}
+		default:
+			t.Errorf("unexpected pipeline %q", row.Pipeline)
+		}
+		if row.DeadLettered != health.Lifetime(0) {
+			t.Errorf("pipeline %q lost its lifetime dead-letter count: %+v", row.Pipeline, row.DeadLettered)
+		}
+	}
+}
+
 // TestJobPipelinesBoundTheBacklogReadsOfAWholeReport: the backlog reads share one deadline, so a
 // report waits for Redis once, not once per pipeline. With four pipelines that never answer, a
 // deadline per pipeline would take four bounds; the report must come back within two.
