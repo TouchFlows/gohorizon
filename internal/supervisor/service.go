@@ -1517,19 +1517,34 @@ func (s *Service) Report() health.Report {
 // jobPipelines turns the runners' counters into the report's per-pipeline rows, in the order the
 // configuration lists them, each with the window its counter covers.
 func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
+	// One deadline for the whole report. The backlogs are read one after another, so a bound on
+	// each would make a report wait for every pipeline in turn when Redis stops answering.
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
 	pipelines := make([]health.JobPipeline, 0, len(runners))
 	for _, runner := range runners {
 		stats := runner.Stats()
-		pipelines = append(pipelines, health.JobPipeline{
+		row := health.JobPipeline{
 			Pipeline:     runner.Pipeline(),
 			Handled:      health.Lifetime(stats.Handled),
 			Failed:       health.SinceStart(stats.Failed),
 			Discarded:    health.Lifetime(stats.Discarded),
 			DeadLettered: health.Lifetime(stats.DeadLettered),
-		})
+		}
+		backlog, err := runner.DeadLetterBacklog(ctx)
+		if err == nil {
+			current := health.Current(backlog)
+			row.DeadLetterBacklog = &current
+		}
+		pipelines = append(pipelines, row)
 	}
 	return pipelines
 }
+
+// backlogReadTimeout bounds the reads of every pipeline's dead-letter backlog in one report. A
+// report is built on every scrape and on other endpoints, so a Redis that stops answering must not
+// hold them; the fields that could not be read are left out, and nothing else records the failure.
+const backlogReadTimeout = time.Second
 
 // healthWorker is one worker as the health report publishes it. The exit reason is a sentence
 // from the runtime or from PHP's own output, so it is bounded where it is kept: the record's full

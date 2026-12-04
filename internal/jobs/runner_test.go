@@ -136,6 +136,16 @@ func (f *fakeStream) DeadLetteredJobs(context.Context, string) (int, error) {
 	return f.lettered, nil
 }
 
+// DeadLetterBacklog answers the stream's length. The fake never trims, so it is the lifetime count.
+func (f *fakeStream) DeadLetterBacklog(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.letteredErr != nil {
+		return 0, f.letteredErr
+	}
+	return f.lettered, nil
+}
+
 func (f *fakeStream) deadLettered() []deadLetterCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()

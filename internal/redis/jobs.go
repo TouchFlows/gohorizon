@@ -267,11 +267,30 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 // size of the job it records.
 const maxDeadLetterReasonBytes = 1024
 
-// deadLetterScript copies an entry to the dead-letter stream and acknowledges it, only when the
-// entry is still pending for this group and has been delivered at least max_attempts times. The
-// delivery count is read inside the script, so the decision and the copy see the same state: a
-// crash cannot leave the job acknowledged but not copied, and a retry cannot copy it twice.
-// An entry that is not pending was already acknowledged, and nothing is copied.
+// deadLetterCountLua makes the durable dead-letter count exist before it is read or moved. A
+// deployment that dead-lettered before the count existed has its entries in the stream alone, so
+// the first read or move seeds the count from the stream's length, once. The count's type is
+// checked first, like countScript's: a key an operator overwrote fails the script, it is not
+// silently replaced. The arguments are the Lua expressions that name the stream and the count in
+// the calling script's KEYS.
+func deadLetterCountLua(stream, count string) string {
+	return `
+local kind = redis.call('TYPE', ` + count + `).ok
+if kind ~= 'none' and kind ~= 'string' then
+	return redis.error_reply('the count key ' .. ` + count + ` .. ' holds a ' .. kind)
+end
+if redis.call('EXISTS', ` + count + `) == 0 then
+	redis.call('SET', ` + count + `, redis.call('XLEN', ` + stream + `))
+end
+`
+}
+
+// deadLetterScript copies an entry to the dead-letter stream, counts it and acknowledges it, only
+// when the entry is still pending for this group and has been delivered at least max_attempts
+// times. The delivery count is read inside the script, so the decision and the copy see the same
+// state: a crash cannot leave the job acknowledged but not copied, and a retry cannot copy it
+// twice. An entry that is not pending was already acknowledged, and nothing is copied. The count
+// is seeded before the copy, so a missing count takes its value from the stream as it was.
 var deadLetterScript = goredis.NewScript(`
 local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
 if #pending == 0 then
@@ -281,9 +300,18 @@ local attempts = tonumber(pending[1][4])
 if attempts < tonumber(ARGV[3]) then
 	return 0
 end
+` + deadLetterCountLua("KEYS[2]", "KEYS[3]") + `
 redis.call('XADD', KEYS[2], '*', 'payload', ARGV[5], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4])
+redis.call('INCR', KEYS[3])
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 return 1
+`)
+
+// deadLetteredCountScript reads the durable dead-letter count, seeding it first when it does not
+// exist yet. KEYS[1] is the dead-letter stream and KEYS[2] the count.
+var deadLetteredCountScript = goredis.NewScript(`
+` + deadLetterCountLua("KEYS[1]", "KEYS[2]") + `
+return tonumber(redis.call('GET', KEYS[2])) or 0
 `)
 
 // DeadLetterJob moves one entry to the dead-letter stream and acknowledges it, once it has been
@@ -302,27 +330,51 @@ func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, 
 	if err != nil {
 		return false, err
 	}
+	deadLettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return false, err
+	}
 	if len(reason) > maxDeadLetterReasonBytes {
 		reason = reason[:maxDeadLetterReasonBytes]
 	}
-	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead}, group, id, maxAttempts, reason, payload).Int()
+	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered}, group, id, maxAttempts, reason, payload).Int()
 	if err != nil {
 		return false, fmt.Errorf("dead-letter job %s from %s: %w", id, stream, err)
 	}
 	return moved == 1, nil
 }
 
-// DeadLetteredJobs reads how many entries one pipeline has dead-lettered. The dead-letter stream is
-// never trimmed, so its length is the lifetime total and survives a restart with it; a missing
-// stream is zero, the state before the first dead-lettered job.
+// DeadLetteredJobs reads how many entries one pipeline has dead-lettered, the lifetime total. It is
+// the durable count, not the stream's length: an operator may trim the stream once its entries are
+// dealt with, and the total must not fall with them. A pipeline that dead-lettered before the count
+// existed is seeded from the stream on this first read; a missing stream is zero.
 func (c *Client) DeadLetteredJobs(ctx context.Context, pipeline string) (int, error) {
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	deadLettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := deadLetteredCountScript.Run(ctx, c.rdb, []string{dead, deadLettered}).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("read dead-lettered jobs on %s: %w", dead, err)
+	}
+	return int(count), nil
+}
+
+// DeadLetterBacklog reads how many entries are in one pipeline's dead-letter stream now: the
+// entries that still wait for a person. It falls when an operator trims the stream, which is why
+// it is not the lifetime total. A missing stream is zero.
+func (c *Client) DeadLetterBacklog(ctx context.Context, pipeline string) (int, error) {
 	key, err := c.keys.JobsDead(pipeline)
 	if err != nil {
 		return 0, err
 	}
 	count, err := c.rdb.XLen(ctx, key).Result()
 	if err != nil {
-		return 0, fmt.Errorf("read dead-lettered jobs on %s: %w", key, err)
+		return 0, fmt.Errorf("read the dead-letter backlog on %s: %w", key, err)
 	}
 	return int(count), nil
 }

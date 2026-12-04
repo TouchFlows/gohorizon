@@ -66,9 +66,11 @@ type Stream interface {
 	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream and
 	// acknowledges it, in one step, reporting whether it did (docs/adr/0016).
 	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error)
-	// DeadLetteredJobs is how many entries this pipeline has dead-lettered, from the stream that
-	// survives a restart; zero means it never has.
+	// DeadLetteredJobs is how many entries this pipeline has dead-lettered in total, from the
+	// durable count that survives a restart and a trim; zero means it never has.
 	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
+	// DeadLetterBacklog is how many entries are in this pipeline's dead-letter stream now.
+	DeadLetterBacklog(ctx context.Context, pipeline string) (int, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -182,6 +184,13 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 // Pipeline is the pipeline this runner consumes, so a caller publishing its counters can label
 // them with the name the configuration uses.
 func (r *Runner) Pipeline() string { return r.spec.Pipeline }
+
+// DeadLetterBacklog reads how many entries wait in this pipeline's dead-letter stream now. It is
+// read from Redis on each call, not kept in memory: an operator who trims the stream must be seen
+// by the next read.
+func (r *Runner) DeadLetterBacklog(ctx context.Context) (int, error) {
+	return r.streams.DeadLetterBacklog(ctx, r.spec.Pipeline)
+}
 
 // Stats returns a snapshot.
 func (r *Runner) Stats() Stats {

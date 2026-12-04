@@ -153,9 +153,34 @@ why the handler failed before anything else, because a requeued job that meets t
 dead-lettered again after the same number of attempts. There is no replay or purge tool yet. A job is
 requeued by hand, with `XADD <jobs key> * payload <envelope JSON>`, and only once a person has decided
 to; its attempts start again at zero, and the handler's unique key makes a repeat of work it already
-committed a no-op. The dead-letter stream is not trimmed, so the total keeps its value after the alert
-clears. Clearing the alert does not remove the entries. Do not trim or delete the stream to clear it: the
-total falls, Prometheus reads the fall as a counter reset, and the next scrape can page on its own.
+committed a no-op. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
+trimming the stream no longer lowers it or makes Prometheus read a counter reset. Clearing the alert does not
+remove the entries, and the total keeps its value. Do not trim or delete the stream to clear it anyway: the
+payloads are the only copy of the work, and trimming them loses it (docs/architecture/dead-letter-retention.md).
+
+## GoHorizonJobsDeadLetterBacklog
+
+**Means:** entries have been waiting in a pipeline's dead-letter stream for an hour or more.
+`gohorizon_jobs_dead_letter_backlog` is above its threshold (100 in the shipped rules, a placeholder the product
+owner has not yet set). Unlike `GoHorizonJobsDeadLettered`, which fires on each new entry, this one fires when
+they are not being dealt with. If the backlog cannot be read, this alert stays silent and
+`GoHorizonJobsDeadLetterBacklogUnreadable` fires instead.
+
+**Do:** read the stream as above (`XRANGE <key> - + COUNT 20`) and find out why the entries were not handled.
+There is no replay or purge tool; a requeue is a manual decision, made per entry, as described in
+`GoHorizonJobsDeadLettered`. Trimming the stream to lower the backlog loses the payloads, so do not do it to
+clear this alert.
+
+## GoHorizonJobsDeadLetterBacklogUnreadable
+
+**Means:** the dead-letter backlog of a native pipeline could not be read from Redis for fifteen minutes.
+`gohorizon_jobs_dead_letter_backlog_read_ok` is 0 for that pipeline, so the backlog gauge is stale or absent.
+This is not an empty stream: the backlog warning cannot say whether work is waiting.
+
+**Do:** check Redis first. Is the server reachable from this instance, and does `GoHorizonJobsDeadLettered` or the
+health report's `jobs[].dead_letter_backlog` field fail too? A read that times out after one second is reported
+the same way, so a slow Redis looks like this as well. Once the reads succeed again the gauge returns to 1 and
+the alert clears by itself. Do not act on the backlog warning until this one has cleared.
 
 ## Redis cannot keep a published job
 

@@ -2381,6 +2381,20 @@ func (f *fixtureJobsStream) DeadLetteredJobs(context.Context, string) (int, erro
 	return 0, nil
 }
 
+// blockingBacklogStream answers the dead-letter backlog only when its context ends, as a Redis that
+// has stopped answering does; every other read is the fixture's.
+type blockingBacklogStream struct{ *fixtureJobsStream }
+
+func (blockingBacklogStream) DeadLetterBacklog(ctx context.Context, _ string) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// DeadLetterBacklog answers that the dead-letter stream is empty.
+func (f *fixtureJobsStream) DeadLetterBacklog(context.Context, string) (int, error) {
+	return 0, nil
+}
+
 // DeadLetterJob answers that no entry has used its attempts: the fixture's jobs are delivered
 // once, so a supervisor test never reaches the dead-letter path through this fake.
 func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string) (bool, error) {
@@ -2532,8 +2546,13 @@ func TestJobPipelineCountersReachTheReport(t *testing.T) {
 		Discarded:    health.Lifetime(1),
 		DeadLettered: health.Lifetime(0),
 	}
-	if got := jobPipelines(runners); len(got) != 1 || got[0] != want {
-		t.Errorf("jobs = %+v, want %+v", got, want)
+	got := jobPipelines(runners)
+	if len(got) != 1 || got[0].DeadLetterBacklog == nil || *got[0].DeadLetterBacklog != health.Current(0) {
+		t.Fatalf("jobs = %+v, want one row whose dead-letter backlog is read as zero", got)
+	}
+	got[0].DeadLetterBacklog = nil
+	if got[0] != want {
+		t.Errorf("jobs = %+v, want %+v", got[0], want)
 	}
 }
 
@@ -2779,5 +2798,41 @@ func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
 	}
 	if string(records[0].Data) != `{"total":420}` {
 		t.Errorf("data = %s, want it unchanged", records[0].Data)
+	}
+}
+
+// TestJobPipelinesBoundTheBacklogReadsOfAWholeReport: the backlog reads share one deadline, so a
+// report waits for Redis once, not once per pipeline. With four pipelines that never answer, a
+// deadline per pipeline would take four bounds; the report must come back within two.
+func TestJobPipelinesBoundTheBacklogReadsOfAWholeReport(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{ID: "production", Environment: "production"}
+	for _, name := range []string{"one", "two", "three", "four"} {
+		app.Pipelines = append(app.Pipelines, config.Pipeline{Name: name, Handlers: []string{"provider.fetch-and-store"}})
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+	}
+	runners, err := buildRunners(&app, keys, handlers, blockingBacklogStream{&fixtureJobsStream{}}, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+
+	started := time.Now()
+	rows := jobPipelines(runners)
+	if elapsed := time.Since(started); elapsed > 2*backlogReadTimeout {
+		t.Errorf("jobPipelines took %v with Redis silent; the reads must share one %v bound", elapsed, backlogReadTimeout)
+	}
+	if len(rows) != len(app.Pipelines) {
+		t.Fatalf("jobPipelines returned %d rows, want %d", len(rows), len(app.Pipelines))
+	}
+	for _, row := range rows {
+		if row.DeadLetterBacklog != nil {
+			t.Errorf("pipeline %q reports a backlog it could not read: %+v", row.Pipeline, *row.DeadLetterBacklog)
+		}
 	}
 }
