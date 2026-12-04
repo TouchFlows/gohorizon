@@ -1,8 +1,10 @@
 # Open-core assessment (Deliverable A)
 
-> **Status note.** This is the audit as it stood before ADR 0016. Since then `max_attempts` is
-> enforced with a dead-letter stream, and the job contract is public in `pkg/jobs`. The rows in §3.1
-> and §6 marked as gaps or as `internal/`-only are out of date; the rest of the audit still holds.
+> **Status note (refreshed 2026-12-04).** This audit was written before ADR 0016. Since then
+> `max_attempts` is enforced with a dead-letter stream (ADR 0016, PR #9), the job contract is public in
+> `pkg/jobs`, the Laravel adapter has a job publisher, and the repository is Apache-2.0 (PR #10). The
+> rows in §3.1 and the findings in §5 that these changes affect are updated below and marked
+> *(refreshed)*. The rest of the audit is unchanged.
 
 Audit requested by `docs/HANDOFF-OPEN-CORE-ARCHITECTURE.md` §4. It classifies what exists and
 changes nothing. Read with [phase-0-audit.md](phase-0-audit.md), which covers the execution-plane
@@ -81,12 +83,12 @@ implements it.
 |---|---|---|---|
 | PHP/Laravel worker supervision (launch, crash backoff, adoption, stop) | Community | Implemented, tested | `internal/process`, `internal/supervisor` |
 | Single-supervisor lock, renewal, fence | Shared foundation | Implemented, tested; ADR 0004 assumes one pool | `internal/redis/lock.go`, `service.go` |
-| Native job envelope (protocol v1, validated) | Shared foundation | Implemented, tested. Public-shaped, but in `internal/` | `internal/jobs/envelope.go` |
+| Native job envelope (protocol v1, validated) | Shared foundation | Implemented, tested. **Public in `pkg/jobs` (refreshed).** | `pkg/jobs/envelope.go` |
 | Native job runner: consumer group, bounded concurrency, claim of idle entries, ack after handler success, handled/discarded counts | Community | Implemented, tested | `internal/jobs/runner.go`, `runner_test.go` |
-| Job submission (producers) | — | **No code.** No producer in Go or PHP (`packages/laravel` has "No job publishing") | `phase-0-audit.md` §2 |
+| Job submission (producers) | Shared foundation | **Partly implemented (refreshed).** PHP/Laravel publisher exists (`JobPublisher`), exercised by `tests/integration/jobs_test.go`. No Node.js or Go producer | `packages/laravel/src/Jobs/JobPublisher.php` |
 | Pipeline config (`applications[].pipelines[]`) | Community | Implemented | `internal/config/config.go` |
-| Retry policy | Community (handoff) | **Gap.** `Limits.MaxAttempts` is validated in `envelope.go` but never read outside it (`grep` finds no other use). A handler error leaves the entry pending, and it is retried with no bound. The per-attempt timeout (`TimeoutSeconds`) is enforced | `envelope.go`, `runner.go` |
-| Dead-letter / failed jobs: list, retry, delete | Community | Implemented for Laravel failed jobs via the adapter. Not implemented for native jobs: nothing moves an exhausted native job to a dead-letter store | `internal/api/failed_jobs.go`, `internal/adapter/failed*.go` |
+| Retry policy | Community (handoff) | **Implemented (refreshed, ADR 0016).** `Limits.MaxAttempts` is enforced: after a handler failure the runner checks the delivery count and dead-letters the entry once the limit is reached. `0` means no limit. The per-attempt timeout (`TimeoutSeconds`) is enforced | `internal/jobs/runner.go` (≈L410) |
+| Dead-letter / failed jobs: list, retry, delete | Community | Implemented for Laravel failed jobs via the adapter. **Dead-lettering of native jobs is implemented (refreshed):** an exhausted entry is copied, with its payload, to a dead-letter stream. Operator list, retry and delete actions for native dead letters are not verified in this refresh | `internal/jobs/runner.go`, `internal/redis/jobs.go`, `internal/api/failed_jobs.go` |
 | Idempotency | Community | Implemented in the one sink: `INSERT … ON DUPLICATE KEY UPDATE idempotency_key = idempotency_key`. It relies on the application's own unique key (ADR 0015 item 2). The runner redelivers on handler error | `internal/jobs/provider/mysql.go` |
 | Durable execution / recovery of abandoned work | Community | Implemented for the job stream (claim after `DefaultClaimIdle`). Not implemented for telemetry (`phase-0-audit.md` §4) | `runner.go` |
 | Backpressure and bounded resources | Community | Partial: concurrency and batch are bounded; no provider-side rate or circuit policy | `runner.go` constants |
@@ -153,18 +155,18 @@ Frontend (`web/package.json`): React 19 and Vite 8 (direct), TypeScript 7. Licen
 
 These are not implementation questions. They block the handoff's licensing plan as written.
 
-1. **The repository is not Apache-2.0.** `LICENSE` is **PolyForm Noncommercial 1.0.0**, and
-   `README.md` §License says commercial use requires a licence from the maintainer.
-   `LICENSE-DECISION.md` records that the choice is open. The handoff's plan (Community = Apache-2.0,
-   commercial = EULA) would relicense existing code, which is a product-owner decision. Its §6 also
-   forbids changing licence headers in this assignment. **Nothing was changed.**
+1. ~~**The repository is not Apache-2.0.**~~ *(refreshed)* **Resolved.** The product owner authorised
+   Apache-2.0 for the Community Edition. `LICENSE` is the Apache License 2.0 text (PR #10). The
+   copyright assignment from the author to the company is authorised but not yet signed. See
+   `licence-provenance-audit.md`.
 2. **Contributor provenance is unknown.** No CLA and no DCO sign-off is recorded in the repository
    history reviewed. The handoff says to start with DCO. Whether earlier contributions can be
    relicensed is a legal question (handoff §6 says a separate audit is needed).
-3. **Dependency licence scan is incomplete.** Only the direct modules were checked, with a rough
-   string match. A full scan should use a tool such as `go-licenses` before any release.
-   `go-sql-driver/mysql` is MPL-2.0, which is compatible with a proprietary module that links it
-   but requires that MPL-covered files stay under MPL.
+3. ~~**Dependency licence scan is incomplete.**~~ *(refreshed)* **Resolved for the shipped
+   components.** `go-licenses` covers the 22 Go modules in the `cmd/gohorizon` build, `composer
+   licenses` covers the 74 production PHP packages, and the npm lock covers the 3 production packages.
+   The texts are in `licenses/` and listed in `THIRD_PARTY_NOTICES`. `go-sql-driver/mysql` is MPL-2.0,
+   unmodified; its file-level obligations are in the G4 notice draft, which counsel has not reviewed.
 
 ## 6. Proposed module boundaries
 
@@ -172,8 +174,9 @@ The handoff's sketch (`modules/commercial/{fleet,access,audit,analytics}`) does 
 it stands, for a Go-specific reason:
 
 - Go's `internal/` rule means a separate module (or a separate repo) cannot import anything under
-  `internal/`. Every core package the commercial code would need is under `internal/`. There is no
-  public surface to depend on.
+  `internal/`. *(refreshed)* The job envelope and handler contract are now in `pkg/jobs`, so that part
+  has a public surface. The other core packages a commercial module would need (supervisor, router,
+  auth seams) are still under `internal/`.
 - Placing commercial code in `modules/commercial/` in this repo would put proprietary source under
   an Apache-2.0 or PolyForm-licensed tree, which contradicts the handoff's own separation.
 - Empty `modules/commercial/*` directories would be the speculative placeholders the handoff §3C
