@@ -24,6 +24,12 @@ final class JobPublisher
      */
     public const ProtocolVersion = 1;
 
+    /**
+     * How many deliveries a job gets before the runner dead-letters it. Five outlasts a short
+     * database or Redis outage without leaving a malformed payload to retry forever.
+     */
+    public const DefaultMaxAttempts = 5;
+
     /** Equals jobs.MaxPayloadBytes in internal/jobs/envelope.go. */
     public const MaxPayloadBytes = 1048576;
 
@@ -52,8 +58,9 @@ final class JobPublisher
         string $idempotencyKey,
         array $payload,
         int $timeoutSeconds = 0,
+        int $maxAttempts = self::DefaultMaxAttempts,
     ): string {
-        $envelope = $this->envelope($pipeline, $handler, $idempotencyKey, $payload, $timeoutSeconds);
+        $envelope = $this->envelope($pipeline, $handler, $idempotencyKey, $payload, $timeoutSeconds, $maxAttempts);
 
         $redis = $this->redis->connection($this->connection);
         $this->xadd($redis, $this->keys->jobs($pipeline), $envelope['json']);
@@ -74,6 +81,7 @@ final class JobPublisher
         string $idempotencyKey,
         array $payload,
         int $timeoutSeconds = 0,
+        int $maxAttempts = self::DefaultMaxAttempts,
     ): array {
         // Keys::jobs() refuses a pipeline that would escape its key segment.
         $this->keys->jobs($pipeline);
@@ -96,6 +104,14 @@ final class JobPublisher
 
         if ($timeoutSeconds < 0) {
             throw new InvalidArgumentException('GoHorizon timeout_seconds must be zero or positive');
+        }
+        // Zero would mean no limit on the runner, and a published job must be able to end in the
+        // dead-letter stream rather than retry forever.
+        if ($maxAttempts < 1) {
+            throw new InvalidArgumentException(sprintf(
+                'GoHorizon limits.max_attempts must be at least 1, got %d: a published job must be bounded',
+                $maxAttempts,
+            ));
         }
         if ($payload === []) {
             throw new InvalidArgumentException('GoHorizon job payload is required');
@@ -121,7 +137,7 @@ final class JobPublisher
                 'handler' => $handler,
                 'idempotency_key' => $idempotencyKey,
                 'payload' => $payload,
-                'limits' => ['timeout_seconds' => $timeoutSeconds],
+                'limits' => ['timeout_seconds' => $timeoutSeconds, 'max_attempts' => $maxAttempts],
             ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
         } catch (Throwable $e) {
             throw new InvalidArgumentException('GoHorizon job payload cannot be encoded: '.$e->getMessage(), 0, $e);
