@@ -83,22 +83,25 @@ func infoFields(info string) map[string]string {
 	return fields
 }
 
-// discardScript acknowledges one entry and counts it in the same step, so a crash between the
-// two cannot leave the work gone and uncounted. The count's type is checked before the ack, so
-// a key an operator overwrote rejects the whole script with nothing acknowledged. The count is
-// checked against the ack's own answer: an entry that is no longer pending was counted by the
-// script that acknowledged it, so a repeat reads the total instead of raising it.
-var discardScript = goredis.NewScript(`
+// countScript acknowledges entries of one pipeline and counts them in the same step, so a
+// crash between the two cannot leave the work gone and uncounted. It is one script for both
+// counters, the discarded count and the handled one. The count's type is checked before any
+// ack, so a key an operator overwrote rejects the whole script with nothing acknowledged.
+// The count follows the ack's own answer: an entry that is no longer pending was counted by
+// the step that acknowledged it, so a repeat reads the total instead of raising it.
+var countScript = goredis.NewScript(`
 local kind = redis.call('TYPE', KEYS[2]).ok
 if kind ~= 'none' and kind ~= 'string' then
-	return redis.error_reply('the discarded count ' .. KEYS[2] .. ' holds a ' .. kind)
+	return redis.error_reply('the count key ' .. KEYS[2] .. ' holds a ' .. kind)
 end
-local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acked == 0 then
-	local current = redis.call('GET', KEYS[2])
-	return tonumber(current) or 0
+for i = 2, #ARGV do
+	local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[i])
+	if acked > 0 then
+		redis.call('INCR', KEYS[2])
+	end
 end
-return redis.call('INCR', KEYS[2])
+local current = redis.call('GET', KEYS[2])
+return tonumber(current) or 0
 `)
 
 // DiscardJobs acknowledges one entry this runner cannot route and counts it, returning the new
@@ -114,11 +117,57 @@ func (c *Client) DiscardJobs(ctx context.Context, pipeline, group, id string) (i
 	if err != nil {
 		return 0, err
 	}
-	count, err := discardScript.Run(ctx, c.rdb, []string{stream, discarded}, group, id).Int64()
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, discarded}, group, id).Int64()
 	if err != nil {
 		return 0, fmt.Errorf("discard job %s from %s: %w", id, stream, err)
 	}
 	return int(count), nil
+}
+
+// AckJobs acknowledges entries after their handler returned and counts them in the same step,
+// returning the new total: a crash between the two cannot lose a handled job, and a retried
+// delivery whose first acknowledgement failed is counted once, by the one that succeeded. An
+// entry that is never acknowledged stays pending and is claimed again, so only work whose
+// write has returned is acknowledged.
+func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	handled, err := c.keys.JobsHandled(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	args := make([]any, 1, len(ids)+1)
+	args[0] = group
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, handled}, args...).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
+	}
+	return int(count), nil
+}
+
+// HandledJobs reads one pipeline's handled count, zero for a deployment that has never
+// handled one: a missing key is not an error, it is the state before the first handled job.
+func (c *Client) HandledJobs(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsHandled(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.Get(ctx, key).Int()
+	if errors.Is(err, goredis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read handled jobs on %s: %w", key, err)
+	}
+	return count, nil
 }
 
 // DiscardedJobs reads one pipeline's discarded count, zero for a deployment that has never
@@ -211,23 +260,4 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 		return nil, fmt.Errorf("claim pending entries of group %q on %s: %w", group, stream, err)
 	}
 	return streamMessages(messages), nil
-}
-
-// AckJobs marks entries as handled and reports how many were still pending: an entry the
-// group no longer holds was acknowledged before, so its repeat must not be counted again. An
-// entry that is never acknowledged stays pending and is claimed again, so only work whose
-// write has returned is acknowledged.
-func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error) {
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	stream, err := c.keys.Jobs(pipeline)
-	if err != nil {
-		return 0, err
-	}
-	acked, err := c.rdb.XAck(ctx, stream, group, ids...).Result()
-	if err != nil {
-		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
-	}
-	return int(acked), nil
 }

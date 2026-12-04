@@ -26,8 +26,9 @@ restarts), from the workers screen, and from the service log, which names the lo
 that crashed a worker and its next start.
 
 The job pipeline entries are answered from `jobs[]` in `GET /api/v1/health` — each configured
-pipeline's `handled` and `failed` counts since this process started, and its `discarded` count
-from the record that survives a restart (`jobs:{pipeline}:discarded`) — and from the
+pipeline's `handled` and `discarded` counts from the records that survive a restart
+(`jobs:{pipeline}:handled`, `jobs:{pipeline}:discarded`), and its `failed` count since this
+process started — and from the
 `discarding a job this runner cannot route` line in the service log, which names the entry and why a
 redelivery cannot fix it. `/metrics` exports the same three counts as
 `gohorizon_jobs_*_total` labelled by `pipeline`.

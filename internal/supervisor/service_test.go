@@ -2310,7 +2310,8 @@ type fixtureJobsStream struct {
 	mu      sync.Mutex
 	batches [][]redis.StreamMessage
 	acks    []string
-	// discarded is the record, per pipeline, that outlives a runner.
+	// handled and discarded are the records, per pipeline, that outlive a runner.
+	handled   map[string]int
 	discarded map[string]int
 }
 
@@ -2341,11 +2342,21 @@ func (f *fixtureJobsStream) ClaimJobsGroup(context.Context, string, string, stri
 	return nil, nil
 }
 
-func (f *fixtureJobsStream) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
+func (f *fixtureJobsStream) AckJobs(_ context.Context, pipeline, _ string, ids ...string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.handled == nil {
+		f.handled = make(map[string]int)
+	}
 	f.acks = append(f.acks, ids...)
-	return len(ids), nil
+	f.handled[pipeline] += len(ids)
+	return f.handled[pipeline], nil
+}
+
+func (f *fixtureJobsStream) HandledJobs(_ context.Context, pipeline string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.handled[pipeline], nil
 }
 
 func (f *fixtureJobsStream) DiscardedJobs(_ context.Context, pipeline string) (int, error) {

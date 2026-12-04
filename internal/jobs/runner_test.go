@@ -21,8 +21,9 @@ type fakeStream struct {
 	claimed []redis.StreamMessage
 	acks    []string
 	ackErr  error
-	// discarded stands in for the record that outlives the runner: the same fake across two
-	// runners is the restart, and discardErr is a Redis that cannot write the step at all.
+	// handled and discarded stand in for the records that outlive the runner: the same fake
+	// across two runners is the restart, and each *Err is a Redis that cannot write its step.
+	handled    int
 	discarded  int
 	discardErr error
 }
@@ -70,7 +71,14 @@ func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) (int
 		return 0, f.ackErr
 	}
 	f.acks = append(f.acks, ids...)
-	return len(ids), nil
+	f.handled += len(ids)
+	return f.handled, nil
+}
+
+func (f *fakeStream) HandledJobs(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.handled, nil
 }
 
 func (f *fakeStream) DiscardedJobs(context.Context, string) (int, error) {
@@ -285,6 +293,29 @@ func TestRunnerDeliversADuplicateTwice(t *testing.T) {
 	if got := streams.acked(); len(got) != 2 {
 		t.Errorf("acks = %v, want both entries", got)
 	}
+}
+
+// TestTheHandledCountSurvivesARestart is why the handled count is written to Redis too: a
+// handled job followed by a restart before the next scrape would otherwise be lost, and the
+// first runner's record is what the second starts from.
+func TestTheHandledCountSurvivesARestart(t *testing.T) {
+	handlers := map[string]Handler{
+		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	}
+	streams := &fakeStream{batches: [][]redis.StreamMessage{{message(t, validEnvelope())}}}
+
+	first := runnerFor(t, streams, handlers)
+	stop, done := start(t, first)
+	waitFor(t, time.Second, func() bool { return first.Stats().Handled == 1 }, "the first handled job")
+	stop()
+	<-done
+
+	// The restart: a new runner reads the count the first one wrote before it serves anything.
+	second := runnerFor(t, streams, handlers)
+	stop, done = start(t, second)
+	waitFor(t, 2*time.Second, func() bool { return second.Stats().Handled == 1 }, "the count the first runner wrote")
+	stop()
+	<-done
 }
 
 // TestTheDiscardedCountSurvivesARestart is why the count is written to Redis: a restart

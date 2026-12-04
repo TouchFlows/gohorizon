@@ -69,12 +69,13 @@ one changes what the first increment is.
   pending would block the pipeline behind a poison entry. Dead-lettering arrives with the
   retry policy, not before.
 - `internal/redis/keys.go` gains one segment, `jobs:{pipeline}`, and its test asserts the
-  full key set; `jobs:{pipeline}:discarded` keeps the discarded count across restarts, as
-  `coord:lock:supervisor:loss` keeps the lock losses, because a discard followed by a
-  restart before the next scrape would otherwise never be the increase an alert reads. The
-  acknowledgement and that count are one script, so a crash between them loses neither and
-  a retry cannot count the same entry twice. The Laravel queue keys stay the application's,
-  and safety rule 1 in the README is unchanged.
+  full key set; `jobs:{pipeline}:handled` and `jobs:{pipeline}:discarded` keep the handled
+  and discarded counts across restarts, as `coord:lock:supervisor:loss` keeps the lock
+  losses, because a delivery followed by a restart before the next scrape would otherwise
+  lose its count or, for a discard, never be the increase an alert reads. One script
+  acknowledges and counts for both, so a crash between them loses neither and a retry
+  cannot count the same entry twice. The Laravel queue keys stay the application's, and
+  safety rule 1 in the README is unchanged.
 - Increment 1a needs no new dependency: the envelope, the stream key, the runner and the
   handler interface are proved with a fixture stream and a fixture handler. Increment 1b adds
   `go-sql-driver/mysql` for the MariaDB write, requested separately.
