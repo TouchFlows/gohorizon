@@ -118,13 +118,14 @@ A handler that cannot decode its payload returns an error, so under §4 it is a 
 
 Each gap is confirmed in code. None is changed by this document.
 
-1. **The PHP publisher never sets `limits.max_attempts`.** `packages/laravel/src/Jobs/JobPublisher.php` writes only
-   `limits.timeout_seconds`. Decoded, that is `0`, which means no limit. An entry that keeps failing is never
-   dead-lettered. The decision is whether the publisher should set a default and what it should be.
+1. **Resolved: the PHP publisher sets `limits.max_attempts`.** It defaults to 5 and refuses 0 or a negative value
+   (`DefaultMaxAttempts` in `packages/laravel/src/Jobs/JobPublisher.php`, PR #22). A PHP producer that asks for no
+   limit cannot publish one. Entries published before that change keep whatever limit they were written with.
 2. **Handler failures on malformed payloads are retried without bound when `max_attempts` is `0`.** A payload the
    sink cannot decode is a handler failure (§7), so it stays pending and is redelivered. The PHP publisher checks
    the sink's payload shape before it publishes, so a PHP producer should not create such an entry. A producer in
-   another language has no such check, and with gap 1 such an entry would be retried indefinitely.
+   another language has no such check. Its entries are retried without bound unless it sets `max_attempts`, which
+   the contract does not yet require (§5, §10.10 of the design).
 3. **The envelope does not define the handler payload.** The PHP publisher enforces the MySQL sink's schema (§7).
    A second handler would need its own rules, and the contract has no place for them yet.
 4. **Handler names differ between producers.** PHP accepts `^[A-Za-z0-9][A-Za-z0-9._:-]*$`. Go accepts any non-empty
