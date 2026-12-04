@@ -146,11 +146,12 @@ Today `/api/v1` serves the operator API that the embedded dashboard uses (`inter
 not declared a public contract. Three decisions
 come first:
 
-1. **Public contract.** Declare the read and operator endpoints a public, versioned contract, with a
-   stability policy. Nothing is promised today.
-2. **Machine authentication.** ADR 0009 authenticates human operators with sessions and CSRF
-   double-submit. No credential exists for another program. Options: a scoped API token per management
-   service, or mutual TLS. **Decision needed.** Community keeps its local authentication unchanged.
+1. **Public contract. Decided (product owner):** declare the read and operator endpoints a public,
+   versioned contract, with a stability policy. Nothing is promised until that policy is written.
+2. **Machine authentication. Decided (product owner):** a scoped API token per management service. ADR 0009
+   authenticates human operators with sessions and CSRF double-submit, and no credential exists for another
+   program yet, so the token store and its rotation are new work. Mutual TLS was not chosen. Community keeps
+   its local authentication unchanged.
 3. **Instance identity.** The manager must tell instances apart. Whether an instance reports a stable
    identifier today is **to verify** against `internal/health` and the capability descriptor (ADR 0014).
 
@@ -321,13 +322,14 @@ service. There is no per-application or per-producer ACL. Namespacing is by key 
 to any application's pipeline, and nothing checks that a producer is entitled to the application named in
 its envelope.
 
-Options, not decided:
+**Decided (product owner): option C, trusted network, for the first release.** Options A and B stay open for
+a later release.
 
 - **A. Redis ACL per application.** Each application gets a Redis user that can write only its own stream
   keys. Enforced by Redis. Needs operator provisioning and a rule for the consumer's own user.
 - **B. A producer API.** Producers call an authenticated endpoint that validates the application and
   forwards the envelope. Adds a service on the job path.
-- **C. Trusted network.** Accept the current model for the first release (§10.4).
+- **C. Trusted network.** Adopted for the first release (§10.4).
 
 ### 10.4 The explicit trusted-network assumption
 
@@ -344,16 +346,15 @@ deployment needs option A or B first.
 ### 10.5 Compatibility, additive fields and deprecation
 
 Current rule: `protocol_version` is an integer, and the reader accepts exactly one value. That is safe but
-is not a compatibility story. Proposed policy, not implemented:
+is not a compatibility story. **Decided (product owner):**
 
 - **Additive fields.** A new optional field may be added without a version change. The reader must ignore
   unknown fields. `encoding/json` does this by default, but the behaviour should be tested, not assumed.
 - **Breaking changes.** A change to the meaning of a field, an optional field made required, or a change to
   the stream layout needs a new `protocol_version`. That is a Go release first, as `JobPublisher` already
-  states.
-- **Support window.** A release supports the current and the previous protocol version for a stated period.
-  Undecided: the period, and whether a v2 reader accepts v1 entries during a rolling upgrade.
-- **Deprecation.** A deprecated field is documented for one minor release before removal. Undecided.
+  states. The previous version stays readable for one release, so producers can move.
+- **Support window and deprecation.** Not yet decided: the exact period, and whether a v2 reader accepts v1
+  entries during a rolling upgrade. Deprecation of a field: one minor release notice, not yet decided.
 
 ### 10.6 Duplicate submission and producer retry
 
@@ -363,8 +364,9 @@ is not a compatibility story. Proposed policy, not implemented:
   duplicate delivery. Duplicates are suppressed only if the handler's unique key rejects the second write.
 - Recommended contract, not implemented: a producer keeps the same `idempotency_key` and `job_id` on every
   retry of one logical job, and the sink uses `idempotency_key` as its unique key.
-- Open question: whether the service should also deduplicate at submission (for example with a Redis
-  `SET NX` on the key). That adds a Redis key and a write path, so it needs approval.
+- **Decided (product owner):** no deduplication at submission. Producers reuse the same `idempotency_key` on
+  retry, and the application's unique key rejects the duplicate. A Redis `SET NX` gate was not chosen, since
+  it adds a key and a write path.
 
 ### 10.7 Dead-letter transfer: idempotency and crash recovery
 
@@ -390,7 +392,7 @@ stream, callback or polling endpoint.
 
 Reasons: results would add a second persisted stream and a second contract for every language, and the
 application's own tables already hold the effect. Revisit only when a concrete producer needs a result it
-cannot read from its own data. This is a product-owner decision.
+cannot read from its own data. **Decided (product owner):** not in the initial contract.
 
 ### 10.9 Roadmap for the contract
 
@@ -403,17 +405,21 @@ cannot read from its own data. This is a product-owner decision.
 
 ## 11. Unresolved decisions
 
-Product owner:
+Product owner. Decided items are kept for the record:
 
-1. Option A (separate management service) as the commercial model, and the trigger for Option B (§2.1, §2.2).
-2. Machine authentication for the HTTP API (§3.1, item 2).
-3. Whether the HTTP API v1 read and operator endpoints become a public contract (§3.1, item 1).
-4. Producer authentication for the first release: Redis ACL per application, a producer API, or the
-   trusted-network assumption (§10.3, §10.4).
-5. The compatibility and deprecation policy, including the support window (§10.5).
-6. Whether the service deduplicates at submission (§10.6).
-7. Whether job results are ever exposed to producers (§10.8).
-8. The trademark policy: adoption, clearance and filing (C2).
+1. Option A (separate management service) as the commercial model. **Decided.** The trigger for Option B
+   is still to be set (§2.1, §2.2).
+2. Machine authentication for the HTTP API: scoped API token (§3.1, item 2). **Decided.**
+3. HTTP API v1 read and operator endpoints as a public contract (§3.1, item 1). **Decided.**
+4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
+5. Compatibility: additive fields without a version change, breaks need a new version (§10.5). **Decided.**
+   Support window and deprecation period still open.
+6. Submission deduplication: none; the sink dedupes (§10.6). **Decided.**
+7. Job results: not in the initial contract (§10.8). **Decided.**
+8. Trademark policy: adoption, clearance and filing (C2). **Open.**
+
+Still open for the product owner: the support window and deprecation period (item 5), the trigger for
+reconsidering Option B (item 1), and the trademark policy (item 8).
 
 Legal (counsel):
 
