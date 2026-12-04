@@ -485,7 +485,8 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 ### 10.10 Handler payload schemas (proposed; decision recommended, implementation not approved)
 
 **Problem.** The envelope is standardised, but its `payload` is not. The runner treats it as opaque (`pkg/jobs/envelope.go`).
-The MySQL sink's required fields (`source`, `record_id`, `data`) are checked only by the PHP publisher (§7). A producer in any
+The MySQL sink requires `source`, `record_id` and `data`, and checks them when it runs (§7). The PHP publisher checks the
+same fields before it publishes. A failed check at run time is a handler failure, so it is retried, not rejected. A producer in any
 other language has no shared rule to follow, and a payload the handler cannot decode is retried without bound at
 `max_attempts` 0 (`job-wire-contract.md`, gaps 2 and 3).
 
