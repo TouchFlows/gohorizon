@@ -519,3 +519,28 @@ func TestMetricsExpositionBeforeAnySample(t *testing.T) {
 		}
 	}
 }
+
+// TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead: the backlog is what the stream holds now,
+// so it is a gauge with its sample when Redis answered, and no sample when it did not. A zero
+// written for an unread backlog would tell an alert that the stream is empty.
+func TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead(t *testing.T) {
+	const sample = `gohorizon_jobs_dead_letter_backlog{pipeline="provider-ingestion"} 3`
+
+	read := prometheusReport()
+	current := health.Current(3)
+	read.Jobs[1].DeadLetterBacklog = &current // provider-ingestion; Jobs[0] is reports
+	body := get(t, &stubProvider{report: read}, "/metrics").Body.String()
+	if !strings.Contains(body, "# TYPE gohorizon_jobs_dead_letter_backlog gauge") {
+		t.Error("the backlog family is not declared as a gauge")
+	}
+	if !strings.Contains(body, sample+"\n") {
+		t.Errorf("exposition lacks %q", sample)
+	}
+
+	unread := prometheusReport()
+	unread.Jobs[1].DeadLetterBacklog = nil
+	body = get(t, &stubProvider{report: unread}, "/metrics").Body.String()
+	if strings.Contains(body, "gohorizon_jobs_dead_letter_backlog{") {
+		t.Error("exposition has a backlog sample for a read that failed; a zero would hide the failure")
+	}
+}

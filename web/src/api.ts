@@ -29,6 +29,8 @@ export interface JobPipeline {
   discarded: JobCount
   // Absent from a report written before the dead-letter counter existed.
   dead_lettered?: JobCount
+  // What the dead-letter stream holds now. Absent when Redis could not be read at this report.
+  dead_letter_backlog?: JobCount
 }
 
 export interface LockState {

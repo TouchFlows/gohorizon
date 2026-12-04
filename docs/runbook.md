@@ -153,9 +153,23 @@ why the handler failed before anything else, because a requeued job that meets t
 dead-lettered again after the same number of attempts. There is no replay or purge tool yet. A job is
 requeued by hand, with `XADD <jobs key> * payload <envelope JSON>`, and only once a person has decided
 to; its attempts start again at zero, and the handler's unique key makes a repeat of work it already
-committed a no-op. The dead-letter stream is not trimmed, so the total keeps its value after the alert
-clears. Clearing the alert does not remove the entries. Do not trim or delete the stream to clear it: the
-total falls, Prometheus reads the fall as a counter reset, and the next scrape can page on its own.
+committed a no-op. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
+trimming the stream no longer lowers it or makes Prometheus read a counter reset. Clearing the alert does not
+remove the entries, and the total keeps its value. Do not trim or delete the stream to clear it anyway: the
+payloads are the only copy of the work, and trimming them loses it (docs/architecture/dead-letter-retention.md).
+
+## GoHorizonJobsDeadLetterBacklog
+
+**Means:** entries have been waiting in a pipeline's dead-letter stream for an hour or more.
+`gohorizon_jobs_dead_letter_backlog` is above its threshold (100 in the shipped rules, a placeholder the product
+owner has not yet set). Unlike `GoHorizonJobsDeadLettered`, which fires on each new entry, this one fires when
+they are not being dealt with. No sample at all means Redis could not be read at the scrape; the alert does not
+fire then, so check the health report's `dead_letter_backlog` field is present.
+
+**Do:** read the stream as above (`XRANGE <key> - + COUNT 20`) and find out why the entries were not handled.
+There is no replay or purge tool; a requeue is a manual decision, made per entry, as described in
+`GoHorizonJobsDeadLettered`. Trimming the stream to lower the backlog loses the payloads, so do not do it to
+clear this alert.
 
 ## Redis cannot keep a published job
 

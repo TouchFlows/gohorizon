@@ -587,3 +587,32 @@ tests:
             exp_annotations:
               summary: "A native job used every attempt its producer allowed and was moved to the dead-letter stream, so it will not run again until someone acts on it."
               runbook: "docs/runbook.md#gohorizonjobsdeadlettered"
+
+  # A backlog that stays above the threshold for the hour the rule holds for is a pile nobody is
+  # dealing with. At the threshold itself nothing fires, and a missing sample does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_dead_letter_backlog{pipeline="provider-ingestion"}'
+        values: "101x90"
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: GoHorizonJobsDeadLetterBacklog
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: GoHorizonJobsDeadLetterBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pipeline: provider-ingestion
+            exp_annotations:
+              summary: "Dead-lettered native jobs have been waiting in the dead-letter stream for an hour or more, so they have not been dealt with."
+              runbook: "docs/runbook.md#gohorizonjobsdeadletterbacklog"
+
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_dead_letter_backlog{pipeline="provider-ingestion"}'
+        values: "100x90"
+    alert_rule_test:
+      - eval_time: 61m
+        alertname: GoHorizonJobsDeadLetterBacklog
+        exp_alerts: []

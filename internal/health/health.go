@@ -45,6 +45,15 @@ type JobCount struct {
 // restart, so it is the pipeline's whole life rather than this process's.
 const WindowLifetime = "lifetime"
 
+// WindowCurrent is a count read from Redis at this report: it is neither a total nor a process
+// count, and it moves down as well as up.
+const WindowCurrent = "current"
+
+// Current is a count read at this report, for a quantity that can fall.
+func Current(total int) JobCount {
+	return JobCount{Total: total, Window: WindowCurrent}
+}
+
 // WindowProcess is a count kept in memory: it is since this process started, and a restart
 // begins it again at zero.
 const WindowProcess = "process"
@@ -65,12 +74,16 @@ func SinceStart(total int) JobCount {
 // envelope, another pipeline's job, or a handler this build does not register — so it is the
 // count that says work was dropped rather than retried, and Handled and Discarded are kept in
 // Redis because a restart before the next scrape would otherwise hide them (docs/adr/0015).
+//
+// DeadLetterBacklog is what is in the dead-letter stream now, not a total: it falls when an operator
+// trims the stream. It is absent when Redis could not be read at this report.
 type JobPipeline struct {
-	Pipeline     string   `json:"pipeline"`
-	Handled      JobCount `json:"handled"`
-	Failed       JobCount `json:"failed"`
-	Discarded    JobCount `json:"discarded"`
-	DeadLettered JobCount `json:"dead_lettered"`
+	Pipeline          string    `json:"pipeline"`
+	Handled           JobCount  `json:"handled"`
+	Failed            JobCount  `json:"failed"`
+	Discarded         JobCount  `json:"discarded"`
+	DeadLettered      JobCount  `json:"dead_lettered"`
+	DeadLetterBacklog *JobCount `json:"dead_letter_backlog,omitempty"`
 }
 
 // Capabilities is what the application said about itself and whether this service can act on

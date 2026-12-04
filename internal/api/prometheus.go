@@ -87,6 +87,9 @@ const (
 	metricJobsFailed       = "gohorizon_jobs_failed_total"
 	metricJobsDiscarded    = "gohorizon_jobs_discarded_total"
 	metricJobsDeadLettered = "gohorizon_jobs_dead_lettered_total"
+	// The backlog is what the dead-letter stream holds now. It is a gauge because it falls when an
+	// operator trims the stream, and it has no sample when Redis could not be read at the report.
+	metricJobsDeadLetterBacklog = "gohorizon_jobs_dead_letter_backlog"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -298,6 +301,13 @@ func exposition(report health.Report, now time.Time) string {
 		"Native jobs that used their max_attempts and were moved to the dead-letter stream, per pipeline, since the stream was created. They wait there for a person; they are not lost.")
 	for _, pipeline := range pipelines {
 		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDeadLetterBacklog, "gauge",
+		"Native jobs waiting in the dead-letter stream now, per pipeline. It falls when the stream is trimmed. No sample means Redis could not be read at the scrape.")
+	for _, pipeline := range pipelines {
+		if pipeline.DeadLetterBacklog != nil {
+			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "pipeline", pipeline.Pipeline)
+		}
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and

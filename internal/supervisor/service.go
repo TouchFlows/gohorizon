@@ -1520,16 +1520,29 @@ func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
 	pipelines := make([]health.JobPipeline, 0, len(runners))
 	for _, runner := range runners {
 		stats := runner.Stats()
-		pipelines = append(pipelines, health.JobPipeline{
+		row := health.JobPipeline{
 			Pipeline:     runner.Pipeline(),
 			Handled:      health.Lifetime(stats.Handled),
 			Failed:       health.SinceStart(stats.Failed),
 			Discarded:    health.Lifetime(stats.Discarded),
 			DeadLettered: health.Lifetime(stats.DeadLettered),
-		})
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+		backlog, err := runner.DeadLetterBacklog(ctx)
+		cancel()
+		if err == nil {
+			current := health.Current(backlog)
+			row.DeadLetterBacklog = &current
+		}
+		pipelines = append(pipelines, row)
 	}
 	return pipelines
 }
+
+// backlogReadTimeout bounds the read of one pipeline's dead-letter backlog in a report. A report is
+// built on every scrape and on other endpoints, so a Redis that stops answering must not hold them;
+// the field is then left out, and nothing else records that the read failed.
+const backlogReadTimeout = time.Second
 
 // healthWorker is one worker as the health report publishes it. The exit reason is a sentence
 // from the runtime or from PHP's own output, so it is bounded where it is kept: the record's full

@@ -524,3 +524,168 @@ func pendingCount(t *testing.T, client *Client, stream, group string) int64 {
 	}
 	return summary.Count
 }
+
+// TestDeadLetteredCountSurvivesATrimOfTheStream is the reason the count is its own key: an
+// operator who trims the dead-letter stream once its entries are dealt with must not lower the
+// lifetime total, which Prometheus would read as a counter reset. The backlog is the stream's own
+// length, and it does fall.
+func TestDeadLetteredCountSurvivesATrimOfTheStream(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("deadcount"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	stream, dead, lettered := mustDeadKeys(t, keys, pipeline)
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, dead, lettered).Err()
+		_ = client.Close()
+	}()
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+
+	deadLetterOne(t, client, pipeline, group, "first")
+	deadLetterOne(t, client, pipeline, group, "second")
+	if got := mustCount(t, client, pipeline, "before the trim"); got != 2 {
+		t.Fatalf("DeadLetteredJobs before the trim = %d, want 2", got)
+	}
+
+	if err := client.rdb.XTrimMaxLen(ctx, dead, 0).Err(); err != nil {
+		t.Fatalf("XTrimMaxLen: %v", err)
+	}
+	if got := mustCount(t, client, pipeline, "after the trim"); got != 2 {
+		t.Errorf("DeadLetteredJobs after the trim = %d, want 2: a trim must not lower the lifetime total", got)
+	}
+	if backlog, err := client.DeadLetterBacklog(ctx, pipeline); err != nil || backlog != 0 {
+		t.Errorf("DeadLetterBacklog after the trim = %d, %v; want 0", backlog, err)
+	}
+
+	deadLetterOne(t, client, pipeline, group, "third")
+	if got := mustCount(t, client, pipeline, "after a move past the trim"); got != 3 {
+		t.Errorf("DeadLetteredJobs after a move past the trim = %d, want 3", got)
+	}
+	if backlog, err := client.DeadLetterBacklog(ctx, pipeline); err != nil || backlog != 1 {
+		t.Errorf("DeadLetterBacklog after a move past the trim = %d, %v; want 1", backlog, err)
+	}
+}
+
+// TestDeadLetteredCountIsSeededFromAStreamThatPredatesIt covers a deployment that dead-lettered
+// before the count existed: its entries are in the stream alone. The first read or move takes the
+// count from the stream, and an operator's wrong-typed key is refused rather than replaced.
+func TestDeadLetteredCountIsSeededFromAStreamThatPredatesIt(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("deadseed"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	stream, dead, lettered := mustDeadKeys(t, keys, pipeline)
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, dead, lettered).Err()
+		_ = client.Close()
+	}()
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+
+	for i := 0; i < 3; i++ {
+		if _, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: dead, Values: map[string]any{"payload": "{}"}}).Result(); err != nil {
+			t.Fatalf("XAdd to the dead-letter stream: %v", err)
+		}
+	}
+	if got := mustCount(t, client, pipeline, "seeded from the stream"); got != 3 {
+		t.Fatalf("DeadLetteredJobs over a pre-existing stream = %d, want 3 from its length", got)
+	}
+
+	deadLetterOne(t, client, pipeline, group, "fourth")
+	if got := mustCount(t, client, pipeline, "after a move on a seeded count"); got != 4 {
+		t.Errorf("DeadLetteredJobs after a move = %d, want 4", got)
+	}
+
+	if err := client.rdb.Del(ctx, lettered).Err(); err != nil {
+		t.Fatalf("Del: %v", err)
+	}
+	if err := client.rdb.LPush(ctx, lettered, "x").Err(); err != nil {
+		t.Fatalf("LPush: %v", err)
+	}
+	if _, err := client.DeadLetteredJobs(ctx, pipeline); err == nil {
+		t.Error("DeadLetteredJobs read a count key that holds a list; it must refuse it, not replace it")
+	}
+}
+
+// mustDeadKeys names the three keys the dead-letter tests create and clean up.
+func mustDeadKeys(t *testing.T, keys Keys, pipeline string) (stream, dead, lettered string) {
+	t.Helper()
+	var err error
+	if stream, err = keys.Jobs(pipeline); err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	if dead, err = keys.JobsDead(pipeline); err != nil {
+		t.Fatalf("JobsDead: %v", err)
+	}
+	if lettered, err = keys.JobsDeadLettered(pipeline); err != nil {
+		t.Fatalf("JobsDeadLettered: %v", err)
+	}
+	return stream, dead, lettered
+}
+
+// deadLetterOne adds one entry, delivers it once and dead-letters it under a limit of one.
+func deadLetterOne(t *testing.T, client *Client, pipeline, group, name string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := client.keys.Jobs(pipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	added, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": name}}).Result()
+	if err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-"+name, ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, name, name)
+	if err != nil || !moved {
+		t.Fatalf("DeadLetterJob(%s) = %v, %v; want moved", name, moved, err)
+	}
+}
+
+// mustCount reads the lifetime dead-letter count and fails the test on an error.
+func mustCount(t *testing.T, client *Client, pipeline, when string) int {
+	t.Helper()
+	n, err := client.DeadLetteredJobs(context.Background(), pipeline)
+	if err != nil {
+		t.Fatalf("DeadLetteredJobs %s: %v", when, err)
+	}
+	return n
+}

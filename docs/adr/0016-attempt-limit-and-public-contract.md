@@ -49,3 +49,16 @@ redelivered forever, and nothing moved it aside. The envelope and the handler in
   in fifteen minutes, because a dead-lettered job needs a person and nothing retries it. Its runbook section
   says how to read the stream and that a requeue is a manual decision.
 - No licence check is added, and nothing in the execution path reads an edition.
+
+## Amendment: the dead-letter count is its own key
+
+Decisions 3 and 4 said the count is the dead-letter stream's length, and that nothing else records it.
+That held only while the stream was never trimmed. The retention proposal
+(`docs/architecture/dead-letter-retention.md` §2) made the trim an operator's option, and a count that fell
+with the stream would look to Prometheus like a counter reset, so `GoHorizonJobsDeadLettered` could page with
+no new dead letter.
+
+The lifetime count is now `…:jobs:{pipeline}:dead_lettered`, incremented in the same script as the copy. A
+deployment that has a stream but no count is seeded from the stream's length once, on the first read or move.
+Its length, which falls when the stream is trimmed, is exposed separately as `gohorizon_jobs_dead_letter_backlog`
+with the `GoHorizonJobsDeadLetterBacklog` warning. The stream is still not trimmed by the service.

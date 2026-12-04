@@ -8,6 +8,7 @@
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:discarded durable discard count (ADR 0015)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:handled   durable handled count (ADR 0015)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:dead      dead-letter stream for exhausted jobs (ADR 0016)
+//	gohorizon:{application}:{environment}:jobs:{pipeline}:dead_lettered durable dead-letter count (ADR 0016, retention proposal)
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
 //	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
@@ -90,6 +91,18 @@ func (k Keys) JobsDiscarded(pipeline string) (string, error) {
 		return "", err
 	}
 	return stream + ":discarded", nil
+}
+
+// JobsDeadLettered is the durable count of entries one pipeline has dead-lettered. It is kept
+// beside the dead-letter stream, not read from it: the stream may be trimmed once an operator has
+// dealt with its entries, and a count that fell with it would look to Prometheus like a counter
+// reset (docs/architecture/dead-letter-retention.md §2).
+func (k Keys) JobsDeadLettered(pipeline string) (string, error) {
+	stream, err := k.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	return stream + ":dead_lettered", nil
 }
 
 // JobsHandled is the durable count of entries one pipeline's runner acknowledged after
