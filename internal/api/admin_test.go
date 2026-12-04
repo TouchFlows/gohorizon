@@ -42,8 +42,10 @@ func adminRouterWith(t *testing.T, role string, report health.Report) (http.Hand
 }
 
 // adminRouterFor is adminRouterWith for a provider a test configures itself, which is how a
-// test makes the descriptor unreadable and watches the actions be refused for that reason.
-func adminRouterFor(t *testing.T, role string, provider *stubProvider) (http.Handler, *stubProvider, *bytes.Buffer) {
+// test makes the descriptor unreadable and watches the actions be refused for that reason. It
+// accepts any provider; the second return is the stub it was given, because the tests that pass
+// one read back what it was asked, and a test that passes another ignores it.
+func adminRouterFor(t *testing.T, role string, provider Provider) (http.Handler, *stubProvider, *bytes.Buffer) {
 	t.Helper()
 	hash, err := auth.HashPassword("s3cret")
 	if err != nil {
@@ -58,7 +60,8 @@ func adminRouterFor(t *testing.T, role string, provider *stubProvider) (http.Han
 	}
 	records := &bytes.Buffer{}
 	log := slog.New(slog.NewJSONHandler(records, nil))
-	return NewRouter(provider, log, WithAuth(store)), provider, records
+	stub, _ := provider.(*stubProvider)
+	return NewRouter(provider, log, WithAuth(store)), stub, records
 }
 
 // signInForAdmin signs alice in and returns the two cookies that matter to a mutation: the

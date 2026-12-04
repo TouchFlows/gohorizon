@@ -114,7 +114,7 @@ function Dashboard({ route, user, role, onSignOut, onExpired }: DashboardProps) 
         {report === null ? (
           health.error === null && <p className="muted">Waiting for the first report…</p>
         ) : route === 'queues' ? (
-          <Queues report={report} />
+          <Queues report={report} capabilities={capabilities} />
         ) : route === 'workers' ? (
           <Workers
             report={report}
@@ -133,7 +133,7 @@ function Dashboard({ route, user, role, onSignOut, onExpired }: DashboardProps) 
             canReread={canReread}
           />
         ) : route === 'metrics' ? (
-          <Metrics report={report} />
+          <Metrics report={report} capabilities={capabilities} />
         ) : (
           <Overview report={report} degraded={health.degraded} />
         )}

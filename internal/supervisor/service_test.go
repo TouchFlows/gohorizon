@@ -20,10 +20,14 @@ import (
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
+	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/internal/telemetry"
+	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 	goredis "github.com/redis/go-redis/v9"
 )
 
@@ -551,11 +555,19 @@ func TestProbePublishesAContradictionTheLaunchWouldHaveRefused(t *testing.T) {
 			t.Errorf("contradiction = %q, want it to name %q", report.Capabilities.Contradiction, want)
 		}
 	}
+	// The descriptor carries the same sentence, so a page gated on it does not have to poll health
+	// to say what the launch would have refused (docs/adr/0014).
+	if got := service.CapabilityRead().Contradiction; got != report.Capabilities.Contradiction {
+		t.Errorf("descriptor contradiction = %q, want the report's %q", got, report.Capabilities.Contradiction)
+	}
 
 	// The window widened again: the contradiction clears without a restart.
 	service.probeOnce(context.Background())
 	if report := service.Report(); report.Capabilities.Contradiction != "" {
 		t.Errorf("contradiction = %q, want it cleared by the next answer", report.Capabilities.Contradiction)
+	}
+	if got := service.CapabilityRead().Contradiction; got != "" {
+		t.Errorf("descriptor contradiction = %q, want it cleared with the report's", got)
 	}
 }
 
@@ -712,6 +724,14 @@ func TestReportPublishesTheCapabilitiesState(t *testing.T) {
 		t.Fatalf("capabilities = %+v, want the readable descriptor", report.Capabilities)
 	}
 
+	// The descriptor dates its answer from the same state the report reads, so a client that only
+	// follows the descriptor is told the same age as a monitor (docs/adr/0014).
+	service.lastRead = time.Unix(1763600100, 0)
+	report = service.Report()
+	if got := service.CapabilityRead().LastReadAt; got != 1763600100 || got != report.Capabilities.LastReadAt {
+		t.Errorf("descriptor last_read_at = %d, want 1763600100 and the report's %d", got, report.Capabilities.LastReadAt)
+	}
+
 	// A run of failed re-reads is visible while the last answer is still published, which is the
 	// debounce the gauge is meant to show before the deployment goes read-only.
 	service.probeFailures = 1
@@ -819,6 +839,498 @@ func TestHealthReportsQueueDepthFromTheAdapter(t *testing.T) {
 	}
 }
 
+// TestABlipKeepsTheQueueSampleAndAStreakReplacesIt is the queue report's freshness rule: one failed
+// inspection is a blip, so the last depths and the instant they were taken survive it with the
+// failure counted beside them; a second consecutive failure publishes the reason and drops the
+// sample, and the next sample that answers clears both. Without the kept instant a stopped loop
+// publishes its last observation as if it were current, and without the debounce one slow artisan
+// call blanks every queue (docs/adr/0014).
+func TestABlipKeepsTheQueueSampleAndAStreakReplacesIt(t *testing.T) {
+	pending := 7
+	inspector := &stubInspector{inspection: adapter.Inspection{
+		Connection: "redis",
+		Queues:     []adapter.QueueDepth{{Queue: "default", Pending: &pending}},
+	}}
+	service := queueTestService(t, inspector)
+
+	service.sampleQueues(context.Background())
+
+	first := service.Report().Queues
+	if first.SampledAt == 0 || len(first.Depths) != 1 || first.Error != "" {
+		t.Fatalf("queues = %+v, want the sample it just took", first)
+	}
+	if first.FailedSamples != 0 {
+		t.Errorf("failed_samples = %d, want none on a sample that answered", first.FailedSamples)
+	}
+
+	// One failed sample keeps the last answer, dated as the last answer.
+	inspector.err = errors.New("gohorizon:inspect timed out")
+	service.sampleQueues(context.Background())
+
+	blip := service.Report().Queues
+	if blip.Error != "" {
+		t.Errorf("queues.error = %q, want a single blip kept out of the body", blip.Error)
+	}
+	if blip.SampledAt != first.SampledAt {
+		t.Errorf("sampled_at = %d, want the kept sample's instant %d", blip.SampledAt, first.SampledAt)
+	}
+	if blip.FailedSamples != 1 {
+		t.Errorf("failed_samples = %d, want the streak against the kept sample", blip.FailedSamples)
+	}
+	if len(blip.Depths) != 1 || blip.Depths[0].Pending == nil || *blip.Depths[0].Pending != pending {
+		t.Errorf("depths = %+v, want the kept counts", blip.Depths)
+	}
+	// The blip is body-only: the pool is still supervised, so the status is untouched.
+	if status := service.Report().Status; status != "ok" {
+		t.Errorf("status = %q, want ok while one sample is failing", status)
+	}
+
+	// A second consecutive failure is a deployment that cannot read its queues: the reason
+	// replaces the counts and the sample carries no instant, since 0 is what says "nothing here
+	// was read".
+	service.sampleQueues(context.Background())
+
+	failed := service.Report().Queues
+	if failed.Error == "" || len(failed.Depths) != 0 || failed.SampledAt != 0 {
+		t.Errorf("queues = %+v, want the reason without a sample", failed)
+	}
+	if failed.FailedSamples != 2 {
+		t.Errorf("failed_samples = %d, want the confirmed streak", failed.FailedSamples)
+	}
+
+	// The next sample that answers clears the reason and the streak, and dates itself.
+	inspector.err = nil
+	service.sampleQueues(context.Background())
+
+	recovered := service.Report().Queues
+	if recovered.Error != "" || recovered.FailedSamples != 0 || len(recovered.Depths) != 1 {
+		t.Errorf("queues = %+v, want the recovered sample", recovered)
+	}
+	if recovered.SampledAt == 0 || recovered.SampledAt < first.SampledAt {
+		t.Errorf("sampled_at = %d, want the instant of the new sample", recovered.SampledAt)
+	}
+}
+
+// TestQueueDepthBoundsTheOldestPendingError covers the third error string health publishes: the
+// age a queue could not report comes straight from the application's inspect payload, so it is
+// clipped where it is copied into the report instead of being forwarded unbounded.
+func TestQueueDepthBoundsTheOldestPendingError(t *testing.T) {
+	noisy := "RedisException: " + strings.Repeat("WRONGTYPE Operation against a key holding the wrong kind of value; ", 30) + "the end of the trace"
+	short := "RedisException"
+	service := queueTestService(t, &stubInspector{inspection: adapter.Inspection{
+		Connection: "redis",
+		Queues: []adapter.QueueDepth{
+			{Queue: "noisy", OldestPendingError: &noisy},
+			{Queue: "short", OldestPendingError: &short},
+		},
+	}})
+
+	service.sampleQueues(context.Background())
+
+	depths := service.Report().Queues.Depths
+	if len(depths) != 2 {
+		t.Fatalf("depths = %+v, want both queues", depths)
+	}
+	if runes := []rune(depths[0].OldestPendingError); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("oldest_pending_error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(depths[0].OldestPendingError, "the end of the trace") {
+		t.Errorf("oldest_pending_error = %q, want the tail of a long failure left out", depths[0].OldestPendingError)
+	}
+	// A short answer an operator acts on is published untouched.
+	if depths[1].OldestPendingError != short {
+		t.Errorf("oldest_pending_error = %q, want the short failure unchanged", depths[1].OldestPendingError)
+	}
+}
+
+// TestWorkerExitReasonIsBounded covers the last error string health publishes: a worker's exit
+// reason is a sentence from the runtime or from PHP's own output, so a record that kept a whole
+// stack trace must not reprint it on every scrape. The record itself keeps the full reason for
+// the log; only the published worker is clipped.
+func TestWorkerExitReasonIsBounded(t *testing.T) {
+	noisy := "PHP Fatal error: " + strings.Repeat("Allowed memory size exhausted while rendering; ", 20) + "the end of the trace"
+	published := healthWorker(process.Record{
+		UUID:           "worker-1",
+		Queue:          "default",
+		PID:            4242,
+		State:          process.StateCrashed,
+		RestartCount:   3,
+		CrashLooping:   true,
+		LastExitCode:   255,
+		LastExitReason: noisy,
+	})
+
+	if runes := []rune(published.LastExitReason); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("last_exit_reason = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(published.LastExitReason, "the end of the trace") {
+		t.Errorf("last_exit_reason = %q, want the tail of a long failure left out", published.LastExitReason)
+	}
+	// Everything beside the reason is still the record's own answer.
+	if published.UUID != "worker-1" || published.PID != 4242 || published.Restarts != 3 ||
+		published.LastExitCode != 255 || !published.CrashLooping {
+		t.Errorf("worker = %+v, want the record's other fields unchanged", published)
+	}
+
+	// A reason an operator acts on -- the usual max_jobs or timeout -- is published untouched.
+	short := "exited with status 0 (max_jobs reached)"
+	if got := healthWorker(process.Record{LastExitReason: short}).LastExitReason; got != short {
+		t.Errorf("last_exit_reason = %q, want a reason that fits unchanged", got)
+	}
+}
+
+// TestLockPublishesItsConfirmationAgeAndStreak covers the two numbers an alert on a lock loss is
+// written against. A lock loss is shorter than any hold a rule would use — the instance drains and
+// exits, or fences at the allowance — so the age of the last confirmation and the streak of
+// renewals since it are what is published; a single failed renewal must not move the instant,
+// because its age is the window the fence allowance measures (docs/adr/0004).
+func TestLockPublishesItsConfirmationAgeAndStreak(t *testing.T) {
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+	}
+
+	service.confirmLock()
+
+	owned := service.Report().Lock
+	if !owned.Held || owned.Degraded || owned.LastError != "" {
+		t.Errorf("lock = %+v, want an owned lock with no error", owned)
+	}
+	if owned.LastConfirmedAt == 0 {
+		t.Error("last_confirmed_at = 0, want the instant ownership was proven")
+	}
+	if owned.UnconfirmedRenewals != 0 {
+		t.Errorf("unconfirmed_renewals = %d, want none while renewals confirm", owned.UnconfirmedRenewals)
+	}
+
+	service.noteUnconfirmedLock(errors.New("redis: i/o timeout"))
+
+	blip := service.Report().Lock
+	if blip.Held || blip.LastError != "redis: i/o timeout" {
+		t.Errorf("lock = %+v, want the unconfirmed renewal published", blip)
+	}
+	if blip.UnconfirmedRenewals != 1 {
+		t.Errorf("unconfirmed_renewals = %d, want one", blip.UnconfirmedRenewals)
+	}
+	// The instant is not re-stamped by a failure: its age is how long ago ownership was proven,
+	// which is what says how much of the fence allowance is left.
+	if blip.LastConfirmedAt != owned.LastConfirmedAt {
+		t.Errorf("last_confirmed_at = %d, want the confirmation's %d kept through the failure", blip.LastConfirmedAt, owned.LastConfirmedAt)
+	}
+
+	service.noteUnconfirmedLock(errors.New("redis: i/o timeout"))
+	if streak := service.Report().Lock.UnconfirmedRenewals; streak != 2 {
+		t.Errorf("unconfirmed_renewals = %d, want the second failure counted", streak)
+	}
+
+	// One answer clears the streak and dates the proof again, so a repaired Redis needs no
+	// restart to clear the alert.
+	service.confirmLock()
+	recovered := service.Report().Lock
+	if !recovered.Held || recovered.UnconfirmedRenewals != 0 || recovered.LastError != "" {
+		t.Errorf("lock = %+v, want the streak cleared by a confirmation", recovered)
+	}
+	if recovered.LastConfirmedAt < owned.LastConfirmedAt {
+		t.Errorf("last_confirmed_at = %d, want it no older than %d", recovered.LastConfirmedAt, owned.LastConfirmedAt)
+	}
+}
+
+// fakeLockLoss is the durable record across a restart: it outlives the Service value, which is what
+// Redis does for the instance that lost the lock. err makes every write and read fail, which is the
+// Redis that went silent.
+type fakeLockLoss struct {
+	mu     sync.Mutex
+	count  int
+	at     time.Time
+	reason string
+	starts int
+	err    error
+}
+
+func (f *fakeLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time, reason string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.count++
+	f.at = at
+	f.reason = reason
+	return f.count, nil
+}
+
+func (f *fakeLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.starts++
+	return f.starts, nil
+}
+
+func (f *fakeLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return redis.LossRecord{}, f.err
+	}
+	return redis.LossRecord{Count: f.count, LastAt: f.at, Reason: f.reason, Starts: f.starts}, nil
+}
+
+// TestStartCountIsRecordedBesideTheLoss pins the count a restart loop is read from. A life that
+// begins and ends between two scrapes never exposes a start instant, so the launch is counted in the
+// same durable record as the loss, before the lock is attempted -- a launch that never owns the pool
+// is exactly the fast exit a loop is made of (docs/adr/0014).
+func TestStartCountIsRecordedBesideTheLoss(t *testing.T) {
+	record := &fakeLockLoss{}
+	first := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	first.recordStart(context.Background())
+	if got := first.Report().Starts; got != 1 {
+		t.Fatalf("starts = %d after one launch, want 1", got)
+	}
+
+	// The restart: nothing of the first launch survives in its memory, only the record.
+	restarted := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	restarted.loadLockLoss(context.Background())
+	if got := restarted.Report().Starts; got != 1 {
+		t.Errorf("starts = %d before this launch records itself, want the recorded 1", got)
+	}
+	restarted.recordStart(context.Background())
+	if got := restarted.Report().Starts; got != 2 {
+		t.Errorf("starts = %d after the restart, want 2", got)
+	}
+}
+
+// TestUnrecordableStartLeavesTheCountAtTheLastRecord is the limit of the count, and the reason the
+// loss record is still the page for a burst nobody scraped: a launch that cannot write its count
+// logs it and supervises anyway, because Redis that cannot answer also refuses the lock a moment
+// later (docs/adr/0014).
+func TestUnrecordableStartLeavesTheCountAtTheLastRecord(t *testing.T) {
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   &fakeLockLoss{err: errors.New("redis: i/o timeout")},
+	}
+	service.recordStart(context.Background())
+	if got := service.Report().Starts; got != 0 {
+		t.Errorf("starts = %d, want the count left where the record was", got)
+	}
+}
+
+// TestLockLossSurvivesRestart is the point of recording a loss in Redis. A page written on the held
+// gauge depended on a scrape landing inside the drain, so the same loss is now read back by the next
+// instance from a record it cannot have forgotten, while a restarted instance that holds the lock is not
+// presented as degraded (docs/adr/0004).
+func TestLockLossSurvivesRestart(t *testing.T) {
+	record := &fakeLockLoss{}
+	first := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lost := make(chan error, 1)
+	first.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+	// The write runs beside the drain, so the record is complete once Run has joined it -- which is
+	// what waiting here stands in for.
+	first.lossWrites.Wait()
+
+	if fenced := (<-lost).Error(); !strings.Contains(fenced, "renewal has not confirmed ownership") {
+		t.Fatalf("fenced with %q, want the reason kept", fenced)
+	}
+	if record.count != 1 {
+		t.Fatalf("recorded %d losses, want the loss recorded once", record.count)
+	}
+	if record.reason == "" {
+		t.Fatal("recorded no reason, want the reason the fence fired for")
+	}
+
+	// The restart: a new Service with nothing of the loss in its own memory.
+	restarted := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+	restarted.loadLockLoss(context.Background())
+	// The restart acquired the lock, so the loss is history rather than this instance's state.
+	restarted.confirmLock()
+
+	published := restarted.Report().Lock
+	if published.LossCount != 1 {
+		t.Errorf("loss_count = %d, want the loss recorded before the restart", published.LossCount)
+	}
+	if published.LastLossAt == 0 {
+		t.Error("last_loss_at = 0, want the recorded instant")
+	}
+	if published.LastLossReason == "" {
+		t.Error("last_loss_reason is empty, want the recorded reason")
+	}
+	// The record is history, not this instance's state: a restarted instance holds the lock and
+	// has not degraded, so the lock alert above cannot fire on the restart itself.
+	if !published.Held || published.Degraded {
+		t.Errorf("lock = %+v, want a held lock with the loss only in the record", published)
+	}
+}
+
+// TestLockLossRecordFailureOnlyLosesTheTrace is the limit of the record: Redis that never answers is
+// one of the ways the lock is lost, so the record may not be written -- but the fence still fires with
+// the same error, and the exit is unchanged. The loss is then visible as the target going down and as
+// the restart loop, which is what the runbook names (docs/adr/0004).
+func TestLockLossRecordFailureOnlyLosesTheTrace(t *testing.T) {
+	record := &fakeLockLoss{err: errors.New("redis: i/o timeout")}
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lost := make(chan error, 1)
+	service.fence(lost, errors.New("renewal has not confirmed ownership for 45s"))
+	service.lossWrites.Wait()
+
+	fenced := <-lost
+	if !errors.Is(fenced, ErrLockLost) {
+		t.Errorf("fence = %v, want ErrLockLost even when the record could not be written", fenced)
+	}
+	if !service.Report().Lock.Degraded {
+		t.Error("lock is not degraded, want the exit unchanged by the failed record")
+	}
+	if service.Report().Lock.LossCount != 0 {
+		t.Errorf("loss_count = %d, want nothing claimed that was not recorded", service.Report().Lock.LossCount)
+	}
+}
+
+// blockingLockLoss holds the write open, so a test can look at what the fence does while a record is
+// in flight: the drain must start at once, and only the exit may wait for the write.
+type blockingLockLoss struct {
+	started chan struct{}
+	release chan struct{}
+	// hold bounds the write when the test does not release it, so a fence that waited for the
+	// write would overrun the bound and fail with a message instead of hanging the test binary.
+	hold time.Duration
+	once sync.Once
+
+	mu     sync.Mutex
+	count  int
+	at     time.Time
+	reason string
+	starts int
+}
+
+func (b *blockingLockLoss) RecordSupervisorLockLoss(_ context.Context, at time.Time, reason string) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+	case <-time.After(b.hold):
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.count++
+	b.at, b.reason = at, reason
+	return b.count, nil
+}
+
+// RecordSupervisorStart answers at once: it is written before the lock is attempted, so it must not
+// hold a launch behind the loss write this fake blocks (docs/adr/0014).
+func (b *blockingLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.starts++
+	return b.starts, nil
+}
+
+func (b *blockingLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return redis.LossRecord{Count: b.count, LastAt: b.at, Reason: b.reason, Starts: b.starts}, nil
+}
+
+func (b *blockingLockLoss) snapshot() (int, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.count, b.reason
+}
+
+// TestFenceDoesNotWaitForTheLossRecord pins the order the fence needs: the workers start stopping
+// before the record is written. The write retries for lockLossAttempts x lockLossTimeout, so waiting
+// for it here would delay every handover by seconds exactly when Redis is the thing that failed. The
+// fence starts it, Run joins it before the process returns, and neither the drain nor the lock state
+// waits for it (docs/adr/0004).
+func TestFenceDoesNotWaitForTheLossRecord(t *testing.T) {
+	record := &blockingLockLoss{started: make(chan struct{}), release: make(chan struct{}), hold: 2 * time.Second}
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		losses:   record,
+	}
+
+	lot := make(chan error, 1)
+	began := time.Now()
+	service.fence(lot, errors.New("the lock is now held by another instance"))
+	blockedFor := time.Since(began)
+	if bound := lockLossAttempts * lockLossTimeout / 2; blockedFor >= bound {
+		t.Fatalf("fence took %s, want it to return without waiting for the write (the bound is %s, and the retries are %s)",
+			blockedFor, bound, lockLossAttempts*lockLossTimeout)
+	}
+
+	// The write is under way and still open, and Run has already been told to stop the workers. The
+	// wait is for the goroutine to be scheduled, not for the write: it never completes until released.
+	select {
+	case <-record.started:
+	case <-time.After(time.Second):
+		t.Fatal("fence returned without starting the record write")
+	}
+	select {
+	case err := <-lot:
+		if !errors.Is(err, ErrLockLost) {
+			t.Errorf("fence signalled %v, want ErrLockLost", err)
+		}
+	default:
+		t.Fatal("fence did not signal the loss while the write was in flight, so the drain waited for it")
+	}
+	if !service.Report().Lock.Degraded {
+		t.Error("lock is not degraded while the write is in flight, want the drain's reason published at once")
+	}
+	if count := service.Report().Lock.LossCount; count != 0 {
+		t.Errorf("loss_count = %d while the write is still open, want nothing claimed before it lands", count)
+	}
+
+	// The exit is what waits: releasing the write lands it, and the published lock carries it.
+	close(record.release)
+	service.lossWrites.Wait()
+	if count, reason := record.snapshot(); count != 1 || reason == "" {
+		t.Errorf("recorded count=%d reason=%q, want one write with the reason it was fenced for", count, reason)
+	}
+	if published := service.Report().Lock; published.LossCount != 1 || published.LastLossAt == 0 {
+		t.Errorf("lock = %+v, want the written loss published", published)
+	}
+}
+
 func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	inspector := &stubInspector{err: errors.New("gohorizon:inspect produced no output")}
 	service := queueTestService(t, inspector)
@@ -852,6 +1364,46 @@ func TestQueueInspectionFailureLeavesTheStatusAlone(t *testing.T) {
 	}
 	if len(report.Queues.Depths) != 1 || report.Queues.Depths[0].Pending != nil {
 		t.Errorf("depths = %+v, want the queue with its unreported counts left nil", report.Queues.Depths)
+	}
+}
+
+// TestReportBoundsTheErrorsItPublishes is the health report's half of the bound the capabilities
+// reason got: lock loss and a failed inspection are reported on the dashboard and read by a
+// monitor, so a Redis or artisan failure that arrives with a whole command's output behind it is
+// clipped where it is kept instead of reprinted whole (see errtext).
+func TestReportBoundsTheErrorsItPublishes(t *testing.T) {
+	noisy := "redis: " + strings.Repeat("WRONGTYPE Operation against a key holding the wrong kind of value; ", 30) + "the end of the trace"
+
+	service := queueTestService(t, &stubInspector{err: errors.New(noisy)})
+	service.sampleQueues(context.Background())
+	service.setLock(false, noisy)
+
+	report := service.Report()
+	if !report.Lock.Degraded {
+		t.Errorf("lock.degraded = false, want the lost lock still reported as degraded")
+	}
+	if runes := []rune(report.Lock.LastError); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("lock.last_error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(report.Lock.LastError, "the end of the trace") {
+		t.Errorf("lock.last_error = %q, want the tail of a long failure left out", report.Lock.LastError)
+	}
+	if runes := []rune(report.Queues.Error); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("queues.error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(report.Queues.Error, "the end of the trace") {
+		t.Errorf("queues.error = %q, want the tail of a long failure left out", report.Queues.Error)
+	}
+
+	// A reason that fits is published untouched: the bound is for the pathological failure, not
+	// a rewrite of the sentence an operator acts on.
+	short := queueTestService(t, &stubInspector{err: errors.New("gohorizon:inspect produced no output")})
+	short.sampleQueues(context.Background())
+	short.setLock(false, "renewal has not confirmed ownership for 45s")
+	plain := short.Report()
+	if plain.Lock.LastError != "renewal has not confirmed ownership for 45s" ||
+		plain.Queues.Error != "gohorizon:inspect produced no output" {
+		t.Errorf("report = %+v, want the short failures unchanged", plain)
 	}
 }
 
@@ -1494,6 +2046,85 @@ func TestLockSilenceFencesTheService(t *testing.T) {
 	}
 }
 
+// delayedLockLoss finishes the write only after hold, so a test can tell whether Run left before the
+// record landed: with the write still sleeping, the record it is about to publish does not exist yet.
+type delayedLockLoss struct {
+	hold    time.Duration
+	started chan struct{}
+	once    sync.Once
+
+	mu     sync.Mutex
+	count  int
+	reason string
+	starts int
+}
+
+func (d *delayedLockLoss) RecordSupervisorStart(context.Context) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.starts++
+	return d.starts, nil
+}
+
+func (d *delayedLockLoss) RecordSupervisorLockLoss(_ context.Context, _ time.Time, reason string) (int, error) {
+	d.once.Do(func() { close(d.started) })
+	time.Sleep(d.hold)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.count++
+	d.reason = reason
+	return d.count, nil
+}
+
+func (d *delayedLockLoss) SupervisorLockLoss(context.Context) (redis.LossRecord, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return redis.LossRecord{Count: d.count, Reason: d.reason}, nil
+}
+
+func (d *delayedLockLoss) recorded() (int, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.count, d.reason
+}
+
+// TestRunWaitsForTheLossRecordBeforeReturning pins the join the async write depends on. The fence
+// starts the record and returns so the workers stop at once, which means nothing but Run's wait keeps
+// the write alive past the drain; without it the process exits with the write half-done and the loss
+// leaves no durable trace (docs/adr/0004). The fixture holds the write open long enough that a Run
+// which returned early would be caught with nothing recorded.
+func TestRunWaitsForTheLossRecordBeforeReturning(t *testing.T) {
+	record := &delayedLockLoss{hold: 3 * time.Second, started: make(chan struct{})}
+	running := startService(t, func(service *Service) {
+		service.losses = record
+		service.renewLock = func(context.Context, string, time.Duration) (bool, error) {
+			return false, errors.New("redis is unreachable")
+		}
+		service.renewInterval = 20 * time.Millisecond
+		service.fenceAfter = 3 * time.Second
+	})
+
+	// The fence has fired and the write is under way; from here the write is the slow part.
+	select {
+	case <-record.started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fence never started the loss record write")
+	}
+
+	runErr := running.waitRun(t, 30*time.Second)
+	if !errors.Is(runErr, ErrLockLost) {
+		t.Fatalf("Run returned %v, want ErrLockLost", runErr)
+	}
+
+	if count, reason := record.recorded(); count != 1 || reason == "" {
+		t.Fatalf("Run returned with %d recorded losses (reason %q), want the write joined before the return", count, reason)
+	}
+	// And the process's last report carries it, which is what the next instance will read anyway.
+	if published := running.service.Report().Lock; published.LossCount != 1 || published.LastLossAt == 0 {
+		t.Errorf("lock = %+v, want the recorded loss published before the exit", published)
+	}
+}
+
 // stubFailer stands in for the application adapter on the retry path, so the service's own
 // decision — ask the adapter, log what happened, pass the application's answer through — can
 // be read without a Laravel application.
@@ -1628,28 +2259,33 @@ func TestReprobeCapabilitiesPublishesTheAnswerItReadNow(t *testing.T) {
 		auditor: audit.New(slog.New(slog.NewJSONHandler(records, nil))),
 	}
 
-	// The repair: one call, no interval waited, and the descriptor is readable again.
-	caps, err := service.ReprobeCapabilities(context.Background())
-	if err != nil || !caps.Supported() || caps.Package != "gohorizon/laravel" {
-		t.Fatalf("answer = %+v, %v; want the repaired answer", caps, err)
+	// The repair: one call, no interval waited, and the descriptor is readable again. The read
+	// carries the answer and the date it was taken, because a caller reading it is reading one
+	// snapshot rather than asking twice.
+	read := service.ReprobeCapabilities(context.Background())
+	if read.Err != nil || !read.Capabilities.Supported() || read.Capabilities.Package != "gohorizon/laravel" {
+		t.Fatalf("answer = %+v; want the repaired answer", read)
+	}
+	if read.LastReadAt == 0 {
+		t.Error("last_read_at = 0, want the instant this read answered")
 	}
 	if published, publishedErr := service.Capabilities(); publishedErr != nil || !published.Supported() {
 		t.Errorf("published = %+v, %v; want the answer the read produced", published, publishedErr)
 	}
-	if since := service.CapabilityReadOnlySince(); since != 0 {
+	if since := service.CapabilityRead().ReadOnlySince; since != 0 {
 		t.Errorf("read_only_since = %d, want it cleared by the repair", since)
 	}
 
 	// A forced read that fails is published at once, where a scheduled one would have kept the
 	// last answer: the caller asked what the deployment is now.
-	caps, err = service.ReprobeCapabilities(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "artisan") {
-		t.Fatalf("answer = %+v, %v; want the read's own failure", caps, err)
+	read = service.ReprobeCapabilities(context.Background())
+	if read.Err == nil || !strings.Contains(read.Err.Error(), "artisan") {
+		t.Fatalf("answer = %+v; want the read's own failure", read)
 	}
 	if published, publishedErr := service.Capabilities(); publishedErr == nil || published.Supported() {
 		t.Errorf("published = %+v, %v; want the forced read's failure", published, publishedErr)
 	}
-	if service.CapabilityReadOnlySince() == 0 {
+	if service.CapabilityRead().ReadOnlySince == 0 {
 		t.Error("read_only_since = 0, want the instant the forced read found the deployment unreadable")
 	}
 
@@ -1665,5 +2301,538 @@ func TestReprobeCapabilitiesPublishesTheAnswerItReadNow(t *testing.T) {
 	}
 	if !strings.Contains(lines[1].Detail, "read-only") {
 		t.Errorf("second detail = %q, want the forced read's failure", lines[1].Detail)
+	}
+}
+
+// fixtureJobsStream is the job transport without Redis: one queued batch, then blocking reads
+// that end with the context, and every acknowledgement recorded.
+type fixtureJobsStream struct {
+	mu      sync.Mutex
+	batches [][]redis.StreamMessage
+	acks    []string
+	// handled and discarded are the records, per pipeline, that outlive a runner.
+	handled   map[string]int
+	discarded map[string]int
+}
+
+func (f *fixtureJobsStream) EnsureJobsGroup(context.Context, string, string) error { return nil }
+
+func (f *fixtureJobsStream) ReadJobsGroup(ctx context.Context, _, _, _, id string, count int64, block time.Duration) ([]redis.StreamMessage, error) {
+	f.mu.Lock()
+	if id == "0" || len(f.batches) == 0 {
+		f.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(block):
+			return nil, nil
+		}
+	}
+	batch := f.batches[0]
+	f.batches = f.batches[1:]
+	f.mu.Unlock()
+
+	if int64(len(batch)) > count {
+		batch = batch[:count]
+	}
+	return batch, nil
+}
+
+func (f *fixtureJobsStream) ClaimJobsGroup(context.Context, string, string, string, time.Duration, int64) ([]redis.StreamMessage, error) {
+	return nil, nil
+}
+
+func (f *fixtureJobsStream) AckJobs(_ context.Context, pipeline, _ string, ids ...string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.handled == nil {
+		f.handled = make(map[string]int)
+	}
+	f.acks = append(f.acks, ids...)
+	f.handled[pipeline] += len(ids)
+	return f.handled[pipeline], nil
+}
+
+func (f *fixtureJobsStream) HandledJobs(_ context.Context, pipeline string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.handled[pipeline], nil
+}
+
+func (f *fixtureJobsStream) DiscardedJobs(_ context.Context, pipeline string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.discarded[pipeline], nil
+}
+
+func (f *fixtureJobsStream) DiscardJobs(_ context.Context, pipeline, _, id string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.discarded == nil {
+		f.discarded = make(map[string]int)
+	}
+	f.acks = append(f.acks, id)
+	f.discarded[pipeline]++
+	return f.discarded[pipeline], nil
+}
+
+// DeadLetteredJobs answers that no entry has been dead-lettered.
+func (f *fixtureJobsStream) DeadLetteredJobs(context.Context, string) (int, error) {
+	return 0, nil
+}
+
+// blockingBacklogStream answers the dead-letter backlog only when its context ends, as a Redis that
+// has stopped answering does; every other read is the fixture's.
+type blockingBacklogStream struct{ *fixtureJobsStream }
+
+func (blockingBacklogStream) DeadLetterBacklog(ctx context.Context, _ string) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// DeadLetterBacklog answers that the dead-letter stream is empty.
+func (f *fixtureJobsStream) DeadLetterBacklog(context.Context, string) (int, error) {
+	return 0, nil
+}
+
+// DeadLetterJob answers that no entry has used its attempts: the fixture's jobs are delivered
+// once, so a supervisor test never reaches the dead-letter path through this fake.
+func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string) (bool, error) {
+	return false, nil
+}
+
+func (f *fixtureJobsStream) acked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.acks...)
+}
+
+// jobEnvelope is one published job for a configured pipeline.
+func jobEnvelope(t *testing.T, app config.Application, pipeline, handler string) redis.StreamMessage {
+	t.Helper()
+	body, err := json.Marshal(jobsapi.Envelope{
+		ProtocolVersion: jobsapi.Version,
+		JobID:           "01J00000000000000000000aa",
+		Application:     app.ID,
+		Pipeline:        pipeline,
+		Handler:         handler,
+		IdempotencyKey:  "fixture:1",
+		Payload:         json.RawMessage(`{"record_id":"1"}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return redis.StreamMessage{ID: "01J00000000000000000000aa", Fields: map[string]string{"payload": string(body)}}
+}
+
+// TestServicePipelinesRunBesideTheManagers is the wiring: a configured pipeline produces a
+// runner, the service starts it, a published job reaches its handler, and cancelling the
+// service's context stops the pipeline with the acknowledgement already written.
+func TestServicePipelinesRunBesideTheManagers(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	var handled atomic.Int32
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error {
+			handled.Add(1)
+			return nil
+		}),
+	}
+	streams := &fixtureJobsStream{
+		batches: [][]redis.StreamMessage{{jobEnvelope(t, app, "provider-ingestion", "provider.fetch-and-store")}},
+	}
+
+	runners, err := buildRunners(&app, keys, handlers, streams, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	if len(runners) != 1 {
+		t.Fatalf("built %d runners, want one per configured pipeline", len(runners))
+	}
+
+	service := &Service{log: logger, pipelines: runners}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	service.startPipelines(ctx, &wg)
+
+	waitUntil(t, 5*time.Second, func() bool { return handled.Load() == 1 }, "the job to reach its handler")
+
+	cancel()
+	stopped := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pipeline did not stop with the service")
+	}
+	if got := streams.acked(); len(got) != 1 {
+		t.Errorf("acks = %v, want the finished delivery acknowledged", got)
+	}
+}
+
+// TestJobPipelineCountersReachTheReport is the report's half of the job plane: the runner's own
+// counters — the delivery it handled, the one whose handler failed and the one it discarded
+// because a retry cannot fix it — are published per pipeline, so /metrics can label them.
+func TestJobPipelineCountersReachTheReport(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store", "provider.fails"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+		"provider.fails": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error {
+			return errors.New("the handler failed")
+		}),
+	}
+	streams := &fixtureJobsStream{
+		batches: [][]redis.StreamMessage{{
+			jobEnvelope(t, app, "provider-ingestion", "provider.fetch-and-store"),
+			jobEnvelope(t, app, "provider-ingestion", "provider.fails"),
+			// Not an envelope at all: a redelivery would fail the same way, so a discard.
+			{ID: "01J00000000000000000000bb", Fields: map[string]string{"payload": "not an envelope"}},
+		}},
+	}
+
+	runners, err := buildRunners(&app, keys, handlers, streams, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	service := &Service{log: logger, pipelines: runners}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	service.startPipelines(ctx, &wg)
+
+	waitUntil(t, 5*time.Second, func() bool {
+		stats := runners[0].Stats()
+		return stats.Handled == 1 && stats.Failed == 1 && stats.Discarded == 1
+	}, "the three deliveries to be handled, failed and discarded")
+	cancel()
+	wg.Wait()
+
+	// The windows are the other half of the report: handled and discarded are live totals that
+	// survive a restart, failed is this run's, and the payload says so rather than leaving a reader
+	// to guess it.
+	// The fixture never exhausts an entry, so its dead-letter count is a lifetime zero: the counter
+	// is reported, and it reads zero rather than being left out of the row.
+	want := health.JobPipeline{
+		Pipeline:     "provider-ingestion",
+		Handled:      health.Lifetime(1),
+		Failed:       health.SinceStart(1),
+		Discarded:    health.Lifetime(1),
+		DeadLettered: health.Lifetime(0),
+	}
+	got := jobPipelines(runners)
+	if len(got) != 1 || got[0].DeadLetterBacklog == nil || *got[0].DeadLetterBacklog != health.Current(0) {
+		t.Fatalf("jobs = %+v, want one row whose dead-letter backlog is read as zero", got)
+	}
+	got[0].DeadLetterBacklog = nil
+	if got[0] != want {
+		t.Errorf("jobs = %+v, want %+v", got[0], want)
+	}
+}
+
+// TestServicePipelinesRefuseAHandlerThisBuildDoesNotImplement is the other half of the same
+// wiring: a pipeline names code, and naming code that is not in this binary is a refusal rather
+// than a runner that reads work it can never execute.
+func TestServicePipelinesRefuseAHandlerThisBuildDoesNotImplement(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{
+		ID:          "production",
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{"provider.fetch-and-store"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+
+	_, err = buildRunners(&app, keys, nil, &fixtureJobsStream{}, "owner-jobs", logger)
+	if err == nil {
+		t.Fatal("buildRunners accepted a pipeline whose handler this build does not implement")
+	}
+	for _, want := range []string{"provider-ingestion", "provider.fetch-and-store", "WithHandlers"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+// TestServiceWithoutPipelinesBuildsNoRunners pins the additive default: an application that
+// configures no pipeline starts no job runtime.
+func TestServiceWithoutPipelinesBuildsNoRunners(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := &config.Application{ID: "production", Environment: "production"}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	runners, err := buildRunners(app, keys, nil, &fixtureJobsStream{}, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	if len(runners) != 0 {
+		t.Errorf("built %d runners for an application with no pipelines", len(runners))
+	}
+}
+
+// TestNewAppliesTheAOFGuardToConfiguredPipelines runs the real startup path against the Redis on
+// this machine: a config with a pipeline either starts, when that server can keep a job, or is
+// refused with the guard's sentence, when it cannot. Either branch is the decision
+// (docs/adr/0015 item 4); the test asserts whichever the server in front of it requires.
+func TestNewAppliesTheAOFGuardToConfiguredPipelines(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	raw := goredis.NewClient(&goredis.Options{Addr: address})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer raw.Close()
+
+	persistenceInfo, err := raw.Info(ctx, "persistence").Result()
+	if err != nil {
+		t.Fatalf("INFO persistence: %v", err)
+	}
+	memoryInfo, err := raw.Info(ctx, "memory").Result()
+	if err != nil {
+		t.Fatalf("INFO memory: %v", err)
+	}
+	persistence := redis.ParsePersistence(persistenceInfo, memoryInfo)
+
+	t.Setenv("GOHORIZON_TEST_CAPABILITIES", capabilitiesPayload("90"))
+	cfg := preflightConfig(t, 60)
+	cfg.Redis.Address = address
+	cfg.Applications[0].ID = "jobsguard" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	cfg.Applications[0].Pipelines = []config.Pipeline{{
+		Name:     "provider-ingestion",
+		Handlers: []string{"fixture.handler"},
+	}}
+	handlers := WithHandlers(map[string]jobsapi.Handler{
+		"fixture.handler": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+	})
+
+	service, err := New(ctx, cfg, logger, handlers)
+	guard := persistence.RequireForJobs()
+	switch {
+	case guard != nil:
+		if err == nil {
+			_ = service.Close()
+			t.Fatalf("New started the jobs runtime on a Redis that cannot keep a job (%v)", guard)
+		}
+		if !strings.Contains(err.Error(), "jobs runtime refuses to start") {
+			t.Errorf("startup error = %q, want the guard's sentence", err)
+		}
+	case err != nil:
+		t.Fatalf("New: %v", err)
+	default:
+		if len(service.pipelines) != 1 {
+			t.Errorf("built %d pipelines, want the configured one", len(service.pipelines))
+		}
+		if err := service.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}
+}
+
+// recordingSink stands in for the application's database: what the shipped handler asks it to
+// write, without a MySQL server on this machine.
+type recordingSink struct {
+	mu      sync.Mutex
+	records []provider.Record
+}
+
+func (s *recordingSink) Store(_ context.Context, record provider.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, record)
+	return nil
+}
+
+func (s *recordingSink) snapshot() []provider.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]provider.Record(nil), s.records...)
+}
+
+// TestConfiguredPipelineRunsItsHandlerEndToEnd is the whole path with nothing faked but the
+// database: a pipeline is configured with the shipped handler, an envelope is published to the
+// real Redis stream, the runner reads it, the handler validates it and hands it to its sink, and
+// the delivery is acknowledged. The AOF guard is the one thing this skips — the Redis on this
+// machine has aof_enabled:0, so the service would refuse to start the same pipeline, which
+// TestNewAppliesTheAOFGuardToConfiguredPipelines covers.
+func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	raw := goredis.NewClient(&goredis.Options{Addr: address})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer raw.Close()
+
+	app := config.Application{
+		ID:          "jobse2e" + strconv.FormatInt(time.Now().UnixNano(), 36),
+		Environment: "production",
+		Pipelines: []config.Pipeline{{
+			Name:     "provider-ingestion",
+			Handlers: []string{provider.HandlerName},
+			Table:    "provider_records",
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs("provider-ingestion")
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	client, err := redis.Open(ctx, redis.Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = raw.Del(cleanup, stream).Err()
+		_ = client.Close()
+	}()
+
+	// Published before the runner starts, so the group is created at 0 and reads it: the same
+	// ordering a producer that got ahead of the service creates.
+	body, err := json.Marshal(jobsapi.Envelope{
+		ProtocolVersion: jobsapi.Version,
+		JobID:           "01J00000000000000000000e2",
+		Application:     app.ID,
+		Pipeline:        "provider-ingestion",
+		Handler:         provider.HandlerName,
+		IdempotencyKey:  "provider-a:record:12345",
+		Payload:         json.RawMessage(`{"source":"provider-a","record_id":"12345","data":{"total":420}}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	if err := raw.XAdd(ctx, &goredis.XAddArgs{
+		Stream: stream,
+		Values: map[string]any{"payload": string(body)},
+	}).Err(); err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+
+	sink := &recordingSink{}
+	runners, err := buildRunners(&app, keys, map[string]jobsapi.Handler{
+		provider.HandlerName: provider.FetchAndStore{Sink: sink},
+	}, client, "e2e-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+
+	service := &Service{log: logger, pipelines: runners}
+	runCtx, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	service.startPipelines(runCtx, &wg)
+	defer func() {
+		stop()
+		stopped := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(15 * time.Second):
+			t.Error("the pipeline did not stop")
+		}
+	}()
+
+	waitUntil(t, 10*time.Second, func() bool { return len(sink.snapshot()) == 1 }, "the handler to store the record")
+	waitUntil(t, 10*time.Second, func() bool {
+		pending, err := raw.XPending(ctx, stream, group).Result()
+		return err == nil && pending.Count == 0
+	}, "the delivery to be acknowledged")
+
+	records := sink.snapshot()
+	if records[0].IdempotencyKey != "provider-a:record:12345" {
+		t.Errorf("idempotency key = %q, want the envelope's", records[0].IdempotencyKey)
+	}
+	if records[0].Source != "provider-a" || records[0].RecordID != "12345" {
+		t.Errorf("record = %+v, want the payload's identifiers", records[0])
+	}
+	if string(records[0].Data) != `{"total":420}` {
+		t.Errorf("data = %s, want it unchanged", records[0].Data)
+	}
+}
+
+// TestJobPipelinesBoundTheBacklogReadsOfAWholeReport: the backlog reads share one deadline, so a
+// report waits for Redis once, not once per pipeline. With four pipelines that never answer, a
+// deadline per pipeline would take four bounds; the report must come back within two.
+func TestJobPipelinesBoundTheBacklogReadsOfAWholeReport(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := config.Application{ID: "production", Environment: "production"}
+	for _, name := range []string{"one", "two", "three", "four"} {
+		app.Pipelines = append(app.Pipelines, config.Pipeline{Name: name, Handlers: []string{"provider.fetch-and-store"}})
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+	}
+	runners, err := buildRunners(&app, keys, handlers, blockingBacklogStream{&fixtureJobsStream{}}, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+
+	started := time.Now()
+	rows := jobPipelines(runners)
+	if elapsed := time.Since(started); elapsed > 2*backlogReadTimeout {
+		t.Errorf("jobPipelines took %v with Redis silent; the reads must share one %v bound", elapsed, backlogReadTimeout)
+	}
+	if len(rows) != len(app.Pipelines) {
+		t.Fatalf("jobPipelines returned %d rows, want %d", len(rows), len(app.Pipelines))
+	}
+	for _, row := range rows {
+		if row.DeadLetterBacklog != nil {
+			t.Errorf("pipeline %q reports a backlog it could not read: %+v", row.Pipeline, *row.DeadLetterBacklog)
+		}
 	}
 }

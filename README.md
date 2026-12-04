@@ -2,7 +2,7 @@
 
 **Universal queue operations and worker orchestration — built in Go.**
 
-GoHorizon is an independent, source-available control plane for observing, supervising, and
+GoHorizon is an independent, open-source control plane for observing, supervising, and
 operating background-job infrastructure. It gives teams one operational view across queues,
 workers, executions, and failures without replacing the applications or message brokers that
 already do the work.
@@ -10,9 +10,6 @@ already do the work.
 **Starting point:** Laravel 13 + Redis.<br>
 **Long-term direction:** a modular platform for multiple brokers and worker runtimes, including
 RabbitMQ and ecosystems beyond Laravel.
-
-[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?logo=github)](https://github.com/sponsors/marktamis)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=000)](https://buymeacoffee.com/marktamis)
 
 > **Project status:** GoHorizon is under active development — milestones 1 and 2 are implemented
 > and milestone 3, production hardening, is in progress. Check
@@ -218,8 +215,10 @@ GOHORIZON_E2E=1 npm test
 
 The fixture is `tests/fixtures/laravel-app`: a Laravel 13 app with the package installed
 by path. Its `composer.lock` is tracked so everyone runs the same dependency set, and
-`vendor/` is ignored, so install it once. The suite
-expects Redis at `127.0.0.1:6379`, works in database 15 and deletes only the keys it
+`vendor/` is ignored, so install it once. Keep `GOHORIZON_REDIS_CONNECTION=default`:
+the fixture has no `redis` Redis connection, and setting it to the queue connection's
+name makes `publish-job.php` fail with `Redis connection [redis] not configured.` The
+suite expects Redis at `127.0.0.1:6379`, works in database 15 and deletes only the keys it
 created. The outage test puts a loopback TCP proxy in front of that Redis and pauses the
 proxy, so it never stops the shared server; the fixture's Laravel workers keep their own
 direct connection, which is what makes the outage GoHorizon's alone:
@@ -252,26 +251,6 @@ These are enforced by tests, not just documented:
 7. **Secure by default.** Authentication, authorization, CSRF protection, secret handling and
    auditability are core product concerns.
 
-## Sponsorship
-
-GoHorizon is an independent source-available project. Sponsorship helps fund the time and
-infrastructure required to make it reliable, useful, and sustainable.
-
-Your support helps with:
-
-- Core GoHorizon development and maintenance.
-- Compatibility testing across supported Laravel, PHP, and Redis versions.
-- Broker adapters, beginning with the planned RabbitMQ integration.
-- Worker-runtime integrations and adapter documentation.
-- Security, reliability, and observability improvements.
-- Documentation, examples, releases, and community support.
-
-- [Sponsor on GitHub](https://github.com/sponsors/marktamis)
-- [Buy Me a Coffee](https://buymeacoffee.com/marktamis)
-
-Sponsorship supports ongoing development of GoHorizon. It does not purchase a commercial SLA,
-guaranteed response times, or guaranteed feature delivery.
-
 ## Contributing
 
 Contributions, issue reports, documentation improvements, and thoughtful feature proposals are
@@ -281,20 +260,11 @@ details in a public issue.
 
 ## License
 
-GoHorizon is **source-available**, free for noncommercial use: it is licensed under the
-[PolyForm Noncommercial License 1.0.0](LICENSE). You may use, change and share it for any
-noncommercial purpose, provided anyone who receives a copy from you also receives the license
-terms and the notice line below.
+GoHorizon is licensed under the [Apache License 2.0](LICENSE). You may use, modify and
+redistribute it, including commercially. Keep the copyright and license notices from
+[NOTICE](NOTICE) when you redistribute it. Third-party components and their licences are listed in
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-**Commercial use requires a license from the maintainer** — for example operating paid services
-with GoHorizon, bundling it in a commercial product, or offering it as part of a paid service.
-Ask on the repository or through the maintainer's GitHub profile to arrange one.
-
-```text
-Required Notice: Copyright 2026 TouchFlows (https://github.com/TouchFlows/gohorizon)
-```
-
-The same line ships in [NOTICE](NOTICE). GoHorizon is not open source in the OSI sense and does
-not claim to be: the source is public so it can be read, audited and adapted, while commercial use is
-reserved to the maintainer. [LICENSE-DECISION.md](LICENSE-DECISION.md)
-records the alternatives that were weighed.
+Separately licensed commercial modules for enterprise management are planned and will not be part
+of this repository. The Community Edition in this repository is complete and does not require a
+commercial licence to run.

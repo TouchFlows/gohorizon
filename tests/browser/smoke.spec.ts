@@ -37,8 +37,9 @@ import { expect, test, type BrowserContext, type Page, type Route } from '@playw
 // What follows is where the work lives, not where it ends.
 //
 // A state that needs the store itself to break is dressed in the browser: a health answer is
-// rewritten on its way through, /api/v1/jobs, /api/v1/failed and /api/v1/metrics are answered
-// on the way through, and the answers the two history screens wait on are held at the socket
+// rewritten on its way through, /api/v1/jobs, /api/v1/failed, /api/v1/metrics and
+// /api/v1/capabilities are answered on the way through, and the answers the two history screens
+// wait on are held at the socket
 // until the line they stand in for has been read. The pills, banners and waiting lines below
 // are read against payloads this file wrote rather than phrases the page carries. The failed
 // screen's waiting line is drawn and not read; its unavailable and failure lines are. All of it goes through
@@ -81,25 +82,26 @@ const extraQueue = 'gohorizon-smoke-extra'
 // to the supervisor, which replaces it with a growing backoff until the streak is a loop.
 const crashy = 'crashy'
 const crashyQueue = 'gohorizon-smoke-crashy'
-// A fourth deployment, of the same fixture, whose PHP refuses the capabilities command: the
-// one case that reads an operator's dashboard beside a descriptor the application could not
-// answer. Its supervisor serves a queue nothing is dispatched to, so it cannot take work from
-// the service above.
+// A deployment of the same fixture whose PHP refuses the capabilities command: the one case
+// that reads an operator's dashboard beside a descriptor the application could not answer. Its
+// supervisor serves a queue nothing is dispatched to, so it cannot take work from the service
+// above.
 const nocapsApplication = 'gohorizon-smoke-nocaps'
 const nocapsQueue = 'gohorizon-smoke-nocaps'
 // What the wrapper PHP writes to stderr for the capabilities command. The service publishes it
 // as the descriptor's `error`, and both screens must repeat it rather than invent a reason.
 const nocapsReason = 'the gohorizon/laravel package is not installed in this deployment'
-// A third deployment, refusing the same way: the one a case repairs from the browser. A repair
-// is one-way, so the read-only state the administrator's case starts from cannot be the state
-// the case that repairs the second deployment leaves behind.
+// A second refusing deployment: the one a case repairs from the workers screen.
 const adminApplication = 'gohorizon-smoke-admin'
 const adminQueue = 'gohorizon-smoke-admin'
-// A fourth refusing deployment, which nothing repairs: the one whose answer to the administrator's
-// read is that it is still read-only. `admin` cannot be it, because the case that presses the
-// control there repairs it in place, and a repair is one-way.
+// A third refusing deployment, which no case repairs: the one whose answer to the administrator's
+// read is that it is still read-only.
 const stuckApplication = 'gohorizon-smoke-stuck'
 const stuckQueue = 'gohorizon-smoke-stuck'
+// A fourth refusing deployment, repaired from the failed screen. A repair is one-way, so every
+// case that repairs needs a deployment of its own to leave read-only for the next.
+const failedApplication = 'gohorizon-smoke-failed'
+const failedQueue = 'gohorizon-smoke-failed'
 const pollMs = 30_000
 
 // The operator the smoke signs in as. The password is hashed by the binary itself before the
@@ -176,6 +178,11 @@ let nocapsWrapper = ''
 let adminBase = ''
 let adminService: ChildProcess | undefined
 let adminWrapper = ''
+// The deployment the failed screen's case repairs through its own re-read control. Its wrapper is
+// kept so the case can rewrite the executable the running deployment already invokes.
+let failedBase = ''
+let failedService: ChildProcess | undefined
+let failedWrapper = ''
 // The deployment nobody repairs: its address and the process serving it. Its user holds the
 // administrator role, so the control is drawn beside an answer that will not change.
 let stuckBase = ''
@@ -352,6 +359,40 @@ test.describe('the dashboard against the real binary', () => {
       return response.status === 401
     })
 
+    const failedPort = await freePort()
+    failedBase = `http://127.0.0.1:${failedPort}`
+    failedWrapper = path.join(dir, 'php-failed')
+    fs.writeFileSync(failedWrapper, refusingWrapper(php), { mode: 0o755 })
+    const failedConfig = path.join(dir, 'gohorizon-failed.yaml')
+    fs.writeFileSync(
+      failedConfig,
+      refusingConfigYAML(failedPort, dir, failedWrapper, passwordHash, {
+        application: failedApplication,
+        queue: failedQueue,
+        name: 'GoHorizon smoke fixture read-only for the failed screen',
+        store: 'failed.db',
+        users: [{ name: smokeUser, role: administratorRole }],
+      }),
+    )
+
+    const failedLog = fs.openSync(path.join(dir, 'gohorizon-failed.log'), 'a')
+    failedService = spawn(binary, ['run', '-config', failedConfig], {
+      cwd: root,
+      detached: true,
+      stdio: ['ignore', failedLog, failedLog],
+      env: { ...process.env, ...fixtureEnv, GOHORIZON_SMOKE_SESSION_KEY: sessionKey },
+    })
+    fs.closeSync(failedLog)
+
+    // Listening is the 401 its session gate answers with; the case signs in there and repairs it
+    // from the page it is looking at.
+    await waitFor("listen on the failed screen's deployment", async () => {
+      const response = await fetch(`${failedBase}/api/v1/health`, {
+        signal: AbortSignal.timeout(3_000),
+      })
+      return response.status === 401
+    })
+
     // The deployment nobody repairs: the same refusal, served to an administrator. Its executable
     // is never rewritten, so what the launch read published is what every re-read of it finds, and
     // the control's answer is the still-read-only one rather than a repair.
@@ -395,6 +436,7 @@ test.describe('the dashboard against the real binary', () => {
       return
     }
     stopService(adminService)
+    stopService(failedService)
     stopService(stuckService)
     stopService(nocapsService)
     stopService(service)
@@ -837,21 +879,25 @@ test.describe('the dashboard against the real binary', () => {
 
   test('the jobs and metrics screens say when their history cannot be read', async ({ page }) => {
     // Both screens read their own endpoint, so one knob decides what each of them is told: 503
-    // is the answer for a service started without its metrics database, any other failure is
-    // the one that names the status. Neither needs the store to break, which is why both
-    // lines are read here rather than only in the models that word them.
+    // is the answer for a service that will not serve the read — no metrics database, or an
+    // application whose answer withholds it — and any other failure is the one that names the
+    // status. Neither needs the store to break, which is why both lines are read here rather
+    // than only in the models that word them. The 503 carries the service's sentence, which is
+    // the half a screen could quietly drop.
+    const refusal = 'the application reports no telemetry stream, so there are no events to show'
     const history = await dress(page, '**/api/v1/jobs*', '**/api/v1/metrics*')
-    history.answer({ kind: 'status', status: 503 })
+    history.answer({ kind: 'status', status: 503, reason: refusal })
 
     const jobUnavailable = page.getByText('Job history is unavailable:')
     const jobFailure = page.getByText('Could not read job history: /api/v1/jobs returned 500')
     const historyUnavailable = page.getByText('History is unavailable:')
     const historyFailure = page.getByText('Could not read history: /api/v1/metrics returned 500')
 
-    // A 503 is not an error: the screen says the service was started without the database the
-    // history lives in and keeps working around it, without claiming a failed read.
+    // A 503 is not an error: the screen repeats the service's reason and keeps working around
+    // it, without claiming a failed read.
     await page.goto(`${base}/#/jobs`)
     await expect(jobUnavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(jobFailure).toHaveCount(0)
 
     // Any other status is a failure, and the line carries the status the page was answered
@@ -869,9 +915,10 @@ test.describe('the dashboard against the real binary', () => {
     await expect(historyFailure).toBeVisible()
     await expect(historyUnavailable).toHaveCount(0)
 
-    history.answer({ kind: 'status', status: 503 })
+    history.answer({ kind: 'status', status: 503, reason: refusal })
     await page.getByRole('button', { name: 'hourly', exact: true }).click()
     await expect(historyUnavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(historyFailure).toHaveCount(0)
 
     // A read that answers again clears the line rather than leaving it behind, and the jobs
@@ -1277,6 +1324,78 @@ test.describe('the dashboard against the real binary', () => {
     }
   })
 
+  test('the queues and metrics screens draw what the descriptor reported', async ({ page }) => {
+    // The reasons these two screens are withheld name a schema and a missing event, and the card
+    // is the only place their numbers are shown. Pinned here: one term per fact in the order the
+    // card reads, the shape of each value, and that the second screen draws the same document.
+    await page.goto(`${base}/#/queues`)
+    await expect(page.getByRole('heading', { name: 'Queues', exact: true })).toBeVisible()
+
+    const card = page.getByRole('region', { name: 'Descriptor' })
+    await expect(card.getByRole('term')).toHaveText([
+      'PHP',
+      'Laravel',
+      'Events',
+      'Payloads read',
+      'Payloads emitted',
+    ])
+
+    // The values are the fixture's own answer, so only their shape is asserted: a pinned version
+    // would fail on the next composer update. The events are the shortened names the card draws.
+    const facts = await card.getByRole('definition').allInnerTexts()
+    expect(facts).toHaveLength(5)
+    const version = /^\d+\.\d+/
+    const payloads = /^inspect \d+, failed jobs \d+$/
+    expect(facts[0]).toMatch(version)
+    expect(facts[1]).toMatch(version)
+    expect(facts[2]).toContain('JobProcessed')
+    expect(facts[3]).toMatch(payloads)
+    expect(facts[4]).toMatch(payloads)
+
+    await page.goto(`${base}/#/metrics`)
+    await expect(page.getByRole('heading', { name: 'Metrics', exact: true })).toBeVisible()
+    await expect(card.getByRole('definition')).toHaveText(facts)
+  })
+
+  test('a descriptor whose payload schemas disagree says so in the card', async ({ page }) => {
+    // The fixture emits what this service reads, so a disagreement is a state only the answer can
+    // reach: the capabilities read is dressed with the application emitting the next schema of
+    // each payload, and the card is read for the badge and the sentence that names both sides.
+    const descriptor = (await getJSON(`${base}/api/v1/capabilities`)) as Descriptor
+    const reads = descriptor.payload_schemas
+    if (reads === undefined) {
+      throw new Error('the descriptor does not publish the payload schemas this service reads')
+    }
+    const emits = { inspect: reads.inspect + 1, failed_jobs: reads.failed_jobs + 2 }
+
+    const capabilities = await dress(page, '**/api/v1/capabilities')
+    capabilities.answer({
+      kind: 'descriptor',
+      edit: (body) => ({ ...body, application_payload_schemas: emits }),
+    })
+
+    await page.goto(`${base}/#/workers`)
+    await expect(page.getByRole('heading', { name: 'Workers', exact: true })).toBeVisible()
+
+    const card = page.getByRole('region', { name: 'Descriptor' })
+    const facts = card.getByRole('definition')
+    // The side this service reads is drawn as published; the emitted side carries the application's
+    // own numbers and the badge that says they are not the same.
+    await expect(facts.nth(3)).toHaveText(`inspect ${reads.inspect}, failed jobs ${reads.failed_jobs}`)
+    await expect(facts.nth(4)).toContainText(
+      `inspect ${emits.inspect}, failed jobs ${emits.failed_jobs}`,
+    )
+    await expect(facts.nth(4).getByText('mismatch', { exact: true })).toBeVisible()
+
+    // One clause per payload, each naming both sides. The notice is a status so a screen reader
+    // hears it when the dressed read lands rather than on the next visit.
+    await expect(card.getByRole('status')).toHaveText(
+      `Payload schema mismatch: inspect: this service reads ${reads.inspect}, the application emits ` +
+        `${emits.inspect}; failed jobs: this service reads ${reads.failed_jobs}, the application ` +
+        `emits ${emits.failed_jobs}.`,
+    )
+  })
+
   test('a job row opens the detail its payload describes', async ({ page }) => {
     const payload = await readJobs(page, `${base}/#/jobs`)
     const job = payload.jobs.find((candidate) => candidate.class === 'App\\Jobs\\RecordMarker')
@@ -1381,16 +1500,20 @@ test.describe('the dashboard against the real binary', () => {
 
   test('the failed screen says when the application cannot list its store', async ({ page }) => {
     // Unlike history, this read can fail on the application rather than on the metrics
-    // database: a 503 means the store could not be listed, any other status is the failure the
-    // page was answered with. Neither is an empty store, so neither may draw the empty line.
+    // database: a 503 means the service would not serve the list — the store could not be
+    // listed, or the application's answer withholds it — and any other status is the failure the
+    // page was answered with. The 503 carries the service's sentence, which is the half a screen
+    // could quietly replace with a guess about the failed store.
+    const refusal = 'the application\'s failed-list command emits schema 2; this GoHorizon reads schema 1'
     const failed = await dress(page, '**/api/v1/failed*')
-    failed.answer({ kind: 'status', status: 503 })
+    failed.answer({ kind: 'status', status: 503, reason: refusal })
 
     const unavailable = page.getByText('Failed jobs are unavailable:')
     const failure = page.getByText('Could not read failed jobs: /api/v1/failed returned 500')
 
     await page.goto(`${base}/#/failed`)
     await expect(unavailable).toBeVisible()
+    await expect(page.getByText(refusal)).toBeVisible()
     await expect(failure).toHaveCount(0)
     await expect(page.getByText('No failed jobs are stored by the application.')).toHaveCount(0)
 
@@ -1401,6 +1524,7 @@ test.describe('the dashboard against the real binary', () => {
     await page.getByRole('link', { name: 'Failed', exact: true }).click()
     await expect(failure).toBeVisible()
     await expect(unavailable).toHaveCount(0)
+    await expect(page.getByText(refusal)).toHaveCount(0)
 
     // A read that answers again clears the line and draws the records it can now see.
     failed.answer({ kind: 'through' })
@@ -1886,6 +2010,27 @@ test.describe('the dashboard against the real binary', () => {
     await expect(page.getByText(reason)).toBeVisible()
   })
 
+  test('an unreadable descriptor draws no card and leaves the reason in its place', async ({ page }) => {
+    // The second deployment is the one whose probe refuses, so its descriptor is the unreadable
+    // answer itself rather than a dressed one: what this service publishes is available false
+    // with the probe's reason. The card draws only from a readable descriptor, and the line that
+    // is still drawn in its place is what keeps its absence from reading as lost facts.
+    await page.goto(`${nocapsBase}/#/workers`)
+    await expect(page.getByRole('heading', { name: 'Workers', exact: true })).toBeVisible()
+
+    const described = await page.request.get(`${nocapsBase}/api/v1/capabilities`)
+    expect(described.status()).toBe(200)
+    const { available, error } = (await described.json()) as { available: boolean; error?: string }
+    expect(available).toBe(false)
+    expect(error).toContain(nocapsReason)
+
+    // No card and no terms: the branch returns null before a row is rendered, because the banner
+    // is already carrying the whole story.
+    await expect(page.getByRole('region', { name: 'Descriptor' })).toHaveCount(0)
+    await expect(page.getByRole('term')).toHaveCount(0)
+    await expect(page.getByText(readOnlyBanner(error ?? ''))).toBeVisible()
+  })
+
   test('a repaired deployment gets its controls back without a restart', async ({ page }) => {
     // An operator repairs a deployment by installing the package. Nothing else changes: the
     // service keeps running with the configuration it started with, and the page is never
@@ -2091,6 +2236,76 @@ test.describe('the dashboard against the real binary', () => {
     await expect(page.getByRole('status')).toHaveText(/^Readable: schema \d+/)
   })
 
+  test('a failed screen re-reads a repaired deployment and keeps its two controls', async ({
+    page,
+    context,
+  }) => {
+    // The failed screen carries the same control the workers screen does, and the same promise:
+    // the repair is confirmed by the request the administrator makes, not by the next poll, and
+    // what the read found stays on screen once the banner it was drawn beside is gone.
+    if (php === null) {
+      throw new Error('php is not on PATH')
+    }
+    test.setTimeout(120_000)
+
+    await signInAs(page, context, failedBase, smokeUser)
+    await page.goto(`${failedBase}/#/failed`)
+    await expect(page.getByRole('heading', { name: 'Failed jobs', exact: true })).toBeVisible()
+
+    // The reason is the deployment's own, read from the deployment this screen is showing, so
+    // the assertion that it leaves is about the sentence that arrived.
+    const described = await page.request.get(`${failedBase}/api/v1/capabilities`)
+    expect(described.status()).toBe(200)
+    const { available, error } = (await described.json()) as { available: boolean; error?: string }
+    expect(available).toBe(false)
+    const reason = readOnlyBanner(error ?? '')
+
+    // A record for the two controls to be missing from. The failed store belongs to the fixture,
+    // not to this deployment, so a fresh attempt is dispatched where every other case dispatches
+    // it rather than depending on what an earlier case left behind.
+    dispatch(php, 'fail')
+    const record = page.getByRole('cell', { name: 'App\\Jobs\\AlwaysFails', exact: true })
+    await expect(record.first()).toBeVisible({ timeout: 20_000 })
+    await page
+      .getByRole('row')
+      .filter({ has: record })
+      .first()
+      .getByRole('button', { name: 'details' })
+      .click()
+
+    // The panel still describes the record; the two actions it would carry are gone, and the
+    // reason the screen gives is the deployment's own sentence.
+    const detail = page.getByRole('region', { name: 'Failed job detail', exact: true })
+    await expect(detail).toBeVisible()
+    await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(detail.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0)
+    await expect(page.getByText(reason)).toBeVisible({ timeout: 20_000 })
+
+    const reread = page.getByRole('button', { name: 'Re-read now', exact: true })
+    await expect(reread).toBeEnabled()
+
+    // The repair, in place: the executable the running deployment already invokes starts
+    // answering the probe, which is what installing the package does.
+    fs.writeFileSync(failedWrapper, repairedWrapper(php), { mode: 0o755 })
+
+    await reread.click()
+
+    // The two controls return from the descriptor this read published, in the panel that was
+    // open when it was pressed, and the banner they were missing from is gone. Enabled rather
+    // than merely drawn, because a disabled and an offered control look alike in a visible
+    // check, and it is the press that the repair is supposed to make possible.
+    await expect(detail.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled({
+      timeout: 30_000,
+    })
+    await expect(detail.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled()
+    await expect(page.getByText(reason)).toHaveCount(0)
+    await expect(reread).toHaveCount(0)
+
+    // What the read found outlives the banner it was drawn beside: it is the confirmation the
+    // administrator clicked for (docs/adr/0014).
+    await expect(page.getByRole('status')).toHaveText(/^Readable: schema \d+/)
+  })
+
   test('a deep link outside the navigation loads the shell instead of a 404', async ({ page }) => {
     const response = await page.goto(`${base}/queues/anything`)
 
@@ -2207,10 +2422,11 @@ applications:
 // refusingConfigYAML is a deployment whose PHP refuses the capabilities command: the fixture and
 // Redis database of this smoke, under application and queue names of its own, one idle worker on
 // a queue nothing is dispatched to so it cannot take the work the cases above dispatch, and a
-// store file of its own. Three of them are configured, because a repair is one-way: `nocaps` is
+// store file of its own. Four of them are configured, because a repair is one-way: `nocaps` is
 // repaired on disk and read back by the service's own re-read, `admin` is repaired by the
-// administrator who presses the control, and `stuck` is repaired by nobody — it is where the
-// administrator's read finds a deployment that is still read-only.
+// administrator who presses the control on the workers screen, `failed` is repaired the same way
+// on the failed screen, and `stuck` is repaired by nobody — it is where the administrator's read
+// finds a deployment that is still read-only.
 // refusingWrapper is a PHP executable that refuses only `gohorizon:capabilities`, with the
 // reason the service is expected to publish; every other command reaches the fixture's own
 // interpreter.
@@ -2458,6 +2674,18 @@ interface WorkerReport {
   crash_looping: boolean
 }
 
+// Descriptor is the part of the capabilities document the card is read against, in the shape the
+// API sends it; every other field travels through an edited answer untouched.
+interface Descriptor {
+  payload_schemas?: PayloadSchemas
+  application_payload_schemas?: PayloadSchemas
+}
+
+interface PayloadSchemas {
+  inspect: number
+  failed_jobs: number
+}
+
 // JobsPayload is a page of job history as the API sends it: the page turns it into rows and
 // a detail pane, and so does this file.
 interface JobsPayload {
@@ -2574,6 +2802,10 @@ async function readHistory(page: Page, url: string, queueName: string): Promise<
 //   report  — the service's own report with these edits, so only what the case names differs on
 //             screen. A degraded lock answers 503 with its report still in the body, so that
 //             status is the answer's, not the body's.
+//   descriptor — the service's own capabilities document with these edits, for a disagreement
+//             the healthy fixture never produces because it emits what it reads.
+//   descriptor — the service's own capabilities document with these edits, for a disagreement
+//             the healthy fixture never produces because it emits what it reads.
 // until holds any of them at the socket, because some states only last while a read is in
 // flight. A held request must be released while the page that asked for it is still mounted:
 // leaving a screen aborts its read. While a request is parked the helper says so, which is how
@@ -2581,8 +2813,11 @@ async function readHistory(page: Page, url: string, queueName: string): Promise<
 type Gate = { until?: Promise<void> }
 type Answer =
   | (Gate & { kind: 'through' })
-  | (Gate & { kind: 'status'; status: number })
+  // reason is the service's own sentence, which a screen that reports a refusal has to repeat.
+  | (Gate & { kind: 'status'; status: number; reason?: string })
   | (Gate & { kind: 'report'; edit: (report: HealthReport) => HealthReport; status?: number })
+  | (Gate & { kind: 'descriptor'; edit: (descriptor: Descriptor) => Descriptor })
+  | (Gate & { kind: 'descriptor'; edit: (descriptor: Descriptor) => Descriptor })
 
 // dress answers every endpoint it is given from one knob, so a case reads as the answers it
 // turns through rather than as route plumbing, and a state that lasts until the case says it
@@ -2615,18 +2850,25 @@ async function dress(page: Page, ...endpoints: string[]) {
         await route.fulfill({
           status: answering.status,
           contentType: 'application/json',
-          body: '{}',
+          body: answering.reason === undefined ? '{}' : JSON.stringify({ error: answering.reason }),
         })
         return
       }
-      // The service's own report, so nothing but what the case edits changes on screen.
-      const response = await route.fetch()
-      const report = (await response.json()) as HealthReport
-      await route.fulfill({
-        status: answering.status ?? 200,
-        contentType: 'application/json',
-        body: JSON.stringify(answering.edit(report)),
-      })
+      // The service's own answer, edited as the case asked, so nothing but what it edits changes
+      // on screen.
+      const edited = async <T>(edit: (body: T) => T, status = 200) => {
+        const response = await route.fetch()
+        await route.fulfill({
+          status,
+          contentType: 'application/json',
+          body: JSON.stringify(edit((await response.json()) as T)),
+        })
+      }
+      if (answering.kind === 'report') {
+        await edited(answering.edit, answering.status)
+        return
+      }
+      await edited(answering.edit)
     })
   }
   return {

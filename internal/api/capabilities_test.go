@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
@@ -62,8 +66,14 @@ type capabilitiesAnswer struct {
 	} `json:"connections"`
 	Operations       map[string]bool   `json:"operations"`
 	OperationReasons map[string]string `json:"operation_reasons"`
+	// OperationConsequences is what an offered operation will do beyond its name.
+	OperationConsequences map[string]string `json:"operation_consequences"`
 	// ReadOnlySince is when the deployment went read-only, 0 while it is readable.
 	ReadOnlySince int64 `json:"read_only_since"`
+	// LastReadAt is when the loop last got an answer, 0 before the first one.
+	LastReadAt int64 `json:"last_read_at"`
+	// Contradiction is what the answer contradicts in the launch configuration, "" when nothing.
+	Contradiction string `json:"contradiction"`
 	// ApplicationPayloadSchemas is what the application says its own commands emit.
 	ApplicationPayloadSchemas *struct {
 		Inspect    int `json:"inspect"`
@@ -146,6 +156,82 @@ func TestCapabilitiesPublishesWhenTheDeploymentWentReadOnly(t *testing.T) {
 	readable := readCapabilities(t, &stubProvider{caps: descriptor()})
 	if readable.ReadOnlySince != 0 {
 		t.Errorf("read_only_since = %d, want 0 for a readable deployment", readable.ReadOnlySince)
+	}
+}
+
+// TestCapabilitiesClipsTheReasonItRepublishes is the document's side of the same bound: the
+// reason a read failed is forwarded to every screen and to a refused action, so a noisy failure
+// is cut rather than reprinted whole, and the operations withheld for it carry that same clipped
+// sentence instead of a second, longer copy (docs/adr/0014).
+func TestCapabilitiesClipsTheReasonItRepublishes(t *testing.T) {
+	noisy := "gohorizon/laravel adapter is unavailable: exit status 1: " +
+		strings.Repeat("PHP Fatal error: something went wrong in the application. ", 40) +
+		"the end of the trace"
+	answer := readCapabilities(t, &stubProvider{capsErr: errors.New(noisy)})
+
+	if answer.Available {
+		t.Fatal("available = true for a read that failed")
+	}
+	if !strings.HasSuffix(answer.Error, "…") {
+		t.Errorf("error = %q, want a reason that reads as clipped", answer.Error)
+	}
+	if len(answer.Error) >= len(noisy) {
+		t.Errorf("error is %d bytes for a %d-byte failure, want it clipped", len(answer.Error), len(noisy))
+	}
+	if strings.Contains(answer.Error, "the end of the trace") {
+		t.Errorf("error = %q, want the tail of a long failure left out", answer.Error)
+	}
+	if len(answer.OperationReasons) == 0 {
+		t.Fatal("no operation reasons, want every withheld operation to say why")
+	}
+	for operation, reason := range answer.OperationReasons {
+		if reason != answer.Error {
+			t.Errorf("operation_reasons[%q] = %q, want the clipped reason the document publishes", operation, reason)
+		}
+	}
+}
+
+// TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection is the descriptor carrying the two
+// facts health already publishes: when the loop last got an answer, and what that answer
+// contradicts in the running configuration. The dashboard gates its controls on this document,
+// so a screen that only follows it can say that the answer is stale or that the pool is running a
+// configuration the launch would have refused — without a second poll, and without reading two
+// different sentences about one deployment (docs/adr/0014).
+func TestCapabilitiesDatesTheAnswerAndRepeatsTheLaunchsObjection(t *testing.T) {
+	const contradiction = "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
+	answer := readCapabilities(t, &stubProvider{
+		caps:          descriptor(),
+		lastReadAt:    1763600100,
+		contradiction: contradiction,
+	})
+
+	if answer.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the instant the loop answered", answer.LastReadAt)
+	}
+	// The sentence is the one health and a refused launch print, not a second wording.
+	if answer.Contradiction != contradiction {
+		t.Errorf("contradiction = %q, want %q", answer.Contradiction, contradiction)
+	}
+
+	// A read-only deployment still dates the read: the age of the last answer is how a client
+	// tells a loop that is trying from one that stopped, whatever the answer was worth.
+	readOnly := readCapabilities(t, &stubProvider{
+		capsErr:       errors.New("the package is not installed"),
+		lastReadAt:    1763600100,
+		readOnlySince: 1763600200,
+	})
+	if readOnly.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the last answer's instant beside the read-only state", readOnly.LastReadAt)
+	}
+
+	// A deployment whose loop has never answered publishes neither a zero instant nor an empty
+	// sentence: a client reads the fields' absence as "never read", not as "read in 1970"
+	// (docs/adr/0014).
+	never := get(t, &stubProvider{caps: descriptor()}, "/api/v1/capabilities")
+	for _, field := range []string{"\"last_read_at\"", "\"contradiction\""} {
+		if bytes.Contains(never.Body.Bytes(), []byte(field)) {
+			t.Errorf("the answer has a %s it never measured: %s", field, never.Body)
+		}
 	}
 }
 
@@ -318,6 +404,80 @@ func TestUnreadableCapabilitiesRefuseTheActionsTheDashboardDrops(t *testing.T) {
 // application with no telemetry stream and a connection that runs jobs inline withholds exactly
 // those two and says why. Everything else stays offered, because withholding one screen must
 // not present a readable deployment as read-only (docs/adr/0014).
+// TestReadsFollowTheFactThatWithholdsThem is the read half of the capability gate. The descriptor
+// already withholds an operation when the application reports no telemetry stream or a payload
+// this service does not read; the read routes answer with that same reason instead of running a
+// read the deployment cannot fill, so a monitor or script that never asks the descriptor is told
+// why rather than handed an empty page (docs/adr/0014).
+//
+// An unreadable descriptor is not one of those facts: it says nothing about the other commands,
+// which may still answer, so the reads are still served — a deployment missing only its
+// capabilities command keeps its history and its failed list (docs/adr/0014).
+func TestReadsFollowTheFactThatWithholdsThem(t *testing.T) {
+	noStream := descriptor()
+	noStream.Telemetry.Stream = ""
+
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"the history", "/api/v1/metrics?queue=default"},
+		{"the job list", "/api/v1/jobs"},
+		{"one job", "/api/v1/jobs/u-e2"},
+	} {
+		provider := &stubProvider{caps: noStream}
+		recorder := get(t, provider, tc.target)
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status = %d, want 503 (body %s)", tc.name, recorder.Code, recorder.Body)
+		}
+		if body := recorder.Body.String(); !strings.Contains(body, "no telemetry stream") {
+			t.Errorf("%s: body = %s, want the reason the descriptor publishes", tc.name, body)
+		}
+		// Refused before it runs: nothing was asked of the store, which is the difference between
+		// a refusal and a read that happened to find nothing.
+		if provider.queue != "" || provider.jobQuery.Limit != 0 || provider.jobID != "" {
+			t.Errorf("%s: the read ran past the refusal (queue %q, query %+v, id %q)",
+				tc.name, provider.queue, provider.jobQuery, provider.jobID)
+		}
+	}
+
+	// The failed list has its own fact, and it withholds only that screen: the history beside it
+	// is still served, because one unreadable payload is not a deployment that cannot describe
+	// itself.
+	ahead := descriptor()
+	ahead.Payloads.FailedJobs = adapter.FailedJobsSchema + 1
+	failed := &stubProvider{caps: ahead}
+	recorder := get(t, failed, "/api/v1/failed")
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the failed list: status = %d, want 503 (body %s)", recorder.Code, recorder.Body)
+	}
+	if reason := ahead.FailedJobsPayloadRefusal(); !strings.Contains(recorder.Body.String(), reason) {
+		t.Errorf("the failed list: body = %s, want the operation's reason %q", recorder.Body, reason)
+	}
+	if failed.failedQuery != (adapter.FailedJobQuery{}) {
+		t.Errorf("the failed list was read with %+v, want the refusal to come before the command", failed.failedQuery)
+	}
+	if code := get(t, &stubProvider{caps: ahead}, "/api/v1/jobs").Code; code != http.StatusOK {
+		t.Errorf("the job list: status = %d, want 200 while only the failed payload is withheld", code)
+	}
+
+	// A descriptor that could not be read claims nothing about these commands, so the reads are
+	// served: the deployment loses its controls, not its history.
+	unreadable := &stubProvider{capsErr: errors.New("the package is not installed")}
+	for _, target := range []string{"/api/v1/failed", "/api/v1/jobs", "/api/v1/metrics?queue=default"} {
+		if code := get(t, unreadable, target).Code; code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200 for a descriptor that could not be read (docs/adr/0014)", target, code)
+		}
+	}
+
+	// And a deployment that reports everything it supports is served every read.
+	for _, target := range []string{"/api/v1/failed", "/api/v1/jobs", "/api/v1/jobs/u-e2", "/api/v1/metrics?queue=default"} {
+		if code := get(t, &stubProvider{caps: descriptor()}, target).Code; code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200 for an offered operation", target, code)
+		}
+	}
+}
+
 func TestCapabilitiesWithholdWhatThePayloadCannotSupport(t *testing.T) {
 	caps := descriptor()
 	caps.Telemetry.Stream = ""
@@ -355,6 +515,70 @@ func TestCapabilitiesWithholdWhatThePayloadCannotSupport(t *testing.T) {
 		if !offered && reason == "" {
 			t.Errorf("operation_reasons[%q] is empty for a withheld operation", operation)
 		}
+	}
+}
+
+// TestCapabilitiesKeepTheRestartWithoutPCNTLAndPublishItsCost pins the decision not to withhold
+// the restart. Without pcntl the worker cannot trap SIGTERM, so the stop kills the job it is
+// running — but without it there is also no enforceable timeout, so that stop is the only
+// recovery a wedged worker has, and taking the control away would strand an operator who has no
+// other way to reach the pool. The control stays offered; the cost is published beside it, and
+// the action is not refused.
+func TestCapabilitiesKeepTheRestartWithoutPCNTLAndPublishItsCost(t *testing.T) {
+	caps := descriptor()
+	caps.Runtime.PCNTL = false
+	provider := &stubProvider{report: health.Report{
+		Status: "ok",
+		Supervisors: []health.Supervisor{{
+			ID:      "default",
+			Running: 1,
+			Workers: []health.Worker{{UUID: testWorkerUUID, Queue: "default", State: "running"}},
+		}},
+	}, caps: caps}
+
+	answer := readCapabilities(t, provider)
+
+	if !answer.Available {
+		t.Fatalf("available = false (%q), want the descriptor read", answer.Error)
+	}
+	if answer.PCNTL {
+		t.Error("pcntl = true, want the application's own answer")
+	}
+	if !answer.Operations["restart_workers"] {
+		t.Error("operations[restart_workers] = false although the restart is the only way to recover a worker with no timeout")
+	}
+	// An offered operation carries no reason: the control is not withheld, so there is nothing to
+	// explain away. What it does instead is the consequence.
+	if reason := answer.OperationReasons["restart_workers"]; reason != "" {
+		t.Errorf("operation_reasons[restart_workers] = %q for an offered operation", reason)
+	}
+	consequence := answer.OperationConsequences["restart_workers"]
+	for _, want := range []string{"pcntl", "SIGTERM", "lost"} {
+		if !strings.Contains(consequence, want) {
+			t.Errorf("operation_consequences[restart_workers] = %q, want it to name %q", consequence, want)
+		}
+	}
+
+	// One fact has one consequence: the extension changes nothing else this service offers, so no
+	// other operation needs a sentence beside it.
+	if len(answer.OperationConsequences) != 1 {
+		t.Errorf("operation_consequences = %v, want only the restart's", answer.OperationConsequences)
+	}
+
+	// The action is allowed, not refused: the descriptor offers it, and the supervisor does it.
+	handler, stub, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+	if recorder := restart(handler, testWorkerUUID, csrf.Value, session, csrf); recorder.Code != http.StatusAccepted {
+		t.Fatalf("restart = %d, want 202 (body %s)", recorder.Code, recorder.Body)
+	}
+	if len(stub.restarted) != 1 || stub.restarted[0] != testWorkerUUID {
+		t.Errorf("restarted = %v, want [%s]", stub.restarted, testWorkerUUID)
+	}
+
+	// A deployment that can trap the signal has nothing to say about the restart, so the field is
+	// absent rather than empty: a client drawing a warning must not draw one for every deployment.
+	if withPCNTL := readCapabilities(t, &stubProvider{caps: descriptor()}); len(withPCNTL.OperationConsequences) != 0 {
+		t.Errorf("operation_consequences = %v for an application with pcntl, want none", withPCNTL.OperationConsequences)
 	}
 }
 
@@ -487,6 +711,23 @@ func TestCapabilitiesIsReadOnly(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesBuildsTheDocumentFromOneRead pins the document's atomicity: the answer, the
+// instant it was taken, the read-only instant and the contradiction are one reading. Assembling
+// them from four calls would let a re-read publish between two of them and leave the page dating
+// an answer it is not printing, which is the mixed story the descriptor exists to avoid
+// (docs/adr/0014).
+func TestCapabilitiesBuildsTheDocumentFromOneRead(t *testing.T) {
+	provider := &stubProvider{caps: descriptor(), lastReadAt: 1763600100}
+	answer := readCapabilities(t, provider)
+
+	if provider.capabilityReads != 1 {
+		t.Errorf("descriptor reads = %d, want 1: the document is one snapshot", provider.capabilityReads)
+	}
+	if answer.LastReadAt != 1763600100 {
+		t.Errorf("last_read_at = %d, want the instant the snapshot carries", answer.LastReadAt)
+	}
+}
+
 // TestCapabilitiesRefreshNeedsAnAdministratorAndTheToken gates the one route that starts PHP on
 // demand. A viewer or an operator can read the descriptor, but asking the deployment to account
 // for itself again is an administrator's call, and the token is the same double-submit check
@@ -538,6 +779,131 @@ func TestCapabilitiesRefreshNeedsAnAdministratorAndTheToken(t *testing.T) {
 				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
 		})
+	}
+}
+
+// TestCapabilityRefreshGateIsSingleFlightAndCoolsDown pins the gate's two decisions directly, so
+// the cooldown's expiry is proved without a test that sleeps through it.
+func TestCapabilityRefreshGateIsSingleFlightAndCoolsDown(t *testing.T) {
+	now := time.Unix(1763600000, 0)
+	gate := &capabilityRefreshGate{cooldown: 10 * time.Second, now: func() time.Time { return now }}
+
+	if wait, ok := gate.begin(); !ok || wait != 0 {
+		t.Fatalf("first read = (%s, %t), want it admitted", wait, ok)
+	}
+	if _, ok := gate.begin(); ok {
+		t.Fatal("a second read was admitted while the first was running")
+	}
+
+	gate.finish()
+	if wait, ok := gate.begin(); ok {
+		t.Fatal("a read was admitted inside the cooldown")
+	} else if wait <= 0 || wait > 10*time.Second {
+		t.Errorf("cooldown wait = %s, want what is left of the gate's", wait)
+	}
+
+	now = now.Add(10 * time.Second)
+	if wait, ok := gate.begin(); !ok {
+		t.Fatalf("read = (%s, %t), want it admitted after the cooldown", wait, ok)
+	}
+}
+
+// gatedProvider is a provider whose forced re-read blocks until released, so two presses can be
+// inside the handler at once without a sleep deciding the test.
+type gatedProvider struct {
+	*stubProvider
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *gatedProvider) ReprobeCapabilities(ctx context.Context) health.CapabilityRead {
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return p.stubProvider.ReprobeCapabilities(ctx)
+}
+
+// TestCapabilitiesRefreshRunsOneReadAtATime is the single-flight guard: a press that arrives while
+// one is running is answered without starting a command on the application's host, so repeated
+// presses cannot queue PHP runs behind the loop's own re-read (docs/adr/0014).
+func TestCapabilitiesRefreshRunsOneReadAtATime(t *testing.T) {
+	provider := &gatedProvider{
+		stubProvider: &stubProvider{caps: descriptor(), reprobed: descriptor()},
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	handler, _, records := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	}()
+	<-provider.started
+
+	second := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second press = %d, want 429 while the first is running (body %s)", second.Code, second.Body)
+	}
+	if body := second.Body.String(); !strings.Contains(body, "already running") {
+		t.Errorf("body = %q, want the reason it was refused", body)
+	}
+	if cache := second.Header().Get("Cache-Control"); cache != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cache)
+	}
+
+	close(provider.release)
+	response := <-first
+	if response.Code != http.StatusOK {
+		t.Errorf("first press = %d, want 200 (body %s)", response.Code, response.Body)
+	}
+	if provider.reprobeReads != 1 {
+		t.Errorf("re-reads = %d, want one: the second press did not start a command", provider.reprobeReads)
+	}
+
+	// The refusal is recorded under the action it refused, like a missing role or token: the
+	// caller asked, and nothing started. It can sit before or after the first press's allowed
+	// line, since the two requests are finishing at the same time, so the record is found by its
+	// outcome rather than by its position.
+	var refused map[string]any
+	for _, event := range auditRecords(t, records) {
+		if event["action"] == audit.ActionCapabilityRefresh && event["outcome"] == audit.OutcomeRefused {
+			refused = event
+		}
+	}
+	if refused == nil {
+		t.Fatal("no refused capability-refresh was recorded")
+	}
+	if detail := fmt.Sprint(refused["detail"]); !strings.Contains(detail, "already running") {
+		t.Errorf("detail = %q, want why the press did nothing", detail)
+	}
+}
+
+// TestCapabilitiesRefreshCoolsDownAfterAnAnswer covers the other half: a press immediately after a
+// read finished is refused with how long to wait, so the control cannot be used as a poll that
+// competes with the loop's own interval (docs/adr/0014).
+func TestCapabilitiesRefreshCoolsDownAfterAnAnswer(t *testing.T) {
+	provider := &stubProvider{caps: descriptor(), reprobed: descriptor()}
+	handler, _, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
+	session, csrf := signInForAdmin(t, handler)
+
+	if first := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf); first.Code != http.StatusOK {
+		t.Fatalf("first press = %d, want 200 (body %s)", first.Code, first.Body)
+	}
+
+	second := administrativeCall(handler, http.MethodPost, "/api/v1/capabilities/refresh", csrf.Value, session, csrf)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second press = %d, want 429 inside the cooldown (body %s)", second.Code, second.Body)
+	}
+	retry := second.Header().Get("Retry-After")
+	if seconds, err := strconv.Atoi(retry); err != nil || seconds <= 0 || seconds > int(capabilityRefreshCooldown/time.Second) {
+		t.Errorf("Retry-After = %q, want the seconds left of the cooldown", retry)
+	}
+	if body := second.Body.String(); !strings.Contains(body, "try again in") {
+		t.Errorf("body = %q, want the wait the caller has left", body)
+	}
+	if provider.reprobeReads != 1 {
+		t.Errorf("re-reads = %d, want one: the cooldown refused before the provider was asked", provider.reprobeReads)
 	}
 }
 
@@ -602,13 +968,23 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 	withheld := descriptor()
 	withheld.Payloads.Inspect = adapter.InspectionSchema + 1
 
+	// The same readable descriptor on a PHP that cannot trap SIGTERM. Nothing is withheld for it —
+	// every operation is offered — so what the document has to carry is the restart's cost, which
+	// is the field this contract otherwise never sees: without this case a refresh path that
+	// dropped the consequence would publish the same bytes as the read, since neither has it.
+	blunt := withheld
+	blunt.Runtime.PCNTL = false
+
+	const contradiction = "worker launch contradicts the application's capabilities: retry_after (30s) is below worker.timeout (60s)"
 	cases := []struct {
 		name          string
 		caps          adapter.Capabilities
 		capsErr       error
 		readOnlySince int64
+		contradiction string
 	}{
-		{name: "a readable descriptor", caps: withheld},
+		{name: "a readable descriptor", caps: withheld, contradiction: contradiction},
+		{name: "a readable descriptor with no pcntl", caps: blunt},
 		{
 			name:          "a deployment that cannot answer",
 			capsErr:       errors.New("gohorizon/laravel adapter is unavailable: could not open input file: artisan"),
@@ -624,6 +1000,8 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 				reprobed:      tc.caps,
 				reprobeErr:    tc.capsErr,
 				readOnlySince: tc.readOnlySince,
+				lastReadAt:    1763600100,
+				contradiction: tc.contradiction,
 			}
 			handler, _, _ := adminRouterFor(t, auth.RoleAdministrator, provider)
 			session, csrf := signInForAdmin(t, handler)
@@ -650,12 +1028,21 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 			if err := json.Unmarshal(refreshed.Body.Bytes(), &document); err != nil {
 				t.Fatalf("decode body: %v (%s)", err, refreshed.Body)
 			}
-			want := []string{"available", "payload_schemas", "operations", "operation_reasons", "pcntl"}
+			want := []string{"available", "payload_schemas", "operations", "operation_reasons", "pcntl", "last_read_at"}
 			if tc.capsErr == nil {
 				want = append(want,
 					"schema", "package", "package_version", "laravel", "php", "application",
 					"environment", "default_connection", "connections", "telemetry_stream",
 					"events", "application_payload_schemas")
+				if tc.contradiction != "" {
+					want = append(want, "contradiction")
+				}
+				// The restart is offered without pcntl, so the cost of pressing it travels with the
+				// document: a consequence is not a reason, and this is the case that proves the two
+				// are not folded together.
+				if !tc.caps.Runtime.PCNTL {
+					want = append(want, "operation_consequences")
+				}
 			} else {
 				want = append(want, "read_only_since", "error")
 			}
@@ -718,8 +1105,9 @@ func TestCapabilitiesRefreshServesTheSameDocumentAsTheRead(t *testing.T) {
 			if sync := answer.Connections["sync"]; sync.Driver != "sync" || sync.RetryAfter != nil {
 				t.Errorf("connections[sync] = %+v, want the driver and no reservation window", sync)
 			}
-			// Telemetry and events decide whether there is a stream to watch at all.
-			if !answer.PCNTL || answer.TelemetryStream != tc.caps.Telemetry.Stream || len(answer.Events) != len(tc.caps.Events) {
+			// Telemetry and events decide whether there is a stream to watch at all. The extension is
+			// whatever the case's application reported, which is what the consequence hangs on.
+			if answer.PCNTL != tc.caps.Runtime.PCNTL || answer.TelemetryStream != tc.caps.Telemetry.Stream || len(answer.Events) != len(tc.caps.Events) {
 				t.Errorf("runtime/telemetry = %+v, want what the application reported", answer)
 			}
 			// The operations, and the reason the withheld one carries.

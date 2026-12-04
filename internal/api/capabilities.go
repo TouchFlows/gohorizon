@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/auth"
+	"github.com/gohorizon/gohorizon/internal/health"
 )
 
 // capabilitiesResponse is GET /api/v1/capabilities: what the application said about itself at
@@ -47,13 +51,33 @@ type capabilitiesResponse struct {
 	// while it is readable. Error says why the controls are missing; this says how long they have
 	// been, which is what a banner has to show to be useful, and it is the same instant health
 	// publishes (docs/adr/0014).
-	ReadOnlySince int64           `json:"read_only_since,omitempty"`
+	ReadOnlySince int64 `json:"read_only_since,omitempty"`
+	// LastReadAt is when the loop last got an answer, in unix seconds, 0 when it never has. Every
+	// field above describes that answer, so a loop that stopped would publish a healthy document
+	// forever; this is what says how old it is, and it is the same instant health publishes
+	// (docs/adr/0014). It describes the read rather than the application, so it is published even
+	// when the descriptor could not be read: a deployment that is read-only already has the age
+	// of its state in `read_only_since`, and a client should not have to guess whether the last
+	// good answer was a minute or an hour ago.
+	LastReadAt int64 `json:"last_read_at,omitempty"`
+	// Contradiction is what the answer this document publishes contradicts in the launch
+	// configuration — a retry_after below a worker's timeout, a --timeout without pcntl — in the
+	// words the launch preflight refuses with, empty when nothing does. The pool is already
+	// running, so it is published and never enforced (docs/adr/0014). Like the freshness above,
+	// it is the same sentence health publishes, so the page and a monitor cannot read two.
+	Contradiction string          `json:"contradiction,omitempty"`
 	Operations    map[string]bool `json:"operations"`
 	// OperationReasons says why each withheld operation is withheld, in the words a refused
 	// action returns. A false entry without one would be a control that disappears with no
 	// explanation, which is the failure the descriptor exists to avoid (docs/adr/0014).
 	OperationReasons map[string]string `json:"operation_reasons,omitempty"`
-	Error            string            `json:"error,omitempty"`
+	// OperationConsequences says how an operation this document offers will behave more bluntly
+	// than its name promises, in the same words. Such an entry is still offered: withholding it
+	// would take away the only recovery a deployment can offer for a worker it cannot bound, so
+	// the cost of pressing it is published beside the control instead of the control being
+	// withdrawn (docs/adr/0014).
+	OperationConsequences map[string]string `json:"operation_consequences,omitempty"`
+	Error                 string            `json:"error,omitempty"`
 }
 
 // payloadSchemas names the versions of the queue-inspection and failed-list payloads this
@@ -115,7 +139,12 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 		return operations, reasons
 	}
 
-	// Restarting is the supervisor's own action, so the payload cannot withhold it.
+	// Restarting is the supervisor's own action, so the payload cannot withhold it. A restart
+	// is a graceful stop — SIGTERM first, SIGKILL only after the grace period (docs/adr/0002) —
+	// and queue:work can only honour SIGTERM where PHP can trap it, which is what pcntl is. That
+	// makes the action blunter without making it unavailable: a deployment without the extension
+	// also has no enforceable worker timeout, so a wedged worker's only recovery is exactly this
+	// restart. It is offered and its cost is published in the consequences instead.
 	operations["restart_workers"] = true
 
 	if caps.Telemetry.Stream == "" {
@@ -148,6 +177,21 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 	operations["failed_job_delete"] = true
 
 	return operations, reasons
+}
+
+// capabilityConsequences says what an offered operation will do that its name does not promise,
+// in the same words the descriptor uses everywhere else. Only a restart is blunter than it
+// sounds: without pcntl the worker cannot trap SIGTERM, so the stop kills whatever job it is
+// running instead of letting it finish. The action stays offered because that kill is also the
+// only recovery a deployment with no enforceable timeout has, and a control removed for being
+// blunt would strand an operator whose worker is wedged (docs/adr/0014).
+func capabilityConsequences(caps adapter.Capabilities, available bool) map[string]string {
+	if !available || caps.Runtime.PCNTL {
+		return nil
+	}
+	return map[string]string{
+		"restart_workers": "the application's PHP has no pcntl extension, so queue:work cannot catch SIGTERM: the restart stops the worker at once and the job it is running is lost instead of finishing first",
+	}
 }
 
 // inspectableDrivers lists the drivers of the application's queue connections that have a queue
@@ -203,8 +247,10 @@ func noInspectableQueue(caps adapter.Capabilities) string {
 // need not mean the same thing in another schema.
 func capabilities(provider Provider) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		caps, err := provider.Capabilities()
-		writeDescriptor(w, provider, caps, err)
+		// One snapshot for the whole document. Reading the four facts separately would let a
+		// re-read publish between them and leave the page dating an answer it is not printing
+		// (docs/adr/0014).
+		writeDescriptor(w, provider.CapabilityRead())
 	}
 }
 
@@ -217,9 +263,17 @@ func capabilities(provider Provider) http.HandlerFunc {
 // The record says what the read found, not only that it happened: "was the repair confirmed" is
 // what an operator asks the log afterwards, and a line that named neither would leave them to
 // ask again.
-func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
+func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Logger, gate *capabilityRefreshGate) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		caps, err := provider.ReprobeCapabilities(r.Context())
+		if wait, ok := gate.begin(); !ok {
+			refuseCapabilityRefresh(w, r, store, auditor, wait)
+			return
+		}
+		defer gate.finish()
+		// The read the re-read published is the confirmation: the record and the document are
+		// both built from it, so what the read found and what the page is told cannot be two
+		// answers.
+		read := provider.ReprobeCapabilities(r.Context())
 		me, _ := store.Current(r)
 		auditor.Record(r, audit.Event{
 			Action:  audit.ActionCapabilityRefresh,
@@ -227,15 +281,89 @@ func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Lo
 			User:    me.Name,
 			Role:    me.Role,
 			Address: store.ClientAddress(r),
-			Detail:  capabilityReadResult(caps, err),
+			Detail:  capabilityReadResult(read),
 		})
-		writeDescriptor(w, provider, caps, err)
+		writeDescriptor(w, read)
 	}
+}
+
+// capabilityRefreshCooldown is how long after a re-read finishes another press is refused. It is
+// short on purpose: the control confirms a repair a human just made, and the cooldown's job is to
+// collapse a double press or an impatient client into one PHP run rather than to rate-limit an
+// operator. A third of the re-read interval keeps it from ever being the reason someone cannot
+// confirm a repair.
+const capabilityRefreshCooldown = 10 * time.Second
+
+// capabilityRefreshGate makes the forced re-read single-flight, with a short cooldown after it
+// answers. Every press starts PHP on the application's host and queues behind the loop's own
+// read, so two administrators pressing at once would run two commands and hold the loop for both:
+// the second is answered without touching the provider at all (docs/adr/0014).
+type capabilityRefreshGate struct {
+	mu       sync.Mutex
+	running  bool
+	finished time.Time
+	cooldown time.Duration
+	// now is time.Now in production. It is a field so a test can watch the cooldown expire
+	// without sleeping through it.
+	now func() time.Time
+}
+
+func newCapabilityRefreshGate() *capabilityRefreshGate {
+	return &capabilityRefreshGate{cooldown: capabilityRefreshCooldown, now: time.Now}
+}
+
+// begin reserves the next read. ok is false when one is already running or the last one finished
+// less than the cooldown ago, and wait is what is left of that cooldown — zero means a read is in
+// flight, whose wait is the command's timeout rather than a number this service knows.
+func (g *capabilityRefreshGate) begin() (wait time.Duration, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running {
+		return 0, false
+	}
+	if remaining := g.cooldown - g.now().Sub(g.finished); remaining > 0 {
+		return remaining, false
+	}
+	g.running = true
+	return 0, true
+}
+
+// finish releases the gate and starts the cooldown from the moment the answer was ready, so a
+// press that waited out a slow read still gets the pause after it.
+func (g *capabilityRefreshGate) finish() {
+	g.mu.Lock()
+	g.running = false
+	g.finished = g.now()
+	g.mu.Unlock()
+}
+
+// refuseCapabilityRefresh answers a press the gate turned away, before any command starts. The
+// refusal is recorded under the action like a missing role or token: the caller asked and nothing
+// happened, which is a question the log should answer.
+func refuseCapabilityRefresh(w http.ResponseWriter, r *http.Request, store *auth.Store, auditor *audit.Logger, wait time.Duration) {
+	reason := "a re-read is already running; wait for it to answer"
+	if wait > 0 {
+		seconds := int((wait + time.Second - 1) / time.Second)
+		reason = fmt.Sprintf("a re-read just finished; try again in %d seconds", seconds)
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	}
+	me, _ := store.Current(r)
+	auditor.Record(r, audit.Event{
+		Action:  audit.ActionCapabilityRefresh,
+		Outcome: audit.OutcomeRefused,
+		User:    me.Name,
+		Role:    me.Role,
+		Address: store.ClientAddress(r),
+		Detail:  reason,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeError(w, http.StatusTooManyRequests, reason)
 }
 
 // capabilityReadResult says what one read found, in the words the descriptor publishes: the
 // reason it is read-only, or what became readable.
-func capabilityReadResult(caps adapter.Capabilities, err error) string {
+func capabilityReadResult(read health.CapabilityRead) string {
+	caps, err := read.Capabilities, read.Err
 	if err != nil || !caps.Supported() {
 		return "still read-only: " + caps.Reason(err)
 	}
@@ -243,8 +371,10 @@ func capabilityReadResult(caps adapter.Capabilities, err error) string {
 }
 
 // writeDescriptor answers with the descriptor computed from one read, so the endpoint and the
-// forced re-read cannot publish two different documents about the same deployment.
-func writeDescriptor(w http.ResponseWriter, provider Provider, caps adapter.Capabilities, err error) {
+// forced re-read cannot publish two different documents about the same deployment — and every
+// field of this one, the dates included, comes from that single snapshot (docs/adr/0014).
+func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead) {
+	caps, err := read.Capabilities, read.Err
 	available := err == nil && caps.Supported()
 	// The same sentence the health report and a refused action publish, so a client cannot
 	// read two different stories about one deployment.
@@ -254,12 +384,15 @@ func writeDescriptor(w http.ResponseWriter, provider Provider, caps adapter.Capa
 	}
 	operations, reasons := capabilityOperations(caps, available, unavailable)
 	response := capabilitiesResponse{
-		Available:        available,
-		ReadOnlySince:    provider.CapabilityReadOnlySince(),
-		PayloadSchemas:   payloadSchemaVersions(),
-		Operations:       operations,
-		OperationReasons: reasons,
-		Error:            unavailable,
+		Available:             available,
+		ReadOnlySince:         read.ReadOnlySince,
+		LastReadAt:            read.LastReadAt,
+		Contradiction:         read.Contradiction,
+		PayloadSchemas:        payloadSchemaVersions(),
+		Operations:            operations,
+		OperationReasons:      reasons,
+		OperationConsequences: capabilityConsequences(caps, available),
+		Error:                 unavailable,
 	}
 	if available {
 		response.Schema = caps.Schema

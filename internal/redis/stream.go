@@ -49,16 +49,26 @@ func (c *Client) ReadEventsGroup(ctx context.Context, group, consumer, id string
 	}
 
 	var messages []StreamMessage
-	for _, stream := range streams {
-		for _, message := range stream.Messages {
-			fields := make(map[string]string, len(message.Values))
-			for name, value := range message.Values {
-				fields[name] = fmt.Sprint(value)
-			}
-			messages = append(messages, StreamMessage{ID: message.ID, Fields: fields})
-		}
+	for _, batch := range streams {
+		messages = append(messages, streamMessages(batch.Messages)...)
 	}
 	return messages, nil
+}
+
+// streamMessages converts entries to the fields-per-entry shape both readers use: the
+// telemetry stream and the job stream (internal/redis/jobs.go). Values are stringified because
+// a stream entry is a map of strings to arbitrary bulk values, and every reader here expects a
+// string it can decode.
+func streamMessages(entries []goredis.XMessage) []StreamMessage {
+	messages := make([]StreamMessage, 0, len(entries))
+	for _, entry := range entries {
+		fields := make(map[string]string, len(entry.Values))
+		for name, value := range entry.Values {
+			fields[name] = fmt.Sprint(value)
+		}
+		messages = append(messages, StreamMessage{ID: entry.ID, Fields: fields})
+	}
+	return messages
 }
 
 // AckEvents marks entries as handled. An entry that is never acknowledged stays

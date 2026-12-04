@@ -1,8 +1,19 @@
 name: CI
 
 on:
+  # The job runs the dashboard build, the alerting-rule checks and the whole
+  # suite: fifteen of November's 217 commits were markdown only, and a run is
+  # about ten minutes on one runner. `paths-ignore` skips only when every changed
+  # file matches, so a commit that touches code and a README still runs. There is
+  # no audit job and no separable front end here: the Go tests read the built
+  # dashboard through the embed and compare it against `web/dist`, so the build
+  # cannot be gated on `web/**` without leaving the suite unbuilt.
   push:
+    paths-ignore:
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '**.md'
 
 permissions:
   contents: read
@@ -13,21 +24,120 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-    # The acceptance suite supervises real `php artisan queue:work` processes against
-    # Redis on 127.0.0.1:6379, in database 15.
-    services:
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
+    env:
+      # Pinned like Redis below: the fixture's lock file needs >= 8.4.1, and the runner image's
+      # PHP may move to a different minor without the suite changing.
+      PHP_VERSION: "8.4"
 
+      # Pinned rather than taken from the runner image: the acceptance suite reads the loss
+      # records back out of Redis, and a runner image that shipped a different server would
+      # change what those records look like without the suite changing.
+      REDIS_VERSION: "7.4"
+
+      # The MySQL sink's scratch schema, which the test creates and removes its own table in.
+      # The sink's user has rights on this database only (docs/adr/0015 item 1).
+      GOHORIZON_TEST_APPLICATION_DSN: "gohorizon:gohorizon@tcp(127.0.0.1:3306)/gohorizon_test?parseTime=true"
+
+    # The acceptance suite supervises real `php artisan queue:work` processes against
+    # Redis on 127.0.0.1:6379, in database 15. Both are pinned by setup actions and run
+    # inside the job rather than as a service container with a published port: a published
+    # 6379 fails to start on any machine whose own Redis holds it, which made `act push`
+    # impossible on a developer's machine, while a job-local server answers at the same
+    # address in both places. Locally, run it as `act push --container-options "--init"`:
+    # the suite checks that an adopted worker's pid is gone, and a container whose pid 1
+    # never reaps leaves it a zombie that the check still sees, so append `--init`. A
+    # container that shares this machine's network also cannot bind 6379 next to the
+    # developer's own Redis, so append `--network bridge` too.
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install the pinned Redis
+        uses: shogo82148/actions-setup-redis@v1
+        with:
+          redis-version: ${{ env.REDIS_VERSION }}
+          redis-port: 6379
+          auto-start: false
+
+      - name: Start Redis
+        run: |
+          set -euo pipefail
+          if redis-cli -p 6379 ping >/dev/null 2>&1; then
+            echo "::error::something already answers on 127.0.0.1:6379, so the pinned Redis cannot start"
+            echo "This step has to run the Redis it starts itself; reusing another server would skip the pin."
+            echo "Locally, that means giving the job its own network instead of this machine's:"
+            echo '  act push -W .github/workflows/ci.yml --container-options "--init --network bridge"'
+            exit 1
+          fi
+          redis-server --port 6379 --save '' --appendonly no --daemonize yes
+          for attempt in $(seq 1 20); do
+            if redis-cli -p 6379 ping >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          installed="$(redis-cli -p 6379 info server | awk -F: '/^redis_version:/{print $2}' | tr -d '\r' | cut -d. -f1,2)"
+          if [ "$installed" != "$REDIS_VERSION" ]; then
+            echo "::error::Redis $installed is running, but CI pins $REDIS_VERSION"
+            exit 1
+          fi
+
+      # The job plane's one write that no fake proves: the row lands once because the
+      # application's unique key makes a redelivery a no-op, and only a real server shows that.
+      # It runs inside the job, like Redis above, so act and GitHub reach it at the same
+      # 127.0.0.1:3306 without a published port either place. The test owns its table, so the
+      # schema is scratch and this user has rights on nothing else.
+      - name: Install MariaDB
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server
+
+      - name: Start MariaDB
+        run: |
+          set -euo pipefail
+          # A runner image that ships a MySQL of its own is not the server this job pins, so it is
+          # stopped rather than shared with.
+          sudo service mysql stop >/dev/null 2>&1 || true
+          sudo service mariadb start
+          # The package's root account authenticates over the unix socket, so the wait and the
+          # setup use that; only the sink's own user is created for TCP.
+          for attempt in $(seq 1 30); do
+            if sudo mariadb-admin ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          version="$(sudo mariadb -N -B -e 'SELECT VERSION()' || true)"
+          case "$version" in
+            *MariaDB*) echo "MariaDB $version is running" ;;
+            *)
+              echo "::error::expected MariaDB, but ${version:-nothing} answered"
+              exit 1
+              ;;
+          esac
+          sudo mariadb -e "
+            CREATE DATABASE IF NOT EXISTS gohorizon_test;
+            CREATE USER IF NOT EXISTS 'gohorizon'@'%' IDENTIFIED BY 'gohorizon';
+            GRANT ALL PRIVILEGES ON gohorizon_test.* TO 'gohorizon'@'%';
+            FLUSH PRIVILEGES;"
+          mysql --protocol=TCP --host=127.0.0.1 --port=3306 --user=gohorizon --password=gohorizon --database=gohorizon_test -e 'SELECT 1' >/dev/null
+
+      # The acceptance suite and the browser smoke run the fixture through PHP and composer.
+      # The action pins them rather than trusting the runner image, and `act push` can install
+      # them too.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer
+          coverage: none
+
+      - name: Check the pinned PHP
+        run: |
+          set -euo pipefail
+          php -v
+          installed="$(php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')"
+          if [ "$installed" != "$PHP_VERSION" ]; then
+            echo "::error::PHP $installed is installed, but CI pins $PHP_VERSION"
+            exit 1
+          fi
 
       - uses: actions/setup-go@v6
         with:
@@ -39,34 +149,37 @@ jobs:
       # sources (docs/adr/0008).
       - uses: actions/setup-node@v7
         with:
-          node-version: "26"
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: |
             web/package-lock.json
             tests/browser/package-lock.json
 
-      # The Node version is declared in three places: .nvmrc for nvm users, the
-      # dashboard's engines range, and setup-node below. Compare them here so a
-      # bump in one place cannot silently leave the others behind.
-      - name: Check the Node version pins
+      # setup-node above reads .nvmrc, so that file is the single source of truth
+      # for CI and for `nvm use`. Both npm projects carry their own engines range,
+      # which is what engine-strict enforces locally, so check each against .nvmrc.
+      - name: Check the npm projects' engines match .nvmrc
         run: |
           set -euo pipefail
           nvmrc="$(tr -d '[:space:]' < .nvmrc)"
-          engines="$(node -p "require('./web/package.json').engines.node")"
-          ci="$(sed -n 's/^ *node-version: *"\{0,1\}\([0-9][0-9.]*\)"\{0,1\} *$/\1/p' .github/workflows/ci.yml)"
-          if [ -z "$nvmrc" ] || [ -z "$engines" ] || [ -z "$ci" ]; then
-            echo "::error::could not read a Node version pin (.nvmrc='$nvmrc' engines='$engines' ci.yml='$ci')"
+          if [ -z "$nvmrc" ]; then
+            echo "::error::could not read .nvmrc"
             exit 1
           fi
           major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+).*/\1/'; }
           nvmrc_major="$(major "$nvmrc")"
-          engines_major="$(major "$engines")"
-          ci_major="$(major "$ci")"
-          if [ "$nvmrc_major" != "$ci_major" ] || [ "$engines_major" != "$ci_major" ]; then
-            echo "::error::Node version pins disagree: .nvmrc=$nvmrc, web/package.json engines.node=$engines, ci.yml node-version=$ci"
-            exit 1
-          fi
-          echo "Node $ci_major is pinned consistently in .nvmrc ($nvmrc), web/package.json ($engines) and ci.yml ($ci)"
+          for project in web tests/browser; do
+            engines="$(node -p "require('./${project}/package.json').engines.node" 2>/dev/null || true)"
+            if [ -z "$engines" ]; then
+              echo "::error::${project}/package.json declares no engines.node"
+              exit 1
+            fi
+            if [ "$(major "$engines")" != "$nvmrc_major" ]; then
+              echo "::error::Node version pins disagree: .nvmrc=$nvmrc, ${project}/package.json engines.node=$engines"
+              exit 1
+            fi
+            echo "${project}: engines.node=$engines matches .nvmrc ($nvmrc)"
+          done
 
       - name: Install the dashboard
         working-directory: web
@@ -117,6 +230,17 @@ jobs:
 
       - name: go test
         run: go test -race -count=1 ./...
+
+      # The row test skips when the DSN is unset, and a skip here would make the job prove
+      # nothing about the one behaviour no other test reaches. Run it alone and fail on a skip.
+      - name: The MySQL sink writes one row per key
+        run: |
+          set -o pipefail
+          go test -count=1 -v -run TestMySQLSinkStoresOneRowForOneIdempotencyKey ./internal/jobs/provider 2>&1 | tee mysql-sink.log
+          if grep -q -- '--- SKIP' mysql-sink.log; then
+            echo "::error::the MySQL sink test skipped: the job's MariaDB was unavailable"
+            exit 1
+          fi
 
       # The fixture's lock file is tracked, so this replays the exact dependency set
       # the suite was last run against. Validate first, so a manifest the install

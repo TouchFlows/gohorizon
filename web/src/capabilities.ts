@@ -13,6 +13,10 @@ export interface FailedJobControls {
 
 export interface WorkerControls {
   restart: boolean
+  // consequence is what an offered restart costs beyond its name, "" when it is the graceful stop
+  // the control promises. It is not a reason: the restart is offered, so nothing is withheld, and
+  // the page draws it beside the button rather than in place of it (docs/adr/0014).
+  consequence: string
   reason: string
 }
 
@@ -38,23 +42,32 @@ export function failedJobControls(capabilities: Capabilities | null, canAct: boo
 
 // workerControls gates the restart button. Restarting is the supervisor's own action, so it
 // outlives an application that cannot answer; the descriptor still decides, so a deployment
-// that later supervises workers elsewhere needs no new screen.
+// that later supervises workers elsewhere needs no new screen. An offered restart also carries
+// the consequence the descriptor publishes for it: without pcntl the stop kills the job the
+// worker is running, and that is worth saying before it is pressed rather than after.
 export function workerControls(capabilities: Capabilities | null, canAct: boolean): WorkerControls {
   if (!canAct) {
-    return { restart: false, reason: noUsers }
+    return { restart: false, consequence: '', reason: noUsers }
   }
   if (capabilities === null) {
-    return { restart: true, reason: '' }
+    return { restart: true, consequence: '', reason: '' }
   }
-  const restart = capabilities.operations.restart_workers
-  return { restart, reason: restart ? '' : unsupported(capabilities, 'restart_workers') }
+  if (!capabilities.operations.restart_workers) {
+    return { restart: false, consequence: '', reason: unsupported(capabilities, 'restart_workers') }
+  }
+  return {
+    restart: true,
+    consequence: capabilities.operation_consequences?.restart_workers ?? '',
+    reason: '',
+  }
 }
 
-// readOnlyFor is how long a read-only deployment has been read-only, in the words a banner uses.
-// Minutes are enough up to an hour and hours up to a day: the exact instant is `read_only_since`,
-// and a banner that ticked by the second would be noise on a screen that already refreshes. An
-// instant from the future reads as the shortest age rather than a negative one.
-export function readOnlyFor(since: number, now: number = Math.floor(Date.now() / 1000)): string {
+// elapsedSince is how long ago an instant was, in the words a banner uses: how long a deployment
+// has been read-only, or how old the descriptor's answer is. Minutes are enough up to an hour and
+// hours up to a day: the exact instant is published, and a line that ticked by the second would be
+// noise on a screen that already refreshes. An instant from the future reads as the shortest age
+// rather than a negative one.
+export function elapsedSince(since: number, now: number = Math.floor(Date.now() / 1000)): string {
   const seconds = now - since
   if (seconds < 60) {
     return 'less than a minute'
@@ -106,5 +119,113 @@ function unsupported(capabilities: Capabilities, operation: keyof CapabilityOper
   const detail =
     reason === '' ? 'the application does not report support for this action.' : reason
   const since = capabilities.read_only_since ?? 0
-  return since > 0 ? `Read-only for ${readOnlyFor(since)}: ${detail}` : `Read-only: ${detail}`
+  return since > 0 ? `Read-only for ${elapsedSince(since)}: ${detail}` : `Read-only: ${detail}`
+}
+
+// DescriptorFacts is what the card draws, worded for it.
+export interface DescriptorFacts {
+  php: string
+  laravel: string
+  events: string
+  // payloads are the versions this service reads, applicationPayloads the ones the application
+  // says its own commands emit. A side that reports nothing says so rather than going blank.
+  payloads: string
+  applicationPayloads: string
+  // mismatch names the payload versions the two sides disagree about, "" when they agree or
+  // when one side reports nothing to compare.
+  mismatch: string
+}
+
+const notReported = 'not reported'
+
+// shortEvent is a class name without its namespace: the descriptor publishes what the application
+// listens for as fully qualified names, and ten of those on one line bury the card's other rows.
+// The last segment is the part an operator says out loud, and it is unique for the framework's own
+// events.
+function shortEvent(name: string): string {
+  const parts = name.split('\\')
+  return parts[parts.length - 1]
+}
+
+function payloadVersions(schemas: { inspect: number; failed_jobs: number } | undefined): string {
+  return schemas === undefined
+    ? notReported
+    : `inspect ${schemas.inspect}, failed jobs ${schemas.failed_jobs}`
+}
+
+// descriptorFacts reads those values, or null when there is nothing to read them from: a
+// descriptor the application could not answer publishes no PHP, no Laravel and no events, and the
+// banner already says why. The payload versions this service reads are published even then, but a
+// card of one row beside a reason that is already the whole story is noise, so the card waits for
+// an answer (docs/adr/0014).
+export function descriptorFacts(capabilities: Capabilities | null): DescriptorFacts | null {
+  if (capabilities === null || !capabilities.available) {
+    return null
+  }
+  const events = capabilities.events ?? []
+  const mine = capabilities.payload_schemas
+  const theirs = capabilities.application_payload_schemas
+  const mismatches: string[] = []
+  if (mine !== undefined && theirs !== undefined) {
+    if (mine.inspect !== theirs.inspect) {
+      mismatches.push(
+        `inspect: this service reads ${mine.inspect}, the application emits ${theirs.inspect}`,
+      )
+    }
+    if (mine.failed_jobs !== theirs.failed_jobs) {
+      mismatches.push(
+        `failed jobs: this service reads ${mine.failed_jobs}, the application emits ${theirs.failed_jobs}`,
+      )
+    }
+  }
+  return {
+    php: (capabilities.php ?? '').trim() === '' ? notReported : (capabilities.php ?? '').trim(),
+    laravel:
+      (capabilities.laravel ?? '').trim() === ''
+        ? notReported
+        : (capabilities.laravel ?? '').trim(),
+    events: events.length === 0 ? 'none reported' : events.map(shortEvent).join(', '),
+    payloads: payloadVersions(mine),
+    applicationPayloads: payloadVersions(theirs),
+    mismatch: mismatches.length === 0 ? '' : `Payload schema mismatch: ${mismatches.join('; ')}.`,
+  }
+}
+
+// descriptorStaleAfter is when the descriptor stops being trusted for freshness: the same
+// two-minute mark the stale-loop alert fires on, so the screen and the pager agree about what "not
+// re-read" means (deployments/prometheus/gohorizon.rules.yml).
+export const descriptorStaleAfter = 120
+
+// DescriptorNotice is what the descriptor admits about itself rather than about the application.
+export interface DescriptorNotice {
+  // contradiction is the sentence the launch would have been refused with, "" when there is none.
+  contradiction: string
+  // stale says the answer is older than the loop should ever leave it, "" while it is current.
+  stale: string
+}
+
+// descriptorNotice reads the two facts the descriptor publishes about its own answer: what the
+// launch would have refused over (a retry_after under a worker's timeout, a --timeout without
+// pcntl), and when the loop last got an answer. Neither withholds a control — the pool is running
+// and the service will not stop it over either — so they are a line beside the controls rather
+// than another gate, and they are the same values health publishes so the page and a monitor
+// cannot tell two stories (docs/adr/0014).
+//
+// A read-only deployment draws no staleness line: its reads are failing by definition, so an old
+// instant is the state the banner already explains, and repeating it would read as a second
+// problem. Only a readable descriptor the loop stopped refreshing is worth saying out loud.
+export function descriptorNotice(
+  capabilities: Capabilities | null,
+  now: number = Math.floor(Date.now() / 1000),
+): DescriptorNotice {
+  if (capabilities === null || !capabilities.available) {
+    return { contradiction: '', stale: '' }
+  }
+  const contradiction = (capabilities.contradiction ?? '').trim()
+  const readAt = capabilities.last_read_at ?? 0
+  const stale =
+    readAt > 0 && now - readAt > descriptorStaleAfter
+      ? `This descriptor was read ${elapsedSince(readAt, now)} ago, so what this screen offers may be out of date.`
+      : ''
+  return { contradiction, stale }
 }

@@ -70,6 +70,9 @@ export interface OverviewModel {
   supervisors: SupervisorTally
   queues: QueueRow[]
   queueError: string | null
+  // The sample's age and streak, drawn beside the same table the Queues page shows: a stale
+  // sample would otherwise look like a current one on both screens.
+  queueSample: QueueSample
 }
 
 export function queueRows(depths: QueueDepth[] | null, nowMilliseconds: number): QueueRow[] {
@@ -81,6 +84,48 @@ export function queueRows(depths: QueueDepth[] | null, nowMilliseconds: number):
     oldest: formatAge(depth.oldest_pending_at, nowMilliseconds),
     error: depth.oldest_pending_error === undefined || depth.oldest_pending_error === '' ? null : depth.oldest_pending_error,
   }))
+}
+
+// queueStaleAfterSeconds and queueFailureThreshold are the queue alerts' own numbers
+// (deployments/prometheus/gohorizon.rules.yml). The screen marks a sample the way the alert
+// pages on it, so an operator sees the stale or failing state itself rather than working it out
+// from a timestamp the page does not otherwise show.
+export const queueStaleAfterSeconds = 120
+export const queueFailureThreshold = 2
+
+export interface QueueSample {
+  // The page's sentence about the sample: how old it is and the failure streak behind it.
+  line: string
+  // Older than the stale alert's two minutes, so the counts below may not be current.
+  stale: boolean
+  // The streak has reached the failure alert's threshold.
+  failing: boolean
+}
+
+// queueSample dates the depths and counts the failures they survived, because the counts alone
+// cannot say whether the loop behind them is still running.
+export function queueSample(queues: Queues, nowMilliseconds: number): QueueSample {
+  const at = typeof queues.sampled_at === 'number' ? queues.sampled_at : 0
+  const failed = typeof queues.failed_samples === 'number' ? queues.failed_samples : 0
+
+  // A published failure replaces the counts, so "nothing has been sampled yet" would be wrong:
+  // there was a sample, and the streak is what happened to it.
+  let line = failed > 0 && at === 0 ? 'No current sample.' : 'No queue sample has been taken yet.'
+  let stale = false
+  if (at > 0) {
+    const age = formatAge(at, nowMilliseconds)
+    line = age === 'just now' ? 'Depths sampled just now.' : `Depths sampled ${age} ago.`
+    stale = Math.max(0, Math.floor(nowMilliseconds / 1000) - at) > queueStaleAfterSeconds
+  }
+  if (failed > 0) {
+    const verb = failed === 1 ? 'has' : 'have'
+    line +=
+      at > 0
+        ? ` ${countNoun(failed, 'inspection')} since then ${verb} failed.`
+        : ` ${countNoun(failed, 'inspection')} in a row ${verb} failed.`
+  }
+
+  return { line, stale, failing: failed >= queueFailureThreshold }
 }
 
 // queueError is why the inspection failed, or nothing when it answered. Both pages that
@@ -151,6 +196,7 @@ export function buildOverview(report: HealthReport, nowMilliseconds: number): Ov
     },
     queues: queueRows(report.queues.depths, nowMilliseconds),
     queueError: queueError(report.queues),
+    queueSample: queueSample(report.queues, nowMilliseconds),
   }
 }
 

@@ -7,6 +7,8 @@ import { firstTrail, trailCursor, trailNewer, trailOlder } from '../jobs'
 import type { Trail } from '../jobs'
 import { useFailedJobs } from '../useFailedJobs'
 import FailedJobActions from '../components/FailedJobActions'
+import DescriptorState from '../components/DescriptorState'
+import DescriptorFacts from '../components/DescriptorFacts'
 import RereadCapabilities from '../components/RereadCapabilities'
 
 // canAct is whether this deployment has administrative routes at all: a service started
@@ -74,14 +76,18 @@ export default function Failed({
         </div>
       </section>
 
-      {unavailable && (
+      {/* The service's own sentence: a 503 here is either a store the application could not list
+          or a read its answer withholds, and the page is not the one that knows which
+          (docs/adr/0014). */}
+      {unavailable !== '' && (
         <p className="banner">
-          Failed jobs are unavailable: the application could not list its failed store. The rest
-          of the dashboard keeps working.
+          Failed jobs are unavailable: {unavailable}. The rest of the dashboard keeps working.
         </p>
       )}
       {error !== null && <p className="banner">Could not read failed jobs: {error}</p>}
-      {page === null && !unavailable && error === null && <p className="muted">Reading failed jobs…</p>}
+      {page === null && unavailable === '' && error === null && (
+        <p className="muted">Reading failed jobs…</p>
+      )}
 
       {page !== null && (
         <table className="table">
@@ -128,6 +134,15 @@ export default function Failed({
           onStoreChanged={() => setRevision((current) => current + 1)}
         />
       )}
+
+      {/* The same descriptor facts the Workers screen draws: this page's actions are gated on the
+          same answer, so a contradiction or a stale read is worth saying here too
+          (docs/adr/0014). */}
+      <DescriptorState capabilities={capabilities} />
+
+      {/* The facts this page's reasons are about: which payload version withheld an action, on
+          which PHP, emitting which events (docs/adr/0014). */}
+      <DescriptorFacts capabilities={capabilities} />
 
       {/* Mounted whether or not a banner is drawn: a successful re-read removes the banner and has
           to leave its answer on screen (docs/adr/0014). */}

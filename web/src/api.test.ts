@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AdminActionError,
+  FailedJobsUnavailable,
+  HistoryUnavailable,
   Unauthorized,
   deleteFailedJob,
+  fetchFailedJobs,
+  fetchHistory,
+  fetchJobs,
   isCapabilities,
   isFailedJobPage,
   isHealthReport,
@@ -291,5 +296,80 @@ describe('rereadCapabilities', () => {
     rereadAnswer(401, { error: 'authentication required' })
 
     await expect(rereadCapabilities()).rejects.toBeInstanceOf(Unauthorized)
+  })
+})
+
+// Both history screens read their own endpoint, and both are refused the same way: a 503 whose
+// sentence is the service's — a store it never opened, or an operation the application's answer
+// withholds. The screen can only repeat that sentence if the read carries it.
+describe('history refusals', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function refusal(status: number, body: unknown): void {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ status, json: async () => body }) as Response))
+  }
+
+  it("carries the service's reason for both reads, as the reason and the message", async () => {
+    const reason = 'the application reports no telemetry stream, so there are no events to show'
+    refusal(503, { error: reason })
+
+    for (const read of [() => fetchHistory('queue=default'), () => fetchJobs('')]) {
+      const failure = await read().catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(HistoryUnavailable)
+      expect((failure as HistoryUnavailable).reason).toBe(reason)
+      expect((failure as Error).message).toBe(reason)
+    }
+  })
+
+  it('still words a refusal whose body carries no sentence', async () => {
+    refusal(503, {})
+
+    await expect(fetchHistory('queue=default')).rejects.toMatchObject({
+      reason: 'the service answered 503',
+    })
+  })
+
+  it('never leaves the reason empty, so a screen has something to say', () => {
+    // A blank body would otherwise draw "History is unavailable: ." on the screen.
+    expect(new HistoryUnavailable('   ').reason).toBe('the service did not say why')
+    expect(new HistoryUnavailable('').message).toBe('the service did not say why')
+  })
+})
+
+// The failed list is the third read the service can refuse, and it refuses it the same way: a 503
+// whose sentence is the service's — a store it could not list, or a failed-list payload it does
+// not read. The screen used to guess at the first cause for both.
+describe('failed list refusals', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function refusal(status: number, body: unknown): void {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ status, json: async () => body }) as Response))
+  }
+
+  it("carries the service's reason, as the reason and the message", async () => {
+    const reason = "the application's failed-list command emits schema 2; this GoHorizon reads schema 1"
+    refusal(503, { error: reason })
+
+    const failure = await fetchFailedJobs('').catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(FailedJobsUnavailable)
+    expect((failure as FailedJobsUnavailable).reason).toBe(reason)
+    expect((failure as Error).message).toBe(reason)
+  })
+
+  it('still words a refusal whose body carries no sentence', async () => {
+    refusal(503, {})
+
+    await expect(fetchFailedJobs('')).rejects.toMatchObject({
+      reason: 'the service answered 503',
+    })
+  })
+
+  it('never leaves the reason empty, so the screen has something to say', () => {
+    expect(new FailedJobsUnavailable('  ').reason).toBe('the service did not say why')
+    expect(new FailedJobsUnavailable('').message).toBe('the service did not say why')
   })
 })

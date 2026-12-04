@@ -63,9 +63,15 @@ then says which, the descriptor fields are omitted, and the answer is still a 20
 still supervises the pool: the deployment loses its controls, not its workers. `operations`
 names what this service can do: `inspect_queues`, `telemetry`, `failed_jobs_list`,
 `failed_job_retry` and `failed_job_delete` follow `available` because they run the package's
-commands, and so does `restart_workers`: a deployment whose descriptor cannot be read is
-presented as read-only until it is repaired. Any signed-in role may read it; it is read-only
-and not cached (docs/adr/0014).
+commands; `restart_workers` follows `available` alone, so a deployment whose descriptor cannot be
+read is presented as read-only until it is repaired. `operation_consequences` says what an
+operation this document offers will do beyond its name, and it is empty unless there is
+something to say: where the application's PHP has no pcntl, `queue:work` cannot catch SIGTERM,
+so `restart_workers` stops the worker at once and the job it is running is lost instead of
+finishing first. The restart is still offered, because a deployment without the extension also
+has no enforceable worker timeout, and that kill is the only recovery for a wedged worker, so
+the cost is published beside the control rather than the control withheld. Any signed-in role may
+read it; it is read-only and not cached (docs/adr/0014).
 
 `POST /api/v1/capabilities/refresh` re-reads the descriptor now and answers with the same
 document, so a repair can be confirmed without waiting out the 30-second interval or restarting
@@ -73,7 +79,10 @@ the service. It needs the administrator role and the token, because it starts a 
 the application's host, it is recorded under `capability-refresh` with what the read found
 (`readable: …` or `still read-only: …`), and it is deliberately not gated on the descriptor: the
 deployment presented as read-only is exactly the one worth re-reading. A read that fails is
-still a 200 with `available: false` and the reason (docs/adr/0014).
+still a 200 with `available: false` and the reason (docs/adr/0014). A press that arrives while a
+read is already running, or within ten seconds of the last answer, is refused with 429 (and
+`Retry-After` for the cooldown) instead of starting another command, and that refusal is recorded
+too: repeated presses cannot stack PHP runs behind the re-read loop.
 
 The dashboard draws that call as `Re-read now` beside the read-only banner on the workers and
 failed-jobs screens: an administrator sees it, it is disabled while the request is in flight,

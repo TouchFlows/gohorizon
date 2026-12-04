@@ -11,6 +11,26 @@ export interface HealthReport {
   telemetry: Telemetry
   queues: Queues
   supervisors: Supervisor[] | null
+  // jobs is one row per native pipeline, absent until one is configured.
+  jobs?: JobPipeline[] | null
+}
+
+// JobCount is one counter and the window it covers: "lifetime" counts survive a restart, "process"
+// counts start again with this process.
+export interface JobCount {
+  total: number
+  window: 'lifetime' | 'process' | string
+}
+
+export interface JobPipeline {
+  pipeline: string
+  handled: JobCount
+  failed: JobCount
+  discarded: JobCount
+  // Absent from a report written before the dead-letter counter existed.
+  dead_lettered?: JobCount
+  // What the dead-letter stream holds now. Absent when Redis could not be read at this report.
+  dead_letter_backlog?: JobCount
 }
 
 export interface LockState {
@@ -31,6 +51,14 @@ export interface Telemetry {
 export interface Queues {
   connection?: string
   error?: string
+  // When the depths below were read, in unix seconds; 0 or absent before the first sample. The
+  // counts are an observation, so the screen needs its age: a loop that stopped would otherwise
+  // show its last sample forever with nothing to tell it from a current one.
+  sampled_at?: number
+  // The consecutive samples that could not answer since the last one that did. One failure keeps
+  // the counts and only counts here, so the streak is what says how close the sample is to being
+  // replaced by the reason (docs/adr/0014).
+  failed_samples?: number
   depths: QueueDepth[] | null
 }
 
@@ -111,12 +139,26 @@ export interface Capabilities {
   operations: CapabilityOperations
   // Why a withheld operation is withheld, in the service's own words. A false entry without one
   // would be a control that disappears without saying why.
-  	operation_reasons?: Partial<Record<keyof CapabilityOperations, string>>
-	// When the deployment was first presented as read-only, in unix seconds; absent or 0 while it
-	// is readable. The error says why the controls are missing, this says how long they have been
-	// (docs/adr/0014).
-	read_only_since?: number
-	error?: string
+  operation_reasons?: Partial<Record<keyof CapabilityOperations, string>>
+  // What an operation this document offers will do beyond its name, in the service's own words:
+  // a restart without pcntl kills the running job instead of letting it finish. The operation is
+  // still offered, so this is drawn beside the control rather than gating it (docs/adr/0014).
+  operation_consequences?: Partial<Record<keyof CapabilityOperations, string>>
+  // When the deployment was first presented as read-only, in unix seconds; absent or 0 while it
+  // is readable. The error says why the controls are missing, this says how long they have been
+  // (docs/adr/0014).
+  read_only_since?: number
+  // When the read loop last got an answer, in unix seconds; absent before the first one. Every
+  // other field describes that answer, so this is what says how old the document is — the age
+  // health publishes too, so a screen that only follows the descriptor is told the same one
+  // (docs/adr/0014).
+  last_read_at?: number
+  // What that answer contradicts in the launch configuration — a retry_after under a worker's
+  // timeout, a --timeout without pcntl — in the words the preflight refuses with; absent when
+  // nothing does. The pool is already running, so it is reported and never acted on
+  // (docs/adr/0014).
+  contradiction?: string
+  error?: string
 }
 
 // rereadCapabilities asks the service to read the descriptor again now instead of at its next
@@ -308,12 +350,18 @@ export interface History {
   buckets: Bucket[]
 }
 
-// HistoryUnavailable is the 503 the service answers when its metrics database was never
-// opened. The page shows it as "history is unavailable" and keeps working around it.
+// HistoryUnavailable is the 503 the service answers when it will not serve a history read: its
+// metrics database was never opened, or the application's own answer withholds the read (no
+// telemetry stream, a payload this service cannot read). `reason` is the service's sentence, so a
+// screen says what the service said instead of assuming which of those it was (docs/adr/0014).
 export class HistoryUnavailable extends Error {
-  constructor() {
-    super('history is unavailable')
+  readonly reason: string
+
+  constructor(reason: string) {
+    const detail = reason.trim() === '' ? 'the service did not say why' : reason.trim()
+    super(detail)
     this.name = 'HistoryUnavailable'
+    this.reason = detail
   }
 }
 
@@ -325,12 +373,12 @@ export async function fetchHistory(query: string, signal?: AbortSignal): Promise
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new HistoryUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/metrics returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new HistoryUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/metrics returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isHistory(payload)) {
     throw new Error('/api/v1/metrics did not return a history')
@@ -403,12 +451,12 @@ export async function fetchJobs(query: string, signal?: AbortSignal): Promise<Jo
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new HistoryUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/jobs returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new HistoryUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/jobs returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isJobPage(payload)) {
     throw new Error('/api/v1/jobs did not return a page of jobs')
@@ -471,12 +519,19 @@ export interface FailedJobPage {
   next_before: string
 }
 
-// FailedJobsUnavailable is the 503 the service answers when the application could not list
-// its failed store. It is not an empty store, and the screen must not draw it as one.
+// FailedJobsUnavailable is the 503 the service answers when it will not serve the failed list:
+// the application could not list its store, or the application's own answer withholds the read (a
+// failed-list payload this service cannot read). `reason` is the service's sentence, so the screen
+// says what the service said instead of assuming which of those it was (docs/adr/0014). It is not
+// an empty store, and the screen must not draw it as one.
 export class FailedJobsUnavailable extends Error {
-  constructor() {
-    super('failed jobs are unavailable')
+  readonly reason: string
+
+  constructor(reason: string) {
+    const detail = reason.trim() === '' ? 'the service did not say why' : reason.trim()
+    super(detail)
     this.name = 'FailedJobsUnavailable'
+    this.reason = detail
   }
 }
 
@@ -488,12 +543,12 @@ export async function fetchFailedJobs(query: string, signal?: AbortSignal): Prom
   if (response.status === 401) {
     throw new Unauthorized()
   }
-  if (response.status === 503) {
-    throw new FailedJobsUnavailable()
-  }
-  if (response.status !== 200) {
-    throw new Error(`/api/v1/failed returned ${response.status}`)
-  }
+  	if (response.status === 503) {
+		throw new FailedJobsUnavailable(await errorText(response))
+	}
+	if (response.status !== 200) {
+		throw new Error(`/api/v1/failed returned ${response.status}`)
+	}
   const payload: unknown = await response.json()
   if (!isFailedJobPage(payload)) {
     throw new Error('/api/v1/failed did not return a page of failed jobs')

@@ -89,7 +89,7 @@ func loadAlertingRules(t *testing.T) []alertingRule {
 // fires. The scrape rendered here is the ground truth.
 func TestAlertingRulesNameOnlyTheSamplesThisServiceWrites(t *testing.T) {
 	exposed := map[string]bool{}
-	for _, line := range strings.Split(exposition(prometheusReport()), "\n") {
+	for _, line := range strings.Split(exposition(prometheusReport(), time.Unix(1763600000, 0)), "\n") {
 		if !strings.HasPrefix(line, "# TYPE ") {
 			continue
 		}
@@ -120,16 +120,37 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 	runbook := readRunbook(t)
 	sections := runbookSections(runbook)
 
+	// The one rule whose state is shorter than a hold: a renewal that cannot confirm ownership
+	// stops its workers at the fence allowance, so a hold would outlive it. The loss itself is no
+	// longer one of these: it is read from the durable record, whose age makes a hold meaningful.
+	// See the check below for what the rule carries instead.
+	noHold := map[string]bool{
+		"GoHorizonSupervisorLockUnconfirmed": true,
+	}
+
 	want := map[string]bool{
-		"GoHorizonCapabilitiesReadOnly":        false,
-		"GoHorizonCapabilitiesReadOnlyTooLong": false,
-		"GoHorizonCapabilitiesContradiction":   false,
-		"GoHorizonCapabilitiesLoopStale":       false,
+		"GoHorizonCapabilitiesReadOnly":            false,
+		"GoHorizonCapabilitiesReadsFailing":        false,
+		"GoHorizonCapabilitiesReadOnlyTooLong":     false,
+		"GoHorizonCapabilitiesContradiction":       false,
+		"GoHorizonCapabilitiesLoopStale":           false,
+		"GoHorizonQueuesLoopStale":                 false,
+		"GoHorizonQueuesSamplesFailing":            false,
+		"GoHorizonQueueBacklogStale":               false,
+		"GoHorizonSupervisorLockUnconfirmed":       false,
+		"GoHorizonSupervisorLockLost":              false,
+		"GoHorizonSupervisorRestartLoop":           false,
+		"GoHorizonPoolBelowDesired":                false,
+		"GoHorizonWorkersCrashLooping":             false,
+		"GoHorizonJobsDiscarding":                  false,
+		"GoHorizonJobsDeadLettered":                false,
+		"GoHorizonJobsDeadLetterBacklog":           false,
+		"GoHorizonJobsDeadLetterBacklogUnreadable": false,
 	}
 	for _, rule := range loadAlertingRules(t) {
 		seen, known := want[rule.Alert]
 		if !known {
-			t.Errorf("unexpected rule %q: the states are read-only, its age, the contradiction and a stale loop", rule.Alert)
+			t.Errorf("unexpected rule %q: the states are the descriptor's (read-only, failing reads, its age, the contradiction, a stale loop), the queue's (a stale loop, failing samples, an aged backlog) and the pool's (a lost lock, an unconfirmed renewal, a restart loop, a short pool, a crash loop)", rule.Alert)
 			continue
 		}
 		if seen {
@@ -137,7 +158,17 @@ func TestAlertingRulesCanBeActedOn(t *testing.T) {
 		}
 		want[rule.Alert] = true
 
-		if hold, err := time.ParseDuration(rule.For); err != nil || hold < time.Minute {
+		// A minute of hold is what keeps a single slow read out of an alert. The unconfirmed
+		// renewal is the one exception and it is stated rather than implied: the state it
+		// describes ends by itself, so a hold would outlive it and the rule could never fire. Its
+		// debounce is in the state instead -- two renewals before the streak can -- and that is
+		// pinned by a promtool case. The loss keeps a hold because its durable record lasts
+		// fifteen minutes.
+		if hold, err := time.ParseDuration(rule.For); noHold[rule.Alert] {
+			if rule.For != "" {
+				t.Errorf("%s: for = %q, want none: the state lasts seconds, so a hold would outlive it", rule.Alert, rule.For)
+			}
+		} else if err != nil || hold < time.Minute {
 			t.Errorf("%s: for = %q, want at least a minute so a single slow read cannot fire it", rule.Alert, rule.For)
 		}
 		if rule.Severity != "warning" && rule.Severity != "critical" {
@@ -190,7 +221,7 @@ func TestAlertingRulesCoverTheAgeFromTheDescriptor(t *testing.T) {
 		}
 	}
 
-	body := exposition(prometheusReport())
+	body := exposition(prometheusReport(), time.Unix(1763600000, 0))
 	if !strings.Contains(body, "# TYPE "+metricCapsReadOnlySince+" gauge") {
 		t.Errorf("/metrics does not publish %s", metricCapsReadOnlySince)
 	}

@@ -137,6 +137,50 @@ type Application struct {
 	Environment     string       `yaml:"environment"`
 	RedisConnection string       `yaml:"redis_connection"`
 	Supervisors     []Supervisor `yaml:"supervisors"`
+	// Database is the schema the native handlers may write (docs/adr/0015 item 1). It is only
+	// read when a pipeline is configured.
+	Database Database `yaml:"database"`
+	// Pipelines are the native job streams this service executes itself (docs/adr/0015). An
+	// application with none runs no native jobs, which is the default: the runtime is additive
+	// and off until it is configured.
+	Pipelines []Pipeline `yaml:"pipelines"`
+}
+
+// Database references the application's own schema. The service writes through a user with no
+// DDL rights: the application's migrations still own the tables, and a pipeline names the one
+// its handler may write.
+type Database struct {
+	// DSNEnv names the environment variable holding the MySQL DSN, so the password stays in the
+	// environment and never in this file.
+	DSNEnv string `yaml:"dsn_env"`
+}
+
+// DSN resolves database.dsn_env at connection time. The value is never stored on the config or
+// logged.
+func (d Database) DSN() string {
+	if d.DSNEnv == "" {
+		return ""
+	}
+	return os.Getenv(d.DSNEnv)
+}
+
+// Pipeline is one native job pipeline: a stream this service reads, the handlers it may route
+// to, and the pool that executes them.
+type Pipeline struct {
+	// Name is the pipeline's identifier and the whole stream address: the envelope's pipeline
+	// field and the `jobs:{name}` key segment, so there is no separate stream setting to drift
+	// from it.
+	Name string `yaml:"name"`
+	// Handlers are the handler names this pipeline routes. A name this build does not implement
+	// refuses startup rather than acknowledging work it cannot do.
+	Handlers []string `yaml:"handlers"`
+	// Table is the one table this pipeline's handler may write, in the application's database.
+	// The application's migrations own it and its unique key on idempotency_key is what makes a
+	// redelivery a no-op (docs/adr/0015 items 1 and 2).
+	Table string `yaml:"table"`
+	// Concurrency bounds how many handlers of this pipeline run at once. Zero takes
+	// jobs.DefaultConcurrency.
+	Concurrency int `yaml:"concurrency"`
 }
 
 type Supervisor struct {

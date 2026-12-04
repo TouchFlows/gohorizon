@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/health"
 )
@@ -18,8 +19,34 @@ const prometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
 // The metric names are part of the contract an alerting rule or a panel is written
 // against, so they are fixed and renamed only as a breaking change.
 const (
-	metricUp              = "gohorizon_up"
-	metricLockHeld        = "gohorizon_lock_held"
+	metricUp = "gohorizon_up"
+	// metricProcessStart is the process's own start. Every lock sample below is put back in the
+	// startup window by the next launch, so an instance that loses ownership, drains, exits and is
+	// started again leaves nothing for a hold to catch; this instant survives that, and its age is
+	// the current run's uptime. Restarts are counted from the recorded total below rather than from
+	// this sample's changes, because a life shorter than the scrape interval never exposes it
+	// (docs/adr/0014).
+	metricProcessStart = "gohorizon_process_start_time_seconds"
+	// metricSupervisorStarts is the launch count the supervisor records in Redis before it attempts
+	// the lock, so it counts a launch that never owns the pool and a burst of lives that no scrape
+	// saw. It is a counter across restarts, not since this process started (docs/adr/0014).
+	metricSupervisorStarts = "gohorizon_supervisor_starts_total"
+	metricLockHeld         = "gohorizon_lock_held"
+	// metricLockLastConfirmed dates the last proof of ownership, for an operator reading a scrape
+	// rather than for a rule: no shipped rule reads it, because the instance that loses the lock
+	// exits and the next launch dates its own acquisition instead. The page is written on the
+	// streak below and, once the fence has fired, on the recorded loss; the age of this instant is
+	// the allowance left, which the runbook reads by hand (docs/runbook.md,
+	// GoHorizonSupervisorLockUnconfirmed).
+	metricLockLastConfirmed = "gohorizon_lock_last_confirmed_timestamp_seconds"
+	metricLockUnconfirmed   = "gohorizon_lock_unconfirmed_renewals"
+	// metricLockLosses and metricLockLastLoss are the durable half of a loss, recorded in Redis
+	// because a lost lock ends with the instance draining and exiting: every sample above is reset
+	// by the restart that follows, and a page written on the held gauge only fires when a scrape
+	// happens to land in the drain (docs/adr/0004). The count is a counter, and only survives as
+	// one because the restart does not reset it.
+	metricLockLosses      = "gohorizon_lock_losses_total"
+	metricLockLastLoss    = "gohorizon_lock_last_loss_timestamp_seconds"
 	metricCapsAvailable   = "gohorizon_capabilities_available"
 	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
 	// metricCapsContradiction is the late version of the launch preflight: 1 when the
@@ -34,8 +61,38 @@ const (
 	metricCapsReadOnlySince = "gohorizon_capabilities_read_only_since_timestamp_seconds"
 	metricTelemetryEvents   = "gohorizon_telemetry_events_total"
 	metricQueueJobs         = "gohorizon_queue_jobs"
-	metricWorkers           = "gohorizon_workers"
+	// metricQueuesLastSuccess is when the sampling loop last got an inspection. Every depth
+	// sample describes the last answer, and one kept through a blip is dated as the sample it
+	// is, so without this a loop that stopped publishes counts that look current.
+	metricQueuesLastSuccess = "gohorizon_queues_last_success_timestamp_seconds"
+	// metricQueueFailedSamples is the streak behind the queue sample, the counterpart of the
+	// descriptor's failed_reads: it separates a kept sample from a loop that never answered.
+	metricQueueFailedSamples = "gohorizon_queues_failed_samples"
+	// metricQueueBacklogAge is how long the oldest waiting job has waited, which is the state a
+	// small depth hides. Health publishes the instant; this is the age a rule compares.
+	metricQueueBacklogAge = "gohorizon_queue_oldest_pending_age_seconds"
+	metricWorkers         = "gohorizon_workers"
+	// metricSupervisorDesired is the slots a supervisor was configured for. The worker gauge
+	// only counts states that exist, so without this a pool running one worker short is
+	// indistinguishable from a pool whose desired count is the one it has -- and an alert
+	// cannot compare a count to a number that is not in the scrape.
+	metricSupervisorDesired = "gohorizon_supervisor_desired"
 	metricCrashLooping      = "gohorizon_crash_looping_workers"
+	// The job plane's deliveries, per pipeline: handled means a handler returned nil and the
+	// delivery was acknowledged; failed means it stayed pending for a retry; discarded means it
+	// was acknowledged without being handled; dead-lettered means it used its attempts and was
+	// copied to the dead-letter stream (docs/adr/0016). Discarded is work lost, so it has an
+	// alert (docs/adr/0015); dead-lettered is work waiting for a person, and is exposed for one.
+	metricJobsHandled      = "gohorizon_jobs_handled_total"
+	metricJobsFailed       = "gohorizon_jobs_failed_total"
+	metricJobsDiscarded    = "gohorizon_jobs_discarded_total"
+	metricJobsDeadLettered = "gohorizon_jobs_dead_lettered_total"
+	// The backlog is what the dead-letter stream holds now. It is a gauge because it falls when an
+	// operator trims the stream, and it has no sample when Redis could not be read at the report.
+	metricJobsDeadLetterBacklog = "gohorizon_jobs_dead_letter_backlog"
+	// The read status is written for every pipeline, so an unreadable backlog is a 0 an alert can
+	// see, not a missing sample it cannot tell from an empty stream.
+	metricJobsDeadLetterBacklogReadOK = "gohorizon_jobs_dead_letter_backlog_read_ok"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -44,25 +101,42 @@ const (
 var labelValueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // metricsExposition serves the state /api/v1/health reports in the Prometheus text
-// format. There is no client library: the body is six fixed families, fewer lines than the
+// format. There is no client library: the body is a fixed set of families, fewer lines than the
 // dependency would add. Like health it is read-only and unauthenticated, and it reads no
 // store, so a disabled database changes nothing here.
 func metricsExposition(provider Provider) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", prometheusContentType)
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, exposition(provider.Report()))
+		_, _ = io.WriteString(w, exposition(provider.Report(), time.Now()))
 	}
 }
 
 // exposition renders one report as the format's families: every sample of a family
-// together, each preceded by its HELP and TYPE lines.
-func exposition(report health.Report) string {
+// together, each preceded by its HELP and TYPE lines. now is the scrape's instant, which is what
+// turns the backlog's timestamp into the age a rule compares; it is a parameter so a test can
+// read the same report at a known moment rather than one the clock happened to pick.
+func exposition(report health.Report, now time.Time) string {
 	var b strings.Builder
 
 	writeFamily(&b, metricUp, "gauge",
 		"1 while GoHorizon answers a scrape; a failed scrape is the absence of this sample.")
 	writeSample(&b, metricUp, 1)
+
+	// A start instant rather than an uptime: uptime rises with every scrape, so counting changes in
+	// it would count scrapes, while this changes only when the process does. It is written here,
+	// before the lock, because it is what a restart is seen through: the lock samples below are
+	// reset to the startup window on every launch (docs/adr/0014).
+	writeFamily(&b, metricProcessStart, "gauge",
+		"Unix seconds when this process started, unchanged until it restarts.")
+	writeSample(&b, metricProcessStart, int(report.StartedAt))
+
+	// Beside the loss record, because it is written there: a counter a restart does not reset is the
+	// only way a burst of lives shorter than the scrape interval leaves a trace a rule can read
+	// (docs/adr/0014).
+	writeFamily(&b, metricSupervisorStarts, "counter",
+		"Supervisor launches recorded for this application, kept across restarts.")
+	writeSample(&b, metricSupervisorStarts, report.Starts)
 
 	held := 0
 	if report.Lock.Held {
@@ -71,6 +145,27 @@ func exposition(report health.Report) string {
 	writeFamily(&b, metricLockHeld, "gauge",
 		"1 when this instance holds the supervisor lock, 0 when it has lost it or cannot confirm it.")
 	writeSample(&b, metricLockHeld, held)
+
+	// Both are written before the first confirmation, as zero: the zero is the startup window
+	// rather than a loss, and the unconfirmed rule reads it that way. The published instant is not
+	// what any rule fires on -- a restart resets it -- but it is the age an operator subtracts from
+	// now to see how much of the fence allowance is left.
+	writeFamily(&b, metricLockLastConfirmed, "gauge",
+		"Unix seconds when the supervisor lock was last acquired or a renewal confirmed, 0 when it never has been; for inspection, as no rule reads it (the loss rule reads gohorizon_lock_last_loss_timestamp_seconds).")
+	writeSample(&b, metricLockLastConfirmed, int(report.Lock.LastConfirmedAt))
+	writeFamily(&b, metricLockUnconfirmed, "gauge",
+		"Consecutive lock renewals that could not confirm ownership since the last one that did.")
+	writeSample(&b, metricLockUnconfirmed, report.Lock.UnconfirmedRenewals)
+
+	// The recorded loss, not the gauge above: the last loss is a fact that survives the process,
+	// and the age of the instant is what a rule fires on. Zero means no loss has ever been
+	// recorded, which is the state of every deployment before its first one.
+	writeFamily(&b, metricLockLosses, "counter",
+		"Ownership losses recorded for this application, kept across restarts.")
+	writeSample(&b, metricLockLosses, report.Lock.LossCount)
+	writeFamily(&b, metricLockLastLoss, "gauge",
+		"Unix seconds of the last recorded ownership loss, 0 when none has been recorded.")
+	writeSample(&b, metricLockLastLoss, int(report.Lock.LastLossAt))
 
 	// A read-only deployment is a state to alert on, not a failed scrape: the service still
 	// supervises its pool, so this is the gauge rather than the health status (docs/adr/0014).
@@ -82,8 +177,9 @@ func exposition(report health.Report) string {
 		"1 when the application's capabilities are readable, 0 when the deployment is presented as read-only.")
 	writeSample(&b, metricCapsAvailable, available)
 
-	// The re-read is debounced, so a run of failures is what shows before the deployment goes
-	// read-only; an alert on this rising is earlier than one on the gauge above.
+	// The re-read is debounced, so the streak is what separates a probe that does not answer from
+	// an answer this service cannot read: the read-only gauge is 0 for both, this is above zero
+	// only for the first.
 	writeFamily(&b, metricCapsFailedReads, "gauge",
 		"Consecutive failed capabilities re-reads since the last one that answered.")
 	writeSample(&b, metricCapsFailedReads, report.Capabilities.FailedReads)
@@ -121,6 +217,19 @@ func exposition(report health.Report) string {
 	writeSample(&b, metricTelemetryEvents, report.Telemetry.Invalid, "result", "invalid")
 	writeSample(&b, metricTelemetryEvents, report.Telemetry.Errors, "result", "error")
 
+	// The sample's own age, from the instant health publishes. A timestamp rather than an age,
+	// so the rule is `time() - this > 2 * interval`; zero means the loop has not answered since
+	// start, which the streak below is the alert for rather than an age measured from 1970.
+	writeFamily(&b, metricQueuesLastSuccess, "gauge",
+		"Unix seconds when the queue sampling loop last got an inspection, 0 when it never has.")
+	writeSample(&b, metricQueuesLastSuccess, int(report.Queues.SampledAt))
+
+	// The debounce's streak: one failed inspection keeps the last sample, so this above one is
+	// the difference between a sample the operator can still trust and a loop that is failing.
+	writeFamily(&b, metricQueueFailedSamples, "gauge",
+		"Consecutive failed queue inspections since the last one that answered.")
+	writeSample(&b, metricQueueFailedSamples, report.Queues.FailedSamples)
+
 	// A depth the driver could not report has no sample: writing it as 0 would claim the
 	// queue is empty when nobody knows.
 	writeFamily(&b, metricQueueJobs, "gauge",
@@ -137,6 +246,28 @@ func exposition(report health.Report) string {
 		}
 	}
 
+	// The backlog's age, not its depth: three jobs can be stalled for a day, and the unix instant
+	// health publishes needs arithmetic before a rule can use it. Only a queue whose driver
+	// reported the instant gets a sample, and an instant from this host's future is written as
+	// zero rather than as a negative age.
+	writeFamily(&b, metricQueueBacklogAge, "gauge",
+		"Seconds the oldest waiting job has been waiting, per queue; no sample when the driver could not report it.")
+	for _, depth := range sortedDepths(report.Queues.Depths) {
+		if depth.OldestPendingAt == nil {
+			continue
+		}
+		age := max(now.Unix()-*depth.OldestPendingAt, 0)
+		writeSample(&b, metricQueueBacklogAge, int(age), "queue", depth.Queue)
+	}
+
+	// Written for every supervisor, before its workers: a pool with no workers at all has no
+	// sample in the family below, and the shortfall rule reads this one to say so.
+	writeFamily(&b, metricSupervisorDesired, "gauge",
+		"Worker slots the supervisor was configured for, per supervisor.")
+	for _, supervisor := range report.Supervisors {
+		writeSample(&b, metricSupervisorDesired, supervisor.Desired, "supervisor", supervisor.ID)
+	}
+
 	writeFamily(&b, metricWorkers, "gauge", "Workers a supervisor has in each state.")
 	for _, supervisor := range report.Supervisors {
 		counts := make(map[string]int, len(supervisor.Workers))
@@ -146,6 +277,49 @@ func exposition(report health.Report) string {
 		for _, state := range slices.Sorted(maps.Keys(counts)) {
 			writeSample(&b, metricWorkers, counts[state], "supervisor", supervisor.ID, "state", state)
 		}
+	}
+
+	// One sample per configured pipeline, zero included: a rules file compares the count, and
+	// a pipeline that has not run is a zero rather than a missing series. Handled and discarded
+	// are lifetime counters read from their records in Redis, so a restart before the next scrape
+	// still moves them; failed is since this process started, which the help line of each family
+	// says and the health report repeats per pipeline (docs/adr/0015).
+	pipelines := sortedPipelines(report.Jobs)
+	writeFamily(&b, metricJobsHandled, "counter",
+		"Native jobs a handler completed and this runner acknowledged, per pipeline, since its record was created.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsHandled, pipeline.Handled.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsFailed, "counter",
+		"Native jobs whose handler failed and whose delivery stayed pending for a retry, per pipeline, since this process started.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsFailed, pipeline.Failed.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDiscarded, "counter",
+		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline, since the record was created.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsDiscarded, pipeline.Discarded.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDeadLettered, "counter",
+		"Native jobs that used their max_attempts and were moved to the dead-letter stream, per pipeline, since the stream was created. They wait there for a person; they are not lost.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDeadLetterBacklog, "gauge",
+		"Native jobs waiting in the dead-letter stream now, per pipeline. It falls when the stream is trimmed. No sample means Redis could not be read at the scrape.")
+	for _, pipeline := range pipelines {
+		if pipeline.DeadLetterBacklog != nil {
+			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "pipeline", pipeline.Pipeline)
+		}
+	}
+	writeFamily(&b, metricJobsDeadLetterBacklogReadOK, "gauge",
+		"Whether the dead-letter backlog could be read at the scrape, per pipeline: 1 when it was, 0 when Redis did not answer. A 0 means the backlog gauge is stale or absent, not that the stream is empty.")
+	for _, pipeline := range pipelines {
+		ok := 0
+		if pipeline.DeadLetterBacklog != nil {
+			ok = 1
+		}
+		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "pipeline", pipeline.Pipeline)
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and
@@ -163,6 +337,14 @@ func exposition(report health.Report) string {
 	}
 
 	return b.String()
+}
+
+// sortedPipelines orders the pipelines by name, so two scrapes of the same state are the same
+// bytes whatever order the configuration lists them in.
+func sortedPipelines(pipelines []health.JobPipeline) []health.JobPipeline {
+	ordered := slices.Clone(pipelines)
+	slices.SortFunc(ordered, func(a, b health.JobPipeline) int { return strings.Compare(a.Pipeline, b.Pipeline) })
+	return ordered
 }
 
 // sortedDepths orders the queues by name, so two scrapes of the same state are the same

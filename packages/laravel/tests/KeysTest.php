@@ -17,6 +17,16 @@ final class KeysTest extends TestCase
         $keys = new Keys('production', 'production');
 
         self::assertSame('gohorizon:production:production:events', $keys->events());
+        self::assertSame('gohorizon:production:production:jobs:provider-ingestion', $keys->jobs('provider-ingestion'));
+    }
+
+    public function test_it_rejects_an_unsafe_pipeline_segment(): void
+    {
+        $keys = new Keys('production', 'production');
+
+        $this->expectException(InvalidArgumentException::class);
+
+        $keys->jobs('Provider Ingestion:1');
     }
 
     public function test_it_slugifies_human_names(): void

@@ -28,7 +28,9 @@ func (idleProvider) Capabilities() (adapter.Capabilities, error) {
 	return adapter.Capabilities{Schema: adapter.SchemaVersion}, nil
 }
 
-func (idleProvider) CapabilityReadOnlySince() int64 { return 0 }
+func (idleProvider) CapabilityRead() health.CapabilityRead {
+	return health.CapabilityRead{Capabilities: adapter.Capabilities{Schema: adapter.SchemaVersion}}
+}
 
 func (idleProvider) Buckets(context.Context, metrics.Resolution, string, time.Time, time.Time) ([]metrics.Bucket, error) {
 	return nil, nil
@@ -58,8 +60,8 @@ func (idleProvider) FailedJobs(context.Context, adapter.FailedJobQuery) (adapter
 	return adapter.FailedJobsPage{}, nil
 }
 
-func (idleProvider) ReprobeCapabilities(context.Context) (adapter.Capabilities, error) {
-	return adapter.Capabilities{}, errors.New("this test computes nothing")
+func (idleProvider) ReprobeCapabilities(context.Context) health.CapabilityRead {
+	return health.CapabilityRead{Err: errors.New("this test computes nothing")}
 }
 
 // TestTrustedProxyCarriesTheClientAndTheTLS is the proxy path with nothing replaced: the

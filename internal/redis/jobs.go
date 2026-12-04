@@ -1,0 +1,380 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+)
+
+// The job transport (docs/adr/0015). It is a stream per pipeline with one consumer group, so
+// an entry no consumer acknowledged is visible as pending and can be claimed again: at-least-once
+// delivery, with the application's unique key making the repeat harmless.
+
+// Persistence is the part of the server's own configuration the job transport depends on. A
+// telemetry entry is an observation and can be lost; a job is work that has not run yet, and
+// nothing recreates it, so the stream it waits in has to survive a restart of Redis
+// (docs/adr/0015 item 4).
+type Persistence struct {
+	AOFEnabled      bool
+	MaxMemoryPolicy string
+}
+
+// RequireForJobs refuses a server whose durability cannot be trusted with a job stream. The
+// message names the INFO field and the fix, because the operator reading it is holding the
+// Redis configuration at the same time.
+func (p Persistence) RequireForJobs() error {
+	var problems []string
+	if !p.AOFEnabled {
+		problems = append(problems, "INFO persistence reports aof_enabled:0, so a published job is lost when Redis restarts; enable appendonly (appendonly yes, then CONFIG REWRITE)")
+	}
+	if strings.HasPrefix(p.MaxMemoryPolicy, "allkeys-") || strings.HasPrefix(p.MaxMemoryPolicy, "volatile-") {
+		problems = append(problems, fmt.Sprintf("maxmemory_policy is %q, which may evict a job stream before it is executed; use noeviction", p.MaxMemoryPolicy))
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("the jobs runtime refuses to start: %s (docs/adr/0015)", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// JobPersistence reads the two INFO sections the guard needs. INFO is answered by every Redis
+// and by Valkey, so no CONFIG permission is required of the service's user.
+func (c *Client) JobPersistence(ctx context.Context) (Persistence, error) {
+	persistenceInfo, err := c.rdb.Info(ctx, "persistence").Result()
+	if err != nil {
+		return Persistence{}, fmt.Errorf("read INFO persistence: %w", err)
+	}
+	memoryInfo, err := c.rdb.Info(ctx, "memory").Result()
+	if err != nil {
+		return Persistence{}, fmt.Errorf("read INFO memory: %w", err)
+	}
+	return ParsePersistence(persistenceInfo, memoryInfo), nil
+}
+
+// ParsePersistence reads the two INFO answers. It tolerates an answer without the fields —
+// an empty section reads as AOF off, which the guard refuses rather than assumes.
+func ParsePersistence(persistenceInfo, memoryInfo string) Persistence {
+	persistence := infoFields(persistenceInfo)
+	memory := infoFields(memoryInfo)
+	return Persistence{
+		AOFEnabled:      persistence["aof_enabled"] == "1",
+		MaxMemoryPolicy: memory["maxmemory_policy"],
+	}
+}
+
+// infoFields turns an INFO answer into its key/value lines. Values may contain colons (a
+// human-readable timestamp does), so only the first separator counts.
+func infoFields(info string) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(info, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields[name] = value
+	}
+	return fields
+}
+
+// countScript acknowledges entries of one pipeline and counts them in the same step, so a
+// crash between the two cannot leave the work gone and uncounted. It is one script for both
+// counters, the discarded count and the handled one. The count's type is checked before any
+// ack, so a key an operator overwrote rejects the whole script with nothing acknowledged.
+// The count follows the ack's own answer: an entry that is no longer pending was counted by
+// the step that acknowledged it, so a repeat reads the total instead of raising it.
+var countScript = goredis.NewScript(`
+local kind = redis.call('TYPE', KEYS[2]).ok
+if kind ~= 'none' and kind ~= 'string' then
+	return redis.error_reply('the count key ' .. KEYS[2] .. ' holds a ' .. kind)
+end
+for i = 2, #ARGV do
+	local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[i])
+	if acked > 0 then
+		redis.call('INCR', KEYS[2])
+	end
+end
+local current = redis.call('GET', KEYS[2])
+return tonumber(current) or 0
+`)
+
+// DiscardJobs acknowledges one entry this runner cannot route and counts it, returning the new
+// total. The record has no TTL, like the lock loss record: a count that expired is a discard
+// the next instance cannot report, and it is one integer per pipeline rather than a growing log.
+// A script that fails acknowledges nothing, so the entry stays pending and is delivered again.
+func (c *Client) DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	discarded, err := c.keys.JobsDiscarded(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, discarded}, group, id).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("discard job %s from %s: %w", id, stream, err)
+	}
+	return int(count), nil
+}
+
+// AckJobs acknowledges entries after their handler returned and counts them in the same step,
+// returning the new total: a crash between the two cannot lose a handled job, and a retried
+// delivery whose first acknowledgement failed is counted once, by the one that succeeded. An
+// entry that is never acknowledged stays pending and is claimed again, so only work whose
+// write has returned is acknowledged.
+func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	handled, err := c.keys.JobsHandled(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	args := make([]any, 1, len(ids)+1)
+	args[0] = group
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, handled}, args...).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
+	}
+	return int(count), nil
+}
+
+// HandledJobs reads one pipeline's handled count, zero for a deployment that has never
+// handled one: a missing key is not an error, it is the state before the first handled job.
+func (c *Client) HandledJobs(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsHandled(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.Get(ctx, key).Int()
+	if errors.Is(err, goredis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read handled jobs on %s: %w", key, err)
+	}
+	return count, nil
+}
+
+// DiscardedJobs reads one pipeline's discarded count, zero for a deployment that has never
+// discarded: a missing key is not an error, it is the state before the first discard.
+func (c *Client) DiscardedJobs(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsDiscarded(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.Get(ctx, key).Int()
+	if errors.Is(err, goredis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read discarded jobs on %s: %w", key, err)
+	}
+	return count, nil
+}
+
+// EnsureJobsGroup creates the consumer group that reads one pipeline's job stream, and the
+// stream itself when it does not exist yet. An existing group is not an error, so a restarted
+// runner resumes the entries it has not acknowledged.
+func (c *Client) EnsureJobsGroup(ctx context.Context, pipeline, group string) error {
+	if group == "" {
+		return errors.New("consumer group must not be empty")
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return err
+	}
+	err = c.rdb.XGroupCreateMkStream(ctx, stream, group, "0").Err()
+	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+		return fmt.Errorf("create consumer group %q on %s: %w", group, stream, err)
+	}
+	return nil
+}
+
+// ReadJobsGroup reads at most count entries for one consumer. id is ">" for entries no
+// consumer has seen; "0" replays this consumer's own pending entries. A negative block
+// returns immediately; zero blocks until an entry arrives.
+func (c *Client) ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]StreamMessage, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	streams, err := c.rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
+		Group:    group,
+		Consumer: consumer,
+		Streams:  []string{stream, id},
+		Count:    count,
+		Block:    block,
+	}).Result()
+	if errors.Is(err, goredis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read group %q from %s: %w", group, stream, err)
+	}
+
+	var messages []StreamMessage
+	for _, batch := range streams {
+		messages = append(messages, streamMessages(batch.Messages)...)
+	}
+	return messages, nil
+}
+
+// ClaimJobsGroup takes over entries that have been pending longer than minIdle, whoever
+// delivered them: that is how work left by a runner that stopped, or by a consumer that read
+// an entry and died before acknowledging it, is retried instead of waiting forever. Entries
+// claimed here belong to this consumer afterwards, so the same ack applies.
+func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]StreamMessage, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	if minIdle < 0 {
+		return nil, fmt.Errorf("claim idle must be zero or positive, got %s", minIdle)
+	}
+	// "0-0" starts at the first pending entry: with a small count the claim walks the pending
+	// list rather than skipping any. An empty list answers with no messages, not an error.
+	messages, _, err := c.rdb.XAutoClaim(ctx, &goredis.XAutoClaimArgs{
+		Stream:   stream,
+		Group:    group,
+		Consumer: consumer,
+		MinIdle:  minIdle,
+		Start:    "0-0",
+		Count:    count,
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("claim pending entries of group %q on %s: %w", group, stream, err)
+	}
+	return streamMessages(messages), nil
+}
+
+// maxDeadLetterReasonBytes bounds the reason a dead-lettered entry carries. The reason is a
+// handler's error text, which a handler does not bound, and a dead-letter entry should stay the
+// size of the job it records.
+const maxDeadLetterReasonBytes = 1024
+
+// deadLetterCountLua makes the durable dead-letter count exist before it is read or moved. A
+// deployment that dead-lettered before the count existed has its entries in the stream alone, so
+// the first read or move seeds the count from the stream's length, once. The count's type is
+// checked first, like countScript's: a key an operator overwrote fails the script, it is not
+// silently replaced. The arguments are the Lua expressions that name the stream and the count in
+// the calling script's KEYS.
+func deadLetterCountLua(stream, count string) string {
+	return `
+local kind = redis.call('TYPE', ` + count + `).ok
+if kind ~= 'none' and kind ~= 'string' then
+	return redis.error_reply('the count key ' .. ` + count + ` .. ' holds a ' .. kind)
+end
+if redis.call('EXISTS', ` + count + `) == 0 then
+	redis.call('SET', ` + count + `, redis.call('XLEN', ` + stream + `))
+end
+`
+}
+
+// deadLetterScript copies an entry to the dead-letter stream, counts it and acknowledges it, only
+// when the entry is still pending for this group and has been delivered at least max_attempts
+// times. The delivery count is read inside the script, so the decision and the copy see the same
+// state: a crash cannot leave the job acknowledged but not copied, and a retry cannot copy it
+// twice. An entry that is not pending was already acknowledged, and nothing is copied. The count
+// is seeded before the copy, so a missing count takes its value from the stream as it was.
+var deadLetterScript = goredis.NewScript(`
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 then
+	return 0
+end
+local attempts = tonumber(pending[1][4])
+if attempts < tonumber(ARGV[3]) then
+	return 0
+end
+` + deadLetterCountLua("KEYS[2]", "KEYS[3]") + `
+redis.call('XADD', KEYS[2], '*', 'payload', ARGV[5], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4])
+redis.call('INCR', KEYS[3])
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`)
+
+// deadLetteredCountScript reads the durable dead-letter count, seeding it first when it does not
+// exist yet. KEYS[1] is the dead-letter stream and KEYS[2] the count.
+var deadLetteredCountScript = goredis.NewScript(`
+` + deadLetterCountLua("KEYS[1]", "KEYS[2]") + `
+return tonumber(redis.call('GET', KEYS[2])) or 0
+`)
+
+// DeadLetterJob moves one entry to the dead-letter stream and acknowledges it, once it has been
+// delivered maxAttempts times (docs/adr/0016). It reports whether the entry was dead-lettered: false
+// means the entry has attempts left, or is no longer pending, and it stays where it was. maxAttempts
+// must be positive; zero means no limit, and the caller must not ask for one.
+func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error) {
+	if maxAttempts <= 0 {
+		return false, fmt.Errorf("dead-lettering needs a positive attempt limit, got %d", maxAttempts)
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return false, err
+	}
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return false, err
+	}
+	deadLettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return false, err
+	}
+	if len(reason) > maxDeadLetterReasonBytes {
+		reason = reason[:maxDeadLetterReasonBytes]
+	}
+	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered}, group, id, maxAttempts, reason, payload).Int()
+	if err != nil {
+		return false, fmt.Errorf("dead-letter job %s from %s: %w", id, stream, err)
+	}
+	return moved == 1, nil
+}
+
+// DeadLetteredJobs reads how many entries one pipeline has dead-lettered, the lifetime total. It is
+// the durable count, not the stream's length: an operator may trim the stream once its entries are
+// dealt with, and the total must not fall with them. A pipeline that dead-lettered before the count
+// existed is seeded from the stream on this first read; a missing stream is zero.
+func (c *Client) DeadLetteredJobs(ctx context.Context, pipeline string) (int, error) {
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	deadLettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := deadLetteredCountScript.Run(ctx, c.rdb, []string{dead, deadLettered}).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("read dead-lettered jobs on %s: %w", dead, err)
+	}
+	return int(count), nil
+}
+
+// DeadLetterBacklog reads how many entries are in one pipeline's dead-letter stream now: the
+// entries that still wait for a person. It falls when an operator trims the stream, which is why
+// it is not the lifetime total. A missing stream is zero.
+func (c *Client) DeadLetterBacklog(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.XLen(ctx, key).Result()
+	if err != nil {
+		return 0, fmt.Errorf("read the dead-letter backlog on %s: %w", key, err)
+	}
+	return int(count), nil
+}

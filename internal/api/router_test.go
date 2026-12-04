@@ -24,6 +24,9 @@ type stubProvider struct {
 
 	// The instant the provider reports for a deployment it presents as read-only.
 	readOnlySince int64
+	// When the provider says the loop last got an answer, and what that answer contradicts.
+	lastReadAt    int64
+	contradiction string
 
 	// The last metrics query, so a test can check what the handler parsed.
 	resolution metrics.Resolution
@@ -64,17 +67,32 @@ type stubProvider struct {
 	reprobed     adapter.Capabilities
 	reprobeErr   error
 	reprobeReads int
+	// capabilityReads counts the snapshots the descriptor handler asked for, so a document built
+	// from more than one read is a difference rather than a matter of inspection.
+	capabilityReads int
 }
 
 func (s *stubProvider) Report() health.Report { return s.report }
 
 func (s *stubProvider) Capabilities() (adapter.Capabilities, error) { return s.caps, s.capsErr }
 
-func (s *stubProvider) CapabilityReadOnlySince() int64 { return s.readOnlySince }
+func (s *stubProvider) CapabilityRead() health.CapabilityRead {
+	s.capabilityReads++
+	return health.CapabilityRead{
+		Capabilities:  s.caps,
+		Err:           s.capsErr,
+		LastReadAt:    s.lastReadAt,
+		ReadOnlySince: s.readOnlySince,
+		Contradiction: s.contradiction,
+	}
+}
 
-func (s *stubProvider) ReprobeCapabilities(context.Context) (adapter.Capabilities, error) {
+func (s *stubProvider) ReprobeCapabilities(context.Context) health.CapabilityRead {
 	s.reprobeReads++
-	return s.reprobed, s.reprobeErr
+	// A real re-read publishes what it read, so the stub does too: what follows is the document
+	// that read produced.
+	s.caps, s.capsErr = s.reprobed, s.reprobeErr
+	return s.CapabilityRead()
 }
 
 func (s *stubProvider) Buckets(_ context.Context, resolution metrics.Resolution, queue string, from, to time.Time) ([]metrics.Bucket, error) {
@@ -271,6 +289,11 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 		Status: "ok",
 		Queues: health.Queues{
 			Connection: "redis",
+			// A kept sample with one failed attempt behind it: the counts, the instant they were
+			// taken and the streak all travel, so a client can say how old the answer is without
+			// asking health twice.
+			SampledAt:     1763600060,
+			FailedSamples: 1,
 			Depths: []health.QueueDepth{
 				{Queue: "default", Pending: &pending, Reserved: &reserved, Delayed: &delayed, OldestPendingAt: &oldest},
 				{Queue: "sync-only", OldestPendingError: "RedisException"},
@@ -284,9 +307,11 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 
 	var payload struct {
 		Queues struct {
-			Connection string `json:"connection"`
-			Error      string `json:"error"`
-			Depths     []struct {
+			Connection    string `json:"connection"`
+			Error         string `json:"error"`
+			SampledAt     int64  `json:"sampled_at"`
+			FailedSamples int    `json:"failed_samples"`
+			Depths        []struct {
 				Queue              string `json:"queue"`
 				Pending            *int   `json:"pending"`
 				Reserved           *int   `json:"reserved"`
@@ -301,6 +326,9 @@ func TestHealthExposesQueueDepth(t *testing.T) {
 	}
 	if payload.Queues.Connection != "redis" || payload.Queues.Error != "" {
 		t.Errorf("queues = %+v, want the inspection's connection and no error", payload.Queues)
+	}
+	if payload.Queues.SampledAt != 1763600060 || payload.Queues.FailedSamples != 1 {
+		t.Errorf("queues = %+v, want the sample's instant and the streak beside it", payload.Queues)
 	}
 	if len(payload.Queues.Depths) != 2 {
 		t.Fatalf("depths = %+v, want both queues", payload.Queues.Depths)

@@ -1,0 +1,158 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GoHorizon\Laravel\Tests;
+
+use GoHorizon\Laravel\GoHorizonServiceProvider;
+use GoHorizon\Laravel\Jobs\JobPublisher;
+use GoHorizon\Laravel\Redis\Keys;
+use Illuminate\Contracts\Redis\Factory;
+use InvalidArgumentException;
+use Orchestra\Testbench\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
+
+final class JobPublisherTest extends TestCase
+{
+    protected function getPackageProviders($app): array
+    {
+        return [GoHorizonServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('gohorizon.application', 'production');
+        $app['config']->set('gohorizon.environment', 'production');
+        $app['config']->set('gohorizon.telemetry.enabled', false);
+    }
+
+    /**
+     * The whole cross-language contract in one test: the stream key, the entry's
+     * `payload` field, and the envelope the Go runner decodes. Its Go counterpart is
+     * internal/jobs/envelope_test.go; changing either side is a protocol change.
+     */
+    public function test_it_writes_the_envelope_the_go_runner_reads_under_payload(): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        $jobID = $publisher->publish(
+            'provider-ingestion',
+            'provider.fetch-and-store',
+            'provider-a:record:12345',
+            ['source' => 'provider-a', 'record_id' => '12345', 'data' => ['total' => 420]],
+            120,
+        );
+
+        self::assertCount(1, $redis->commands);
+        $command = $redis->commands[0];
+
+        self::assertSame('XADD', $command[0]);
+        self::assertSame('gohorizon:production:production:jobs:provider-ingestion', $command[1]);
+        self::assertSame('*', $command[2]);
+        self::assertSame('payload', $command[3]);
+        self::assertNotContains('MAXLEN', $command, 'a published job is not an observation to trim');
+
+        $envelope = json_decode($command[4], true, flags: JSON_THROW_ON_ERROR);
+
+        self::assertSame(1, $envelope['protocol_version']);
+        self::assertMatchesRegularExpression('/^[0-9A-HJKMNP-TV-Z]{26}$/', $envelope['job_id']);
+        self::assertSame($envelope['job_id'], $jobID);
+        self::assertSame('production', $envelope['application']);
+        self::assertSame('provider-ingestion', $envelope['pipeline']);
+        self::assertSame('provider.fetch-and-store', $envelope['handler']);
+        self::assertSame('provider-a:record:12345', $envelope['idempotency_key']);
+        self::assertSame(['timeout_seconds' => 120], $envelope['limits']);
+        self::assertSame(['source' => 'provider-a', 'record_id' => '12345', 'data' => ['total' => 420]], $envelope['payload']);
+    }
+
+    public function test_the_bounded_retention_is_the_go_envelopes_limit(): void
+    {
+        self::assertSame(1048576, JobPublisher::MaxPayloadBytes);
+        self::assertSame(200, JobPublisher::MaxKeyBytes);
+        self::assertSame(1, JobPublisher::ProtocolVersion);
+    }
+
+    public function test_the_container_supplies_a_publisher(): void
+    {
+        self::assertInstanceOf(JobPublisher::class, $this->app->make(JobPublisher::class));
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>, 1: string}>
+     */
+    public static function unwritableJobs(): array
+    {
+        return [
+            'pipeline that would escape its key' => [['pipeline' => 'Provider Ingestion:1'], 'pipeline'],
+            'handler that is not a name' => [['handler' => 'a b'], 'handler'],
+            'missing idempotency key' => [['idempotencyKey' => ''], 'idempotency key'],
+            'idempotency key past the bound' => [['idempotencyKey' => str_repeat('k', 201)], 'idempotency key'],
+            'negative timeout' => [['timeoutSeconds' => -1], 'timeout_seconds'],
+            'no payload' => [['payload' => []], 'payload'],
+            'payload that is a list' => [['payload' => ['provider-a', '12345']], 'must be a JSON object'],
+            'payload with a numeric source' => [['payload' => ['source' => 42, 'record_id' => '1', 'data' => []]], 'source as a non-empty string'],
+            'payload without a record id' => [['payload' => ['source' => 'provider-a', 'data' => []]], 'record_id'],
+            'payload without data' => [['payload' => ['source' => 'provider-a', 'record_id' => '1']], 'requires data'],
+            'payload whose observed_at is not RFC 3339' => [['payload' => ['source' => 'provider-a', 'record_id' => '1', 'observed_at' => 'yesterday', 'data' => []]], 'RFC 3339'],
+            'payload past the bound' => [['payload' => [
+                'source' => 'provider-a',
+                'record_id' => '12345',
+                'data' => str_repeat('x', 1048577),
+            ]], 'larger than'],
+        ];
+    }
+
+    /**
+     * Every refusal happens before the connection is asked for anything, so a producer's
+     * mistake never reaches Redis.
+     *
+     * @param  array<string, mixed>  $overrides
+     */
+    #[DataProvider('unwritableJobs')]
+    public function test_it_refuses_a_job_the_runner_could_not_read(array $overrides, string $expected): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        try {
+            $publisher->publish(
+                (string) ($overrides['pipeline'] ?? 'provider-ingestion'),
+                (string) ($overrides['handler'] ?? 'provider.fetch-and-store'),
+                (string) ($overrides['idempotencyKey'] ?? 'provider-a:record:12345'),
+                (array) ($overrides['payload'] ?? ['source' => 'provider-a', 'record_id' => '12345']),
+                (int) ($overrides['timeoutSeconds'] ?? 0),
+            );
+            self::fail('the publisher accepted a job the runner could not read');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString($expected, $e->getMessage());
+        }
+
+        self::assertSame([], $redis->commands, 'a refused job must not reach Redis');
+    }
+}
+
+/**
+ * RecordingRedis is the Factory and the connection in one: it records the raw commands the
+ * publisher issues, so the test proves what lands in Redis without a server.
+ */
+final class RecordingRedis implements Factory
+{
+    /** @var list<array<int, string>> */
+    public array $commands = [];
+
+    public function connection($name = null): self
+    {
+        return $this;
+    }
+
+    /**
+     * @param  array<int, string>  $command
+     */
+    public function executeRaw(array $command): int
+    {
+        $this->commands[] = $command;
+
+        return 1;
+    }
+}

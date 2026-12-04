@@ -42,7 +42,17 @@ Milestones 1 and 2 are implemented, and Milestone 3 is in progress — authentic
   `oldest_pending_error` when the driver could not answer that. Counts a driver cannot
   report are `null`, and a missing package or failing command only fills in
   `queues.error` — the status stays `ok`, so a health check cannot restart healthy
-  workers over a failed inspection.
+  workers over a failed inspection. The counts are a dated sample: `sampled_at` is when
+  they were read, so a sampling loop that stopped is visible instead of publishing its
+  last observation as if it were current, and `failed_samples` counts the consecutive
+  samples that could not answer. One failure is a blip and keeps the last sample with
+  its instant; a second publishes the reason and drops the counts, because a depth
+  nobody can refresh is not a current answer (docs/adr/0014 has the same rule for the
+  descriptor). All three facts are alertable: `/metrics` exports the sample's instant
+  (`gohorizon_queues_last_success_timestamp_seconds`), the streak
+  (`gohorizon_queues_failed_samples`) and the backlog's age per queue
+  (`gohorizon_queue_oldest_pending_age_seconds`), with rules for a stale loop, a confirmed run
+  of failures and a backlog older than fifteen minutes (docs/runbook.md).
 - Failed jobs: `php artisan gohorizon:failed:list --json` reads the application's own
   failed store through its configured failer, and `GET /api/v1/failed` pages it newest first,
   so the screen and the retry/delete actions name the same records (docs/adr/0013). A database
@@ -63,9 +73,13 @@ Milestones 1 and 2 are implemented, and Milestone 3 is in progress — authentic
   not the only gate: the retry, delete and restart routes   answer 503 with that same reason when
   the descriptor is unavailable, so a caller that kept a control is refused it by the service.
   The map is derived from what the payload says, not only from whether it parsed: `telemetry`
-  follows the reported stream and `inspect_queues` follows the connections' drivers, and every
+  follows the reported stream and `inspect_queues` follows the connections' drivers. Every
   withheld entry carries its reason in `operation_reasons`, so a screen the deployment cannot
   fill is withheld with the fact that withheld it rather than as a read-only deployment.
+  `operation_consequences` covers the other kind of fact: an operation that is still offered but
+  does more than its name says — without pcntl a restart is an immediate kill, and the entry says
+  the running job is lost. The restart stays offered there, because a deployment with no
+  enforceable timeout has no other way to recover a wedged worker.
   The state is also on `/api/v1/health` (`capabilities`) and in the scrape as
   `gohorizon_capabilities_available` / `gohorizon_capabilities_failed_reads`, so a read-only
   deployment is alertable without reading the log. The package reports the versions its

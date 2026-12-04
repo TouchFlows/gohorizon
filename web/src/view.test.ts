@@ -9,6 +9,8 @@ import {
   formatSpan,
   queueError,
   queueRows,
+  queueSample,
+  queueStaleAfterSeconds,
   supervisorSummary,
 } from './view'
 
@@ -122,6 +124,61 @@ describe('queueError', () => {
   })
 })
 
+// The page has to say what the alerts fire on: a sample the loop stopped refreshing, and a run of
+// inspections that could not answer. Both thresholds are the rules' own numbers.
+describe('queueSample', () => {
+  const now = 1_763_000_000_000
+  const nowSeconds = Math.floor(now / 1000)
+
+  it('dates a sample that answered and carries no streak', () => {
+    const sample = queueSample({ sampled_at: nowSeconds - 4, failed_samples: 0, depths: [] }, now)
+
+    expect(sample).toEqual({ line: 'Depths sampled just now.', stale: false, failing: false })
+  })
+
+  it('marks a sample older than the stale alert without inventing one for a missing timestamp', () => {
+    const fresh = queueSample(
+      { sampled_at: nowSeconds - queueStaleAfterSeconds, depths: [] },
+      now,
+    )
+    const stale = queueSample(
+      { sampled_at: nowSeconds - queueStaleAfterSeconds - 1, depths: [] },
+      now,
+    )
+
+    expect(fresh.stale).toBe(false)
+    expect(stale).toEqual({
+      line: 'Depths sampled 2m ago.',
+      stale: true,
+      failing: false,
+    })
+  })
+
+  it('keeps a blip beside the sample it kept, and calls the confirmed streak failing', () => {
+    const blip = queueSample({ sampled_at: nowSeconds - 300, failed_samples: 1, depths: [] }, now)
+    const failing = queueSample({ sampled_at: 0, failed_samples: 2, depths: null }, now)
+
+    expect(blip).toEqual({
+      line: 'Depths sampled 5m ago. 1 inspection since then has failed.',
+      stale: true,
+      failing: false,
+    })
+    expect(failing).toEqual({
+      line: 'No current sample. 2 inspections in a row have failed.',
+      stale: false,
+      failing: true,
+    })
+  })
+
+  it('says nothing was ever sampled when neither a sample nor a failure exists', () => {
+    expect(queueSample({ depths: null }, now)).toEqual({
+      line: 'No queue sample has been taken yet.',
+      stale: false,
+      failing: false,
+    })
+  })
+})
+
 describe('supervisorSummary', () => {
   const oneWorker = { count: 1, running: 1, desired: 1, crashed: 0, crashLooping: 0 }
 
@@ -211,6 +268,27 @@ describe('buildOverview', () => {
     expect(model.healthy).toBe(false)
     expect(model.lock).toEqual({ ok: false, label: 'lost', detail: 'lock renewal failed' })
     expect(model.telemetryFailure).toBe('redis is down')
+  })
+
+  it('carries the queue sample, so a stale one is not drawn as current', () => {
+    const now = 1_763_000_000_000
+    const model = buildOverview(
+      report({
+        queues: {
+          connection: 'redis',
+          sampled_at: Math.floor(now / 1000) - 400,
+          failed_samples: 1,
+          depths: [],
+        },
+      }),
+      now,
+    )
+
+    expect(model.queueSample).toEqual({
+      line: 'Depths sampled 6m ago. 1 inspection since then has failed.',
+      stale: true,
+      failing: false,
+    })
   })
 
   it('surfaces a failed inspection instead of an empty queue list that looks healthy', () => {

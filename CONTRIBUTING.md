@@ -7,13 +7,15 @@ Thank you for considering a contribution. GoHorizon is intended to become a depe
 1. Read the README and current roadmap.
 2. Search existing issues and pull requests before opening a duplicate.
 3. For substantial changes, open an issue or discussion first so the design can be agreed before significant work begins.
-4. Read the license. GoHorizon ships under the [PolyForm Noncommercial License 1.0.0](LICENSE): noncommercial use, changes and redistribution are free, and commercial use requires a license from the maintainer. Contributions are accepted under those same terms, so do not submit work you cannot license that way — and say so in the pull request if an employer or another party holds rights in it.
+4. Read the license. GoHorizon is licensed under the [Apache License 2.0](LICENSE). Contributions are accepted under the same license. Sign off every commit with `git commit -s` to certify the [Developer Certificate of Origin](https://developercertificate.org/). Do not submit work you cannot license that way, and say so in the pull request if an employer or another party holds rights in it.
 
 ## Development setup
 
-You need Go at the version in `go.mod`, Node 26 for the dashboard, PHP with `pcntl` and Composer for
+You need Go at the version in `go.mod`, Node for the dashboard, PHP with `pcntl` and Composer for
 the Laravel package and the acceptance suite, and a Redis instance on `127.0.0.1:6379` for the
-acceptance suite, which uses database 15. The commands below are the ones CI runs
+acceptance suite, which uses database 15. Run `nvm use` (from the repository root or `web/`) to pick
+up `.nvmrc`, which is also what CI reads; each npm project's `engine-strict` setting makes `npm ci` fail
+rather than warn on a different Node. The commands below are the ones CI runs
 (`.github/workflows/ci.yml`), so a change that passes them locally should pass there.
 
 ### Control plane (Go)

@@ -1,0 +1,117 @@
+name: Rehearsal
+
+# The lock-loss rehearsal fixture (tests/rehearsal) starts a real Prometheus, Alertmanager, Redis
+# and the compiled supervisor, then waits out the shipped holds — about four minutes of wall clock
+# for five scenarios. It stays out of ci.yml, which gates every push, for three reasons: the value
+# is the *passage of time* (a one-minute loss hold, a 45-second fence allowance) rather than the
+# code under review, so it cannot be made faster without rehearsing different rules; it starts
+# three binaries and a PHP application on ports a shared runner may not have free; and a failure
+# here would block a documentation-only commit that cannot have changed an alert. Nightly keeps the
+# rules from drifting away from the measurements the ADR quotes, without charging that to each push.
+on:
+  schedule:
+    # Early morning UTC, once a day. The rehearsal is not time-of-day sensitive; the hour only keeps
+    # it clear of the day's pushes.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One rehearsal at a time: the fixture starts Prometheus, Alertmanager and Redis on ports it reserves
+# from the OS, and a second run on the same machine would still double the load for no extra signal.
+concurrency:
+  group: rehearsal
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    name: Lock-loss rehearsal fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      # The same versions ci.yml checks the rules with, and the ones the ADR's numbers were measured
+      # against, so a nightly failure is about the rules rather than about a newer Prometheus.
+      PROMETHEUS_VERSION: "3.16.0"
+      ALERTMANAGER_VERSION: "0.28.1"
+      PHP_VERSION: "8.4"
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # PHP is pinned by the action rather than taken from the runner image: the nightly should
+      # fail because a rehearsal regressed, not because a runner image moved to a new PHP. The pin
+      # follows the fixture's lock file, not its `php: ^8.3` floor: the locked Symfony 8.1 needs
+      # >= 8.4.1, which is what the runner image's ondrej PPA provided until now.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer
+          coverage: none
+
+      - name: Check the pinned PHP
+        run: |
+          set -euo pipefail
+          php -v
+          installed="$(php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')"
+          if [ "$installed" != "$PHP_VERSION" ]; then
+            echo "::error::PHP $installed is installed, but the rehearsal pins $PHP_VERSION"
+            exit 1
+          fi
+
+      # Redis is installed here because the runner image does not promise it; the fixture starts
+      # its own instance on a port it reserves, so this is the only binary it needs.
+      - name: Install Redis
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          redis-server --version
+
+      # The supervisor the real-binary scenarios run supervises this application, so its
+      # dependencies have to be installed exactly as the acceptance suite installs them.
+      - name: Install the acceptance fixture
+        working-directory: tests/fixtures/laravel-app
+        run: |
+          composer validate --strict --no-check-all --no-check-publish
+          composer install --no-interaction --no-progress
+
+      - name: Install the rehearsal binaries
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/prometheus.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL -o /tmp/alertmanager.tar.gz \
+            "https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz"
+          tar -xzf /tmp/prometheus.tar.gz -C /tmp
+          tar -xzf /tmp/alertmanager.tar.gz -C /tmp
+          /tmp/prometheus-${PROMETHEUS_VERSION}.linux-amd64/prometheus --version
+          /tmp/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/alertmanager --version
+
+      # The fixture skips when a binary, PHP or Redis is missing, which would make a green nightly
+      # prove nothing — the same rule the acceptance suite follows in ci.yml. Fail on a skip.
+      - name: Rehearsal fixture
+        run: |
+          set -euo pipefail
+          export PROMETHEUS_BIN="/tmp/prometheus-${PROMETHEUS_VERSION}.linux-amd64/prometheus"
+          export ALERTMANAGER_BIN="/tmp/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/alertmanager"
+          set -o pipefail
+          go test -tags rehearsal -count=1 -v -timeout 18m ./tests/rehearsal 2>&1 | tee rehearsal.log
+          if grep -q -- '--- SKIP' rehearsal.log; then
+            echo "::error::the rehearsal fixture skipped: Prometheus, Alertmanager, Redis or PHP was unavailable"
+            exit 1
+          fi
+
+      # A nightly that fails at 3am is read the next morning, so keep the log with the run.
+      - name: Keep the log when it fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-log
+          path: rehearsal.log

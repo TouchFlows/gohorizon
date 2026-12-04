@@ -23,8 +23,10 @@ import (
 	"github.com/gohorizon/gohorizon/internal/api"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/supervisor"
 	"github.com/gohorizon/gohorizon/internal/version"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 func main() {
@@ -111,7 +113,25 @@ func runService(path string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	service, err := supervisor.New(ctx, cfg, log)
+	// The native job handlers this build implements. A configured pipeline with no handler here
+	// refuses startup inside the service, so an empty map is the honest default when nothing is
+	// configured (docs/adr/0015 item 6).
+	handlers := map[string]jobs.Handler{}
+	closeSinks := func() error { return nil }
+	if app := cfg.Application(); app != nil && len(app.Pipelines) > 0 {
+		handlers, closeSinks, err = provider.NewHandlers(ctx, *app)
+		if err != nil {
+			log.Error("the native job runtime is not usable", "error", err)
+			return 1
+		}
+	}
+	defer func() {
+		if err := closeSinks(); err != nil {
+			log.Warn("could not close the job database connections", "error", err)
+		}
+	}()
+
+	service, err := supervisor.New(ctx, cfg, log, supervisor.WithHandlers(handlers))
 	if err != nil {
 		log.Error("could not start", "error", err)
 		return 1

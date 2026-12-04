@@ -1,0 +1,470 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/gohorizon/gohorizon/internal/redis"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
+)
+
+const (
+	// DefaultConcurrency bounds how many handlers run at once. It is a start, not a tuning:
+	// the pipeline's own limits arrive with the config surface (docs/adr/0015 item 3).
+	DefaultConcurrency = 8
+	// DefaultBatch is how many entries one read asks for.
+	DefaultBatch = 16
+	// DefaultBlock is how long an empty read waits before returning.
+	DefaultBlock = 2 * time.Second
+	// DefaultClaimIdle is how long an entry may stay pending before this runner takes it
+	// back. It has to exceed the longest attempt the pipeline allows, or two runners would
+	// work the same job at once.
+	DefaultClaimIdle = 5 * time.Minute
+	// DefaultShutdownGrace bounds what an in-flight handler may still do once the runner has
+	// stopped reading: a job that has begun its write finishes it, and the acknowledgement
+	// that follows is not dropped by the stop.
+	DefaultShutdownGrace = 30 * time.Second
+	// DefaultTimeoutSeconds bounds one attempt when the envelope asks for nothing else.
+	DefaultTimeoutSeconds = 300
+	// ackTimeout bounds the acknowledgement write itself, which must not be the caller's
+	// cancelled context: the whole point is that a finished job is not redelivered because the
+	// service stopped at that instant.
+	ackTimeout = 5 * time.Second
+	// countTimeout bounds the reads and writes that keep the handled and discarded counts
+	// across restarts. They are the acknowledgement's bound, not the caller's: a write that
+	// arrives during a stop still has to land, or the restart it races would hide it.
+	countTimeout = 5 * time.Second
+	// minBackoff and maxBackoff pace a Redis that is not answering, as they do for the
+	// telemetry consumer: retries stay in this runner and never reach the supervisors.
+	minBackoff = 100 * time.Millisecond
+	maxBackoff = 5 * time.Second
+)
+
+// Stream is the Redis surface a Runner needs: the delivery itself, and the count that says a
+// discarded delivery will never run. *redis.Client implements it; tests supply a fake, so the
+// runner's ordering is provable without a server.
+type Stream interface {
+	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
+	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
+	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
+	// AckJobs acknowledges entries and counts them in the same step, returning the new
+	// total: a retried delivery whose first ack failed is one.
+	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
+	// HandledJobs is how many entries this pipeline has handled, from the record that
+	// survives a restart; zero means it never has.
+	HandledJobs(ctx context.Context, pipeline string) (int, error)
+	// DiscardedJobs is how many entries this pipeline has discarded, from the record that
+	// survives a restart; zero means it never has.
+	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
+	// DiscardJobs acknowledges one entry it cannot route and counts it in the same step,
+	// returning the new total, which a restart does not reset.
+	DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error)
+	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream and
+	// acknowledges it, in one step, reporting whether it did (docs/adr/0016).
+	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error)
+	// DeadLetteredJobs is how many entries this pipeline has dead-lettered in total, from the
+	// durable count that survives a restart and a trim; zero means it never has.
+	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
+	// DeadLetterBacklog is how many entries are in this pipeline's dead-letter stream now.
+	DeadLetterBacklog(ctx context.Context, pipeline string) (int, error)
+}
+
+// Spec configures one pipeline's runner.
+type Spec struct {
+	Application string
+	Pipeline    string
+	// Group is the consumer group's name, from keys.JobsGroup.
+	Group    string
+	Consumer string
+	// Handlers routes an envelope's handler name to its implementation.
+	Handlers map[string]jobs.Handler
+
+	Concurrency   int
+	Batch         int64
+	Block         time.Duration
+	ClaimIdle     time.Duration
+	ShutdownGrace time.Duration
+	// TimeoutSeconds is the attempt bound for an envelope that asks for none.
+	TimeoutSeconds int
+
+	Logger *slog.Logger
+}
+
+// Stats is what this runner has observed since it started.
+type Stats struct {
+	// Handled counts the deliveries whose handler returned and which the acknowledgement
+	// counted: a retried delivery whose first ack failed is one, not two, and the count is
+	// written by the same step that acknowledges, so a crash between them cannot lose a
+	// handled job and the record outlives the process.
+	Handled int
+	// Failed is per run: it counts the attempts whose handler failed, not the jobs.
+	Failed int
+	// Discarded counts the entries acknowledged without being handled, because a redelivery
+	// could not fix them: a malformed envelope, another pipeline's job, or an unregistered
+	// handler. It is written by the same step that acknowledges, like Handled.
+	Discarded int
+	// DeadLettered counts the entries moved to the dead-letter stream after their attempts reached
+	// the envelope's max_attempts (docs/adr/0016). It starts from the stream's length, so like
+	// Handled and Discarded it is the pipeline's lifetime total, not this run's.
+	DeadLettered int
+}
+
+// Runner consumes one pipeline's stream and executes what it finds.
+type Runner struct {
+	streams Stream
+	spec    Spec
+	log     *slog.Logger
+
+	mu    sync.Mutex
+	stats Stats
+}
+
+// New validates the spec and returns a runner.
+func New(streams Stream, spec Spec) (*Runner, error) {
+	if streams == nil {
+		return nil, errors.New("job runner requires a stream")
+	}
+	if spec.Pipeline == "" {
+		return nil, errors.New("job runner requires a pipeline")
+	}
+	if spec.Group == "" {
+		return nil, errors.New("job runner requires a consumer group")
+	}
+	if spec.Consumer == "" {
+		return nil, errors.New("job runner requires a consumer name")
+	}
+	if len(spec.Handlers) == 0 {
+		return nil, errors.New("job runner requires at least one handler")
+	}
+	for name, handler := range spec.Handlers {
+		if name == "" || handler == nil {
+			return nil, fmt.Errorf("job runner has a handler without a name")
+		}
+	}
+	if spec.Concurrency == 0 {
+		spec.Concurrency = DefaultConcurrency
+	}
+	if spec.Concurrency < 0 {
+		return nil, fmt.Errorf("job runner concurrency must be zero or positive, got %d", spec.Concurrency)
+	}
+	if spec.Batch <= 0 {
+		spec.Batch = DefaultBatch
+	}
+	if spec.Block <= 0 {
+		spec.Block = DefaultBlock
+	}
+	if spec.ClaimIdle <= 0 {
+		spec.ClaimIdle = DefaultClaimIdle
+	}
+	if spec.ShutdownGrace <= 0 {
+		spec.ShutdownGrace = DefaultShutdownGrace
+	}
+	if spec.TimeoutSeconds <= 0 {
+		spec.TimeoutSeconds = DefaultTimeoutSeconds
+	}
+	if spec.Logger == nil {
+		spec.Logger = slog.Default()
+	}
+
+	return &Runner{
+		streams: streams,
+		spec:    spec,
+		log: spec.Logger.With(
+			"component", "jobs",
+			"pipeline", spec.Pipeline,
+			"application", spec.Application,
+		),
+	}, nil
+}
+
+// Pipeline is the pipeline this runner consumes, so a caller publishing its counters can label
+// them with the name the configuration uses.
+func (r *Runner) Pipeline() string { return r.spec.Pipeline }
+
+// DeadLetterBacklog reads how many entries wait in this pipeline's dead-letter stream now. It is
+// read from Redis on each call, not kept in memory: an operator who trims the stream must be seen
+// by the next read.
+func (r *Runner) DeadLetterBacklog(ctx context.Context) (int, error) {
+	return r.streams.DeadLetterBacklog(ctx, r.spec.Pipeline)
+}
+
+// Stats returns a snapshot.
+func (r *Runner) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+// Run consumes the pipeline until the context is cancelled. Entries already delivered to this
+// consumer are taken back before it starts reading, and an entry a handler could not finish is
+// left pending rather than acknowledged: a redelivery is the retry, and the handler's unique
+// key is what keeps it from counting twice.
+//
+// Reads and claims share one bounded pool, so a slow attempt never stops the pipeline from
+// taking the next entry. A stop is graceful in one direction only: reading stops at once,
+// handlers already running keep their bound (ShutdownGrace) and are acknowledged if they
+// finish inside it.
+func (r *Runner) Run(ctx context.Context) {
+	r.loadCounts(ctx)
+	r.ensureGroup(ctx)
+
+	backoff := minBackoff
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, r.spec.Concurrency)
+
+	// A claim is work like any other: handling it here would put an attempt timeout between the
+	// stop and the read loop, which is exactly what the pool exists to prevent.
+	r.claimPending(ctx, &wg, slots)
+	lastClaim := time.Now()
+
+	for ctx.Err() == nil {
+		if time.Since(lastClaim) >= r.spec.ClaimIdle {
+			r.claimPending(ctx, &wg, slots)
+			lastClaim = time.Now()
+		}
+
+		messages, err := r.streams.ReadJobsGroup(ctx, r.spec.Pipeline, r.spec.Group, r.spec.Consumer, ">", r.spec.Batch, r.spec.Block)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			r.warn("jobs runner could not read", err)
+			if !wait(ctx, backoff) {
+				break
+			}
+			backoff = grow(backoff)
+			continue
+		}
+		backoff = minBackoff
+
+		r.dispatch(ctx, &wg, slots, messages)
+	}
+
+	// A handler already running keeps its attempt bound, but the stop is not hostage to it:
+	// whatever is still in flight when the grace expires is left unacknowledged for the next
+	// claim, which is the same answer a crash gets.
+	drained := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(r.spec.ShutdownGrace):
+		r.log.Warn("jobs still running when the shutdown grace expired; their deliveries stay pending",
+			"grace", r.spec.ShutdownGrace)
+	}
+	r.log.Info("job runner stopped", "group", r.spec.Group, "handled", r.Stats().Handled)
+}
+
+// dispatch hands every entry to the pool, and returns without waiting for them: the wait group
+// is what the stop waits on, not the read loop.
+func (r *Runner) dispatch(ctx context.Context, wg *sync.WaitGroup, slots chan struct{}, messages []redis.StreamMessage) {
+	for _, message := range messages {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		wg.Add(1)
+		go func(message redis.StreamMessage) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			r.handle(message)
+		}(message)
+	}
+}
+
+// loadCounts seeds the handled, discarded and dead-lettered counts from the records that survive
+// a restart, so a discard followed by one before the next scrape is still the increase the alert
+// reads, and a handled or dead-lettered job is still counted after it. They are read once, like
+// the supervisor's loss record: a Redis that is not answering leaves them at zero and this launch
+// reports only what it handles, discards and dead-letters itself.
+func (r *Runner) loadCounts(ctx context.Context) {
+	loadCtx, cancel := context.WithTimeout(ctx, countTimeout)
+	defer cancel()
+	count, err := r.streams.HandledJobs(loadCtx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not read its handled count", err)
+	} else {
+		r.count(func(s *Stats) { s.Handled = count })
+	}
+	count, err = r.streams.DiscardedJobs(loadCtx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not read its discarded count", err)
+	} else {
+		r.count(func(s *Stats) { s.Discarded = count })
+	}
+	count, err = r.streams.DeadLetteredJobs(loadCtx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not read its dead-lettered count", err)
+	} else {
+		r.count(func(s *Stats) { s.DeadLettered = count })
+	}
+}
+
+// ensureGroup creates the consumer group, retrying a Redis that is not answering. A pipeline
+// this service cannot read is not a reason to stop supervising PHP workers, so it only ends
+// with the context.
+func (r *Runner) ensureGroup(ctx context.Context) {
+	backoff := minBackoff
+	for {
+		err := r.streams.EnsureJobsGroup(ctx, r.spec.Pipeline, r.spec.Group)
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		r.warn("jobs runner could not create its consumer group", err)
+		if !wait(ctx, backoff) {
+			return
+		}
+		backoff = grow(backoff)
+	}
+}
+
+// claimPending takes over what this consumer read and did not acknowledge, or what another
+// consumer left behind for longer than the claim idle.
+func (r *Runner) claimPending(ctx context.Context, wg *sync.WaitGroup, slots chan struct{}) {
+	messages, err := r.streams.ClaimJobsGroup(ctx, r.spec.Pipeline, r.spec.Group, r.spec.Consumer, r.spec.ClaimIdle, r.spec.Batch)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.warn("jobs runner could not claim pending entries", err)
+		}
+		return
+	}
+	r.dispatch(ctx, wg, slots, messages)
+}
+
+// handle validates, routes and executes one delivery. It acknowledges exactly when the entry
+// cannot be retried into a different answer — a malformed envelope, an envelope meant for
+// another pipeline, or a handler nobody registered — and when a handler returned nil.
+func (r *Runner) handle(message redis.StreamMessage) {
+	payload, ok := message.Fields["payload"]
+	if !ok {
+		r.discard(message.ID, "entry has no payload field")
+		return
+	}
+	envelope, err := jobs.Decode([]byte(payload))
+	if err != nil {
+		r.discard(message.ID, err.Error())
+		return
+	}
+	if envelope.Application != r.spec.Application || envelope.Pipeline != r.spec.Pipeline {
+		r.discard(message.ID, fmt.Sprintf("envelope belongs to %s/%s", envelope.Application, envelope.Pipeline))
+		return
+	}
+
+	handler, ok := r.spec.Handlers[envelope.Handler]
+	if !ok {
+		r.discard(message.ID, fmt.Sprintf("no handler is registered for %q", envelope.Handler))
+		return
+	}
+
+	attemptCtx, cancel := context.WithTimeout(context.Background(), time.Duration(envelope.Timeout(r.spec.TimeoutSeconds))*time.Second)
+	defer cancel()
+
+	if err := handler.Handle(attemptCtx, envelope); err != nil {
+		// Not acknowledged: the entry stays pending, the next claim delivers it again, and the
+		// handler's unique key is what makes that safe (docs/adr/0015 item 2).
+		r.count(func(s *Stats) { s.Failed++ })
+		r.warn("job handler failed; the delivery stays pending", err)
+		r.deadLetterIfExhausted(message.ID, envelope, payload, err)
+		return
+	}
+
+	handled, err := r.ack(message.ID)
+	if err != nil {
+		return
+	}
+	r.count(func(s *Stats) { s.Handled = handled })
+}
+
+// discard acknowledges an entry a redelivery cannot help and counts it, in one script: the
+// acknowledgement and the count are a single step, so a crash between them cannot lose the
+// discard and its redelivery cannot count it twice. A step that fails acknowledges nothing,
+// so the entry stays pending and the retry is the one that counts it.
+func (r *Runner) discard(id, reason string) {
+	r.log.Warn("discarding a job this runner cannot route", "entry", id, "reason", reason)
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
+	defer cancel()
+	count, err := r.streams.DiscardJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
+	if err != nil {
+		r.warn("jobs runner could not discard a delivery; it stays pending", err)
+		return
+	}
+	r.count(func(s *Stats) { s.Discarded = count })
+}
+
+// deadLetterIfExhausted moves a failed delivery to the dead-letter stream once its attempts reach
+// the envelope's max_attempts. A limit of zero is no limit, and the entry keeps being redelivered
+// as it always was. The check and the move are one step in the store, so this runner can only
+// dead-letter an entry that has really been delivered that many times. A failed step leaves the
+// entry pending, and the next claim tries again.
+func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payload string, cause error) {
+	if envelope.Limits.MaxAttempts <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
+	defer cancel()
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, id, envelope.Limits.MaxAttempts, cause.Error(), payload)
+	if err != nil {
+		r.warn("jobs runner could not check the attempt limit; the delivery stays pending", err)
+		return
+	}
+	if !moved {
+		return
+	}
+	r.log.Warn("job dead-lettered after reaching its attempt limit",
+		"entry", id, "job_id", envelope.JobID, "max_attempts", envelope.Limits.MaxAttempts)
+	r.count(func(s *Stats) { s.DeadLettered++ })
+}
+
+// ack acknowledges the delivery and counts it in one step, even when the caller has stopped:
+// a finished job is not redelivered by a shutdown at that instant, and the count the step
+// writes is the one a restart keeps. A retried delivery whose first ack failed is counted
+// once, by the ack that succeeded.
+func (r *Runner) ack(id string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
+	defer cancel()
+	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
+	if err != nil {
+		r.warn("jobs runner could not acknowledge a delivery", err)
+		return 0, err
+	}
+	return acked, nil
+}
+
+func (r *Runner) warn(message string, err error) {
+	r.log.Warn(message, "error", err)
+}
+
+func (r *Runner) count(change func(*Stats)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change(&r.stats)
+}
+
+func wait(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func grow(d time.Duration) time.Duration {
+	d *= 2
+	if d > maxBackoff {
+		return maxBackoff
+	}
+	return d
+}

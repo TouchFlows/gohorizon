@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/redis"
 )
@@ -453,6 +454,33 @@ func TestFailureIsLiveAndRecoveryClearsIt(t *testing.T) {
 	}
 	if stats.Errors != 1 {
 		t.Errorf("errors = %d, want the history kept", stats.Errors)
+	}
+}
+
+// TestAFailingReadPublishesABoundedReason is the telemetry half of the bound: health forwards this
+// reason to every screen, so a Redis failure that arrives with a whole command's output behind it
+// is kept clipped rather than reprinted whole (see errtext).
+func TestAFailingReadPublishesABoundedReason(t *testing.T) {
+	consumer := testConsumer(t, &fakeStream{})
+	noisy := "read group \"gohorizon\": " + strings.Repeat("WRONGTYPE Operation against a key holding the wrong kind of value; ", 30) + "the end of the trace"
+
+	consumer.failed(errors.New(noisy))
+
+	stats := consumer.Stats()
+	if !stats.Failing || !strings.HasSuffix(stats.LastError, "…") {
+		t.Fatalf("stats = %+v, want a bounded live failure", stats)
+	}
+	if runes := []rune(stats.LastError); len(runes) != errtext.Limit+1 || runes[errtext.Limit] != '…' {
+		t.Errorf("last_error = %d runes, want %d and an ellipsis", len(runes), errtext.Limit+1)
+	}
+	if strings.Contains(stats.LastError, "the end of the trace") {
+		t.Errorf("last_error = %q, want the tail of a long failure left out", stats.LastError)
+	}
+
+	// Recovery still clears it: the bound changes what is kept, not the lifecycle.
+	consumer.healthy()
+	if stats := consumer.Stats(); stats.Failing || stats.LastError != "" {
+		t.Errorf("stats = %+v, want the failure cleared after a successful read", stats)
 	}
 }
 

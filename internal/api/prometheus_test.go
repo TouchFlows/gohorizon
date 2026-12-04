@@ -1,9 +1,12 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/health"
 )
@@ -24,14 +27,45 @@ func prometheusReport() health.Report {
 				{Queue: "default", Pending: &pending, Reserved: &reserved},
 			},
 		},
+		Jobs: []health.JobPipeline{
+			{Pipeline: "reports"}, // configured second, written first here to prove the order
+			{Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1), DeadLettered: health.Lifetime(4)},
+		},
 		Supervisors: []health.Supervisor{{
-			ID: "default",
+			ID:      "default",
+			Desired: 3,
 			Workers: []health.Worker{
 				{UUID: "a", State: "running"},
 				{UUID: "b", State: "crashed", CrashLooping: true},
 				{UUID: "c", State: "running"},
 			},
 		}},
+	}
+}
+
+// TestMetricsExpositionReportsJobDeliveriesPerPipeline is the job plane's half: every configured
+// pipeline has its own handled, failed and discarded counters, labelled by pipeline and ordered by
+// name rather than by the order the configuration lists them in.
+func TestMetricsExpositionReportsJobDeliveriesPerPipeline(t *testing.T) {
+	body := exposition(prometheusReport(), time.Unix(1763600000, 0))
+
+	for _, want := range []string{
+		"# TYPE gohorizon_jobs_handled_total counter\n" +
+			"gohorizon_jobs_handled_total{pipeline=\"provider-ingestion\"} 9\n" +
+			"gohorizon_jobs_handled_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_failed_total counter\n" +
+			"gohorizon_jobs_failed_total{pipeline=\"provider-ingestion\"} 2\n" +
+			"gohorizon_jobs_failed_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_discarded_total counter\n" +
+			"gohorizon_jobs_discarded_total{pipeline=\"provider-ingestion\"} 1\n" +
+			"gohorizon_jobs_discarded_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_dead_lettered_total counter\n" +
+			"gohorizon_jobs_dead_lettered_total{pipeline=\"provider-ingestion\"} 4\n" +
+			"gohorizon_jobs_dead_lettered_total{pipeline=\"reports\"} 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("exposition missing:\n%s", want)
+		}
 	}
 }
 
@@ -48,7 +82,21 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	body := recorder.Body.String()
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
+		// The process's own start, written even before a stub has one: the age an operator reads a
+		// run's uptime from, so it must exist from the first scrape.
+		"# TYPE gohorizon_process_start_time_seconds gauge\ngohorizon_process_start_time_seconds 0\n",
+		// The launch count, recorded in Redis before the lock is attempted, so it survives the
+		// restart it counts and a burst of lives no scrape saw still moves it (docs/adr/0014).
+		"# TYPE gohorizon_supervisor_starts_total counter\ngohorizon_supervisor_starts_total 0\n",
 		"# TYPE gohorizon_lock_held gauge\ngohorizon_lock_held 1\n",
+		// The lock's freshness, not only its held state: the two numbers an alert on a lock
+		// loss is written against, because the loss itself ends in seconds.
+		"# TYPE gohorizon_lock_last_confirmed_timestamp_seconds gauge\ngohorizon_lock_last_confirmed_timestamp_seconds 0\n",
+		"# TYPE gohorizon_lock_unconfirmed_renewals gauge\ngohorizon_lock_unconfirmed_renewals 0\n",
+		// The durable half: the record a restart does not reset, which is what a page on a single
+		// loss is written against (docs/adr/0004).
+		"# TYPE gohorizon_lock_losses_total counter\ngohorizon_lock_losses_total 0\n",
+		"# TYPE gohorizon_lock_last_loss_timestamp_seconds gauge\ngohorizon_lock_last_loss_timestamp_seconds 0\n",
 		"# TYPE gohorizon_capabilities_available gauge\ngohorizon_capabilities_available 1\n",
 		"# TYPE gohorizon_capabilities_failed_reads gauge\ngohorizon_capabilities_failed_reads 0\n",
 		"# TYPE gohorizon_capabilities_contradiction gauge\ngohorizon_capabilities_contradiction 0\n",
@@ -59,11 +107,16 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 		"gohorizon_telemetry_events_total{result=\"duplicate\"} 3\n",
 		"gohorizon_telemetry_events_total{result=\"invalid\"} 1\n",
 		"gohorizon_telemetry_events_total{result=\"error\"} 2\n",
+		"# TYPE gohorizon_queues_last_success_timestamp_seconds gauge\ngohorizon_queues_last_success_timestamp_seconds 0\n",
+		"# TYPE gohorizon_queues_failed_samples gauge\ngohorizon_queues_failed_samples 0\n",
 		"# TYPE gohorizon_queue_jobs gauge\n",
 		"gohorizon_queue_jobs{queue=\"default\",state=\"pending\"} 5\n",
 		// A known zero is a fact, so a count the driver did report is written.
 		"gohorizon_queue_jobs{queue=\"default\",state=\"reserved\"} 0\n",
 		"gohorizon_queue_jobs{queue=\"reports\",state=\"pending\"} 5\n",
+		// The desired count is its own sample: the state counts below cannot say a pool is
+		// short, because a state nobody is in produces no sample at all.
+		"# TYPE gohorizon_supervisor_desired gauge\ngohorizon_supervisor_desired{supervisor=\"default\"} 3\n",
 		"# TYPE gohorizon_workers gauge\n",
 		"gohorizon_workers{supervisor=\"default\",state=\"crashed\"} 1\n",
 		"gohorizon_workers{supervisor=\"default\",state=\"running\"} 2\n",
@@ -84,6 +137,45 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	// Queues are ordered by name, so a scrape of the same state is the same bytes.
 	if strings.Index(body, `queue="default"`) > strings.Index(body, `queue="reports"`) {
 		t.Errorf("queues are not in name order:\n%s", body)
+	}
+}
+
+// TestMetricsExpositionDatesTheQueueSampleAndAgesTheBacklog is the queue loop's half of the
+// staleness story. The sample's instant travels so a loop that stopped is visible while the
+// depths still look current, and the backlog is exported as an age because a rule cannot compare
+// the unix instant health publishes without arithmetic of its own.
+func TestMetricsExpositionDatesTheQueueSampleAndAgesTheBacklog(t *testing.T) {
+	pending, reserved := 3, 0
+	oldest := int64(1763600000)
+	future := int64(1763600300)
+	report := health.Report{Queues: health.Queues{
+		SampledAt:     oldest,
+		FailedSamples: 1,
+		Depths: []health.QueueDepth{
+			{Queue: "default", Pending: &pending, OldestPendingAt: &oldest},
+			{Queue: "future", Pending: &pending, OldestPendingAt: &future},
+			{Queue: "unknown", Pending: &pending, Reserved: &reserved},
+		},
+	}}
+
+	body := exposition(report, time.Unix(1763600300, 0))
+	for _, want := range []string{
+		"\ngohorizon_queues_last_success_timestamp_seconds 1763600000\n",
+		"\ngohorizon_queues_failed_samples 1\n",
+		// A sample kept through a blip is still dated as the sample it is: the streak is what
+		// says the loop has not answered since.
+		"gohorizon_queue_oldest_pending_age_seconds{queue=\"default\"} 300\n",
+		// An instant from this host's future is not a negative age.
+		"gohorizon_queue_oldest_pending_age_seconds{queue=\"future\"} 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
+		}
+	}
+	// A queue whose driver could not report the instant has no age: writing zero would claim it
+	// received a job just now.
+	if strings.Contains(body, `gohorizon_queue_oldest_pending_age_seconds{queue="unknown"}`) {
+		t.Errorf("body invents a backlog age for a queue that reported none:\n%s", body)
 	}
 }
 
@@ -209,6 +301,201 @@ func TestMetricsExpositionReportsALostLock(t *testing.T) {
 	}
 }
 
+// TestMetricsExpositionDatesTheLastProvenOwnership is the half the held gauge cannot carry: the
+// loss ends with the instance draining and exiting, so the age of the last confirmation and the
+// streak of renewals since it are what a rule can actually see.
+func TestMetricsExpositionDatesTheLastProvenOwnership(t *testing.T) {
+	provider := &stubProvider{report: health.Report{Lock: health.Lock{
+		Degraded:            true,
+		LastConfirmedAt:     1763600000,
+		UnconfirmedRenewals: 2,
+		LastError:           "redis: i/o timeout",
+	}}}
+
+	body := get(t, provider, "/metrics").Body.String()
+
+	for _, want := range []string{
+		"\ngohorizon_lock_held 0\n",
+		"\ngohorizon_lock_last_confirmed_timestamp_seconds 1763600000\n",
+		"\ngohorizon_lock_unconfirmed_renewals 2\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
+		}
+	}
+}
+
+// TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible is the restart loop's evidence.
+// A supervisor that loses the lock, drains and exits is reset by the next launch: the lock samples
+// go back to the startup window and its state lasts seconds, so a cycle can repeat with both lock
+// rules quiet. The start instant is the one sample that survives it, and changes() over it is the
+// restart count (docs/adr/0014).
+func TestMetricsExpositionDatesTheProcessStartSoARestartIsVisible(t *testing.T) {
+	report := prometheusReport()
+	report.StartedAt = 1763599600
+
+	body := exposition(report, time.Unix(1763600000, 0))
+	if !strings.Contains(body, "\ngohorizon_process_start_time_seconds 1763599600\n") {
+		t.Errorf("body has no process start sample:\n%s", body)
+	}
+
+	// Uptime moves with every scrape; the start instant must not, or changes() would count scrapes
+	// and every healthy instance would page on its own clock.
+	for _, uptime := range []int64{400, 401, 460} {
+		report.UptimeSeconds = uptime
+		at := exposition(report, time.Unix(1763600000+uptime, 0))
+		if !strings.Contains(at, "\ngohorizon_process_start_time_seconds 1763599600\n") {
+			t.Errorf("uptime %d moved the start sample:\n%s", uptime, at)
+		}
+	}
+}
+
+// TestMetricsExpositionReportsTheStartCount is the launch count beside the loss record: a total that
+// a restart does not reset, so a burst of lives shorter than the scrape interval still leaves a
+// number a rule can read (docs/adr/0014).
+func TestMetricsExpositionReportsTheStartCount(t *testing.T) {
+	report := prometheusReport()
+	report.Starts = 7
+
+	body := get(t, &stubProvider{report: report}, "/metrics").Body.String()
+	if want := "\ngohorizon_supervisor_starts_total 7\n"; !strings.Contains(body, want) {
+		t.Errorf("body has no %q\n%s", want, body)
+	}
+}
+
+// TestMetricsExpositionReportsTheRecordedLoss is the durable half of a lock loss: the count survives
+// the restart as well as being exported, and the instant is written whether or not it is the current
+// instance's loss -- that is the half a scrape in the drain used to decide (docs/adr/0004).
+func TestMetricsExpositionReportsTheRecordedLoss(t *testing.T) {
+	report := prometheusReport()
+	report.Lock.LossCount = 3
+	report.Lock.LastLossAt = 1763600000
+
+	body := get(t, &stubProvider{report: report}, "/metrics").Body.String()
+	for _, want := range []string{
+		"\ngohorizon_lock_losses_total 3\n",
+		"\ngohorizon_lock_last_loss_timestamp_seconds 1763600000\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body has no %q\n%s", want, body)
+		}
+	}
+}
+
+// TestHealthAndMetricsAgreeOnEveryJobPipeline is the cross-check the runbook describes for after
+// a publish: the report and the exposition render the same counters in two places, and a build can
+// ship one without the other. Every configured pipeline must appear in `jobs[]` and in every
+// family -- a zero included -- each count must carry its family's window, and the totals must
+// agree, not only the shape (docs/runbook.md).
+func TestHealthAndMetricsAgreeOnEveryJobPipeline(t *testing.T) {
+	type jobCount struct {
+		Total  int    `json:"total"`
+		Window string `json:"window"`
+	}
+
+	fixture := prometheusReport()
+	for i := range fixture.Jobs {
+		fixture.Jobs[i].Handled.Window = health.WindowLifetime
+		fixture.Jobs[i].Failed.Window = health.WindowProcess
+		fixture.Jobs[i].Discarded.Window = health.WindowLifetime
+		fixture.Jobs[i].DeadLettered.Window = health.WindowLifetime
+	}
+	provider := &stubProvider{report: fixture}
+
+	var report struct {
+		Jobs []struct {
+			Pipeline     string   `json:"pipeline"`
+			Handled      jobCount `json:"handled"`
+			Failed       jobCount `json:"failed"`
+			Discarded    jobCount `json:"discarded"`
+			DeadLettered jobCount `json:"dead_lettered"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(get(t, provider, "/api/v1/health").Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if len(report.Jobs) == 0 {
+		t.Fatal("the report has no pipelines, so this check would compare nothing")
+	}
+
+	samples := jobTotals(t, get(t, provider, "/metrics").Body.String())
+
+	configured := make(map[string]bool, len(report.Jobs))
+	for _, pipeline := range report.Jobs {
+		configured[pipeline.Pipeline] = true
+		for _, window := range []struct {
+			name string
+			got  string
+			want string
+		}{
+			{"handled", pipeline.Handled.Window, health.WindowLifetime},
+			{"failed", pipeline.Failed.Window, health.WindowProcess},
+			{"discarded", pipeline.Discarded.Window, health.WindowLifetime},
+			{"dead_lettered", pipeline.DeadLettered.Window, health.WindowLifetime},
+		} {
+			if window.got != window.want {
+				t.Errorf("%s.window for pipeline %q = %q, want %q", window.name, pipeline.Pipeline, window.got, window.want)
+			}
+		}
+		for metric, want := range map[string]int{
+			metricJobsHandled:      pipeline.Handled.Total,
+			metricJobsFailed:       pipeline.Failed.Total,
+			metricJobsDiscarded:    pipeline.Discarded.Total,
+			metricJobsDeadLettered: pipeline.DeadLettered.Total,
+		} {
+			got, ok := samples[pipeline.Pipeline][metric]
+			if !ok {
+				t.Errorf("no %s sample for pipeline %q", metric, pipeline.Pipeline)
+				continue
+			}
+			if got != want {
+				t.Errorf("%s{pipeline=%q} = %d, the report says %d", metric, pipeline.Pipeline, got, want)
+			}
+		}
+	}
+
+	// A sample for a pipeline the report does not list would be a count nothing accounts for.
+	for pipeline := range samples {
+		if !configured[pipeline] {
+			t.Errorf("exposition has samples for pipeline %q, which the report does not list", pipeline)
+		}
+	}
+}
+
+// jobTotals reads the three job families from an exposition, keyed by pipeline and then by
+// metric name. Labels other than pipeline are not expected on these samples.
+func jobTotals(t *testing.T, body string) map[string]map[string]int {
+	t.Helper()
+	totals := make(map[string]map[string]int)
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, rest, ok := strings.Cut(line, "{")
+		if !ok || (name != metricJobsHandled && name != metricJobsFailed && name != metricJobsDiscarded && name != metricJobsDeadLettered) {
+			continue
+		}
+		labels, value, ok := strings.Cut(rest, "} ")
+		if !ok {
+			t.Fatalf("sample %q has no labels or value", line)
+		}
+		pipeline, ok := strings.CutPrefix(labels, `pipeline="`)
+		if !ok {
+			t.Fatalf("sample %q is not labelled by pipeline", line)
+		}
+		pipeline = strings.TrimSuffix(pipeline, `"`)
+		total, err := strconv.Atoi(value)
+		if err != nil {
+			t.Fatalf("sample %q has a non-numeric total: %v", line, err)
+		}
+		if totals[pipeline] == nil {
+			totals[pipeline] = make(map[string]int)
+		}
+		totals[pipeline][name] = total
+	}
+	return totals
+}
+
 // A service that has sampled nothing yet still exposes every family, with no sample that
 // would claim a queue or a supervisor exists.
 func TestMetricsExpositionBeforeAnySample(t *testing.T) {
@@ -217,15 +504,51 @@ func TestMetricsExpositionBeforeAnySample(t *testing.T) {
 	for _, want := range []string{
 		"# TYPE gohorizon_up gauge\ngohorizon_up 1\n",
 		"# TYPE gohorizon_telemetry_events_total counter\ngohorizon_telemetry_events_total{result=\"event\"} 0\n",
+		// A loop that has not sampled yet states that rather than omitting the sample, which is
+		// what the stale rule's zero guard reads.
+		"# TYPE gohorizon_queues_last_success_timestamp_seconds gauge\ngohorizon_queues_last_success_timestamp_seconds 0\n",
 		"# TYPE gohorizon_workers gauge\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body has no %q\n%s", want, body)
 		}
 	}
-	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_workers{", "gohorizon_crash_looping_workers{"} {
+	for _, unwanted := range []string{"gohorizon_queue_jobs{", "gohorizon_queue_oldest_pending_age_seconds{", "gohorizon_workers{", "gohorizon_supervisor_desired{", "gohorizon_crash_looping_workers{"} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("body invents %s before anything was sampled:\n%s", unwanted, body)
 		}
+	}
+}
+
+// TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead: the backlog is what the stream holds now,
+// so it is a gauge with its sample when Redis answered, and no sample when it did not. A zero
+// written for an unread backlog would tell an alert that the stream is empty, so the read status
+// is written beside it: 1 for a read, 0 for a failed one.
+func TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead(t *testing.T) {
+	const sample = `gohorizon_jobs_dead_letter_backlog{pipeline="provider-ingestion"} 3`
+	const readOK = `gohorizon_jobs_dead_letter_backlog_read_ok{pipeline="provider-ingestion"}`
+
+	read := prometheusReport()
+	current := health.Current(3)
+	read.Jobs[1].DeadLetterBacklog = &current // provider-ingestion; Jobs[0] is reports
+	body := get(t, &stubProvider{report: read}, "/metrics").Body.String()
+	if !strings.Contains(body, "# TYPE gohorizon_jobs_dead_letter_backlog gauge") {
+		t.Error("the backlog family is not declared as a gauge")
+	}
+	if !strings.Contains(body, sample+"\n") {
+		t.Errorf("exposition lacks %q", sample)
+	}
+	if !strings.Contains(body, readOK+" 1\n") {
+		t.Errorf("exposition lacks %q 1 for a read that succeeded", readOK)
+	}
+
+	unread := prometheusReport()
+	unread.Jobs[1].DeadLetterBacklog = nil
+	body = get(t, &stubProvider{report: unread}, "/metrics").Body.String()
+	if strings.Contains(body, "gohorizon_jobs_dead_letter_backlog{") {
+		t.Error("exposition has a backlog sample for a read that failed; a zero would hide the failure")
+	}
+	if !strings.Contains(body, readOK+" 0\n") {
+		t.Errorf("exposition lacks %q 0 for a read that failed", readOK)
 	}
 }

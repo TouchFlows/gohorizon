@@ -15,12 +15,15 @@ import (
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/internal/telemetry"
 	"github.com/gohorizon/gohorizon/internal/version"
+	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 const (
@@ -59,6 +62,21 @@ const (
 	// read, which is the same reason the dashboard keeps the last descriptor it was given
 	// (docs/adr/0014).
 	probeFailureThreshold = 2
+
+	// queueFailureThreshold is how many consecutive failed queue samples replace the last good
+	// sample with the failure. One is a blip — the inspection command runs PHP on the
+	// application's host, so a busy machine can time it out — and blanking every depth for an
+	// interval over that is worse than waiting for the next sample, which is the same rule the
+	// descriptor's re-read already follows (probeFailureThreshold, docs/adr/0014).
+	queueFailureThreshold = 2
+
+	// lockLossAttempts, lockLossTimeout and lockLossRetryDelay bound the write that records an
+	// ownership loss. Redis going silent is one of the ways ownership is lost, so the write is
+	// retried; it runs beside the drain rather than before it, so these bound what the process waits
+	// for at exit and never what the workers wait for (docs/adr/0004).
+	lockLossAttempts   = 3
+	lockLossTimeout    = time.Second
+	lockLossRetryDelay = 250 * time.Millisecond
 )
 
 // ErrLocked is returned when another instance owns the supervisor lock. Startup
@@ -89,6 +107,17 @@ type capabilityProbe interface {
 	Capabilities(ctx context.Context) (adapter.Capabilities, error)
 }
 
+// lockLossStore is the durable half of a lock loss. The fact has to outlive the process that
+// suffered it, so it is written to the shared Redis rather than kept in this instance: everything
+// else this service publishes about the lock is reset by the restart that follows the loss
+// (docs/adr/0004). redis.Client implements it; a test supplies one that outlives the service it
+// restarts.
+type lockLossStore interface {
+	RecordSupervisorLockLoss(ctx context.Context, at time.Time, reason string) (int, error)
+	SupervisorLockLoss(ctx context.Context) (redis.LossRecord, error)
+	RecordSupervisorStart(ctx context.Context) (int, error)
+}
+
 // failedJobStore is the adapter surface the failed-job read and the two actions go through,
 // so a failed job is listed, re-published or deleted by the application, never by GoHorizon
 // writing a queue key (docs/adr/0012, docs/adr/0013). adapter.Probe implements it.
@@ -99,12 +128,22 @@ type failedJobStore interface {
 }
 
 type Service struct {
-	cfg      *config.Config
-	log      *slog.Logger
-	client   *redis.Client
-	consumer *telemetry.Consumer
-	store    *metrics.Store
-	managers []*process.Manager
+	cfg    *config.Config
+	log    *slog.Logger
+	client *redis.Client
+	// losses records an ownership loss where the next instance will read it. It is the client in
+	// production and an interface so a test can restart a service against the same record.
+	losses lockLossStore
+	// lossWrites tracks the loss records being written. The fence starts the write and returns, so
+	// the workers stop at once; Run waits for these before the process exits, because the record is
+	// the only trace that outlives it (docs/adr/0004).
+	lossWrites sync.WaitGroup
+	consumer   *telemetry.Consumer
+	store      *metrics.Store
+	managers   []*process.Manager
+	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
+	// They are started and stopped with the managers and hold no lock of their own.
+	pipelines []*jobs.Runner
 
 	inspector     queueInspector
 	failer        failedJobStore
@@ -164,13 +203,53 @@ type Service struct {
 	// warning about a state, not a record an operator can select on (docs/adr/0014).
 	auditor *audit.Logger
 
-	mu         sync.Mutex
-	lockHeld   bool
-	lockErr    string
+	mu       sync.Mutex
+	lockHeld bool
+	lockErr  string
+	// lockConfirmed is when ownership was last acquired or a renewal confirmed, and
+	// lockUnconfirmed the renewals since then that could not. A lost lock is a fact about
+	// ownership; an unconfirmed renewal is the window before the fence, which is the only part
+	// of it an operator can act in (docs/adr/0004).
+	lockConfirmed   time.Time
+	lockUnconfirmed int
+	// lockLossCount, lockLossAt and lockLossReason are the durable record as last read or
+	// written, which Report publishes. They are not what this process knows about its own
+	// ownership, which is the fields above: they survive the restart those fields do not
+	// (docs/adr/0004). Written under mu with the record they belong to.
+	lockLossCount  int
+	lockLossAt     time.Time
+	lockLossReason string
+	// startCount is how many launches this application's supervisor has recorded, as last read or
+	// written. It is written at the top of Run, before the lock is attempted, and it is the count a
+	// restart loop is read from: a life that begins and ends between two scrapes leaves the start
+	// instant unseen, but it still incremented this (docs/adr/0014). Written under mu.
+	startCount int
 	queueDepth health.Queues
+	// queueFailures counts the failed samples since the last one that answered, so a single
+	// blip cannot blank the queue screen while it is still the only evidence that the loop is
+	// running. Written under mu with the sample it belongs to.
+	queueFailures int
 }
 
-func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, error) {
+// Option configures the service at construction. The job handlers are supplied this way
+// because a pipeline may only route to code the running binary contains, and the binary is
+// what knows it.
+type Option func(*options)
+
+// options is everything a caller can supply at construction. None of it outlives New: the
+// handler map is read once, when the runners are built, so it is not service state.
+type options struct {
+	handlers map[string]jobsapi.Handler
+}
+
+// WithHandlers registers the job handlers this build implements, by the name a pipeline
+// configures. A pipeline naming a handler absent here refuses startup rather than reading work
+// it cannot execute (docs/adr/0015).
+func WithHandlers(handlers map[string]jobsapi.Handler) Option {
+	return func(o *options) { o.handlers = handlers }
+}
+
+func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Option) (*Service, error) {
 	app := cfg.Application()
 	if app == nil {
 		return nil, errors.New("configuration has no application")
@@ -235,6 +314,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 		cfg:           cfg,
 		log:           log,
 		client:        client,
+		losses:        client,
 		renewLock:     client.RenewSupervisorLock,
 		started:       time.Now(),
 		owner:         fmt.Sprintf("%s-%d", version.Version, time.Now().UnixNano()),
@@ -253,6 +333,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 		pruneInterval: defaultPruneInterval,
 		renewInterval: lockRenew,
 		fenceAfter:    lockSilenceAllowance,
+	}
+	var settings options
+	for _, opt := range opts {
+		opt(&settings)
 	}
 
 	for i := range app.Supervisors {
@@ -288,6 +372,27 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
 		}
 		s.managers = append(s.managers, manager)
+	}
+
+	// The native job runtime (docs/adr/0015). The guard runs before a runner exists, so a
+	// Redis that cannot keep a published job refuses startup instead of accepting work it would
+	// lose; a configured pipeline with no handler here is the same kind of refusal.
+	if len(app.Pipelines) > 0 {
+		persistence, err := client.JobPersistence(ctx)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("jobs runtime: %w", err)
+		}
+		if err := persistence.RequireForJobs(); err != nil {
+			client.Close()
+			return nil, err
+		}
+		runners, err := buildRunners(app, keys, settings.handlers, client, s.owner+"-jobs", log)
+		if err != nil {
+			client.Close()
+			return nil, err
+		}
+		s.pipelines = runners
 	}
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
@@ -330,7 +435,64 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Service, e
 	s.consumer = consumer
 	s.store = store
 
+	// The last recorded loss is read once, so the first scrape after a restart already carries
+	// it: the instance that suffered it drained and exited before anyone could look
+	// (docs/adr/0004). A failure is a missing history, not a reason to refuse supervision.
+	s.loadLockLoss(ctx)
+
 	return s, nil
+}
+
+// buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
+// handler this build does not implement. The group name is derived from the key layout rather
+// than configured, so the producer and the consumer cannot disagree about the address.
+func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]jobsapi.Handler, streams jobs.Stream, consumer string, log *slog.Logger) ([]*jobs.Runner, error) {
+	runners := make([]*jobs.Runner, 0, len(app.Pipelines))
+	for _, pipeline := range app.Pipelines {
+		routed := make(map[string]jobsapi.Handler, len(pipeline.Handlers))
+		for _, name := range pipeline.Handlers {
+			handler, ok := handlers[name]
+			if !ok {
+				return nil, fmt.Errorf("pipeline %q of application %q names handler %q, which this build does not implement; register it with supervisor.WithHandlers or remove it from applications[].pipelines[]",
+					pipeline.Name, app.ID, name)
+			}
+			routed[name] = handler
+		}
+
+		group, err := keys.JobsGroup(pipeline.Name)
+		if err != nil {
+			return nil, err
+		}
+		runner, err := jobs.New(streams, jobs.Spec{
+			Application: app.ID,
+			Pipeline:    pipeline.Name,
+			Group:       group,
+			Consumer:    consumer,
+			Handlers:    routed,
+			Concurrency: pipeline.Concurrency,
+			Logger:      log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("pipeline %q: %w", pipeline.Name, err)
+		}
+		runners = append(runners, runner)
+	}
+	return runners, nil
+}
+
+// startPipelines runs the configured pipelines until ctx ends. They are tracked by the
+// service's wait group, so Run does not return while a handler is still writing.
+func (s *Service) startPipelines(ctx context.Context, wg *sync.WaitGroup) {
+	for _, runner := range s.pipelines {
+		wg.Add(1)
+		go func(runner *jobs.Runner) {
+			defer wg.Done()
+			runner.Run(ctx)
+			stats := runner.Stats()
+			s.log.Info("job pipeline stopped",
+				"handled", stats.Handled, "failed", stats.Failed, "discarded", stats.Discarded)
+		}(runner)
+	}
 }
 
 // Buckets reads persisted queue history at one resolution for the read-only metrics
@@ -389,14 +551,28 @@ func (s *Service) Capabilities() (adapter.Capabilities, error) {
 	return s.probed, s.probeErr
 }
 
-// CapabilityReadOnlySince is when the deployment was first presented as read-only, 0 while it is
-// readable. It is read under the same lock as the answer it belongs to, and it is the instant
-// health publishes, so the descriptor's banner and a monitor cannot tell two ages for one state
+// CapabilityRead is the descriptor the service last read together with the facts the document
+// publishes about that read: when the loop got the answer, when the deployment went read-only,
+// and what the answer contradicts. They are taken under one lock, so the endpoint builds a
+// document from one read rather than from four that a probe may have landed between — an answer
+// printed beside another read's dates is the mixed story the descriptor exists to avoid
 // (docs/adr/0014).
-func (s *Service) CapabilityReadOnlySince() int64 {
+func (s *Service) CapabilityRead() health.CapabilityRead {
 	s.capsMu.RLock()
 	defer s.capsMu.RUnlock()
-	return unixSeconds(s.readOnlySince)
+	return s.capabilityReadLocked()
+}
+
+// capabilityReadLocked builds one read. The caller holds capsMu, which is what makes every field
+// of it describe the same answer.
+func (s *Service) capabilityReadLocked() health.CapabilityRead {
+	return health.CapabilityRead{
+		Capabilities:  s.probed,
+		Err:           s.probeErr,
+		LastReadAt:    unixSeconds(s.lastRead),
+		ReadOnlySince: unixSeconds(s.readOnlySince),
+		Contradiction: s.contradiction,
+	}
 }
 
 // probeLoop keeps the published descriptor current, so a deployment repaired, upgraded or
@@ -425,7 +601,7 @@ func (s *Service) probeLoop(ctx context.Context) {
 // asked for the state now and is looking at the result, so keeping the last answer would tell
 // them nothing, and a failure is exactly what they need to see. It is still only published: a
 // contradiction found here is reported, never enforced, like every other re-read.
-func (s *Service) ReprobeCapabilities(ctx context.Context) (adapter.Capabilities, error) {
+func (s *Service) ReprobeCapabilities(ctx context.Context) health.CapabilityRead {
 	return s.reprobe(ctx, true)
 }
 
@@ -446,7 +622,7 @@ func (s *Service) probeOnce(ctx context.Context) {
 // failures are the application failing to answer, and those are published as the read-only state
 // they are. A read that answers at all — including one with a schema this service does not know —
 // resets the count, because the application is answering.
-func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities, error) {
+func (s *Service) reprobe(ctx context.Context, force bool) health.CapabilityRead {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
@@ -487,12 +663,14 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 	after, afterErr := s.probed, s.probeErr
 	failures := s.probeFailures
 	contradiction := s.contradiction
+	// Built before the lock is released, so the answer and its dates are one reading.
+	read := s.capabilityReadLocked()
 	s.capsMu.Unlock()
 
 	if !publish {
 		s.log.Warn("application capabilities re-read failed; keeping the last answer",
 			"application", s.appID, "failures", failures, "threshold", probeFailureThreshold, "error", err)
-		return after, afterErr
+		return read
 	}
 	if detail := capabilityTransition(before, after, beforeErr, afterErr); detail != "" {
 		// No request and no user: the service noticed, and the line says what changed and why.
@@ -511,7 +689,7 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 		}
 	}
 	if sameCapabilityAnswer(before, beforeErr, after, afterErr) {
-		return after, afterErr
+		return read
 	}
 	switch {
 	case err != nil:
@@ -524,7 +702,7 @@ func (s *Service) reprobe(ctx context.Context, force bool) (adapter.Capabilities
 		s.log.Info("application capabilities re-read; the controls follow the application",
 			"application", s.appID, "schema", caps.Schema, "package", caps.Package)
 	}
-	return after, afterErr
+	return read
 }
 
 // noteReadOnly stamps when the deployment was first presented as read-only and clears that
@@ -755,7 +933,7 @@ func (s *Service) sampleQueues(ctx context.Context) {
 
 	inspection, err := s.inspector.Queues(ctx, s.cfg.Application().RedisConnection, s.queues)
 	if err != nil {
-		s.publishQueueError(err, "queue depth unavailable; the application's inspection command failed")
+		s.noteSampleFailure(err, "queue depth unavailable; the application's inspection command failed")
 		return
 	}
 
@@ -763,7 +941,10 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	for _, queue := range inspection.Queues {
 		oldestPendingError := ""
 		if queue.OldestPendingError != nil {
-			oldestPendingError = *queue.OldestPendingError
+			// The application's own answer reaches health from here, so it is bounded like the
+			// queue error: a driver failure that arrives with a whole exception message behind
+			// it must not be reprinted whole on the queue screen (see errtext).
+			oldestPendingError = errtext.Clip(*queue.OldestPendingError)
 		}
 		depths = append(depths, health.QueueDepth{
 			Queue:              queue.Queue,
@@ -776,7 +957,15 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	}
 	s.mu.Lock()
 	recovered := s.queueDepth.Error != ""
-	s.queueDepth = health.Queues{Connection: inspection.Connection, Depths: depths}
+	s.queueFailures = 0
+	s.queueDepth = health.Queues{
+		Connection: inspection.Connection,
+		Depths:     depths,
+		// The instant the counts were read is part of the sample: without it a loop that
+		// stopped publishes its last observation as if it were current, and the depth a
+		// stalled queue is judged by is exactly the one nobody can date (docs/adr/0014).
+		SampledAt: unixSeconds(time.Now()),
+	}
 	s.mu.Unlock()
 	if recovered {
 		s.log.Info("queue depth inspection recovered")
@@ -794,13 +983,55 @@ func (s *Service) inspectRefusal() string {
 }
 
 // publishQueueError records why there is no depth to publish, and logs it once per change: the
-// loop runs every few seconds, so an unchanged reason is not news.
+// loop runs every few seconds, so an unchanged reason is not news. The reason is kept bounded
+// because health publishes it, and an artisan failure that arrives with a whole command's output
+// behind it must not be reprinted whole on the queue screen (see errtext).
+//
+// A withheld read is a fact about the deployment rather than a blip — the descriptor already says
+// not to run the command — so it is published at once, and it clears the sample as well as the
+// streak.
 func (s *Service) publishQueueError(err error, message string) {
+	reason := errtext.Clip(err.Error())
 	s.mu.Lock()
-	changed := s.queueDepth.Error != err.Error()
-	s.queueDepth = health.Queues{Error: err.Error()}
+	changed := s.queueDepth.Error != reason
+	s.queueFailures = 0
+	s.queueDepth = health.Queues{Error: reason}
 	s.mu.Unlock()
 	if changed {
+		s.log.Warn(message, "error", err)
+	}
+}
+
+// noteSampleFailure records a failed inspection. One failure keeps the last sample and its
+// instant, with the failure counted beside it: the depth the operator was looking at a moment ago
+// is still the best answer the deployment has, and replacing it with a blank screen over one
+// interval is worse than saying it is one sample old (docs/adr/0014 has the same rule for the
+// descriptor). queueFailureThreshold consecutive failures publish the reason and drop the sample,
+// because a depth nobody can refresh is not a current answer — and keeping its age next to the
+// failure would invite exactly the reading the field exists to prevent.
+func (s *Service) noteSampleFailure(err error, message string) {
+	reason := errtext.Clip(err.Error())
+	s.mu.Lock()
+	s.queueFailures++
+	failures := s.queueFailures
+	// Only a sample that answered is worth protecting, and only until the run is confirmed: a
+	// service that has never sampled publishes its first failure immediately, exactly as the
+	// launch read does.
+	keep := s.queueDepth.Error == "" && s.queueDepth.SampledAt != 0 && failures < queueFailureThreshold
+	published := false
+	if keep {
+		s.queueDepth.FailedSamples = failures
+	} else {
+		published = s.queueDepth.Error != reason
+		s.queueDepth = health.Queues{Error: reason, FailedSamples: failures}
+	}
+	s.mu.Unlock()
+	if keep {
+		s.log.Warn("queue depth sample failed; keeping the last one",
+			"failures", failures, "threshold", queueFailureThreshold, "error", err)
+		return
+	}
+	if published {
 		s.log.Warn(message, "error", err)
 	}
 }
@@ -837,6 +1068,10 @@ func (s *Service) noteStopReason(worker, reason string) {
 // final pass, so the event for a job that finishes during the stop is accounted for by
 // the process that ran it.
 func (s *Service) Run(ctx context.Context) error {
+	// Counted before the lock is attempted: a launch that never acquires the pool exits at once, and
+	// a series of those is the loop this count exists to make visible (docs/adr/0014).
+	s.recordStart(ctx)
+
 	acquired, err := s.client.AcquireSupervisorLock(ctx, s.owner, lockTTL)
 	if err != nil {
 		return err
@@ -846,7 +1081,7 @@ func (s *Service) Run(ctx context.Context) error {
 		return fmt.Errorf("%w (owner %q)", ErrLocked, holder)
 	}
 	acquiredAt := time.Now()
-	s.setLock(true, "")
+	s.confirmLock()
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), lockTimeout)
 		defer cancel()
@@ -858,7 +1093,7 @@ func (s *Service) Run(ctx context.Context) error {
 	app := s.cfg.Application()
 	s.log.Info("supervisor lock acquired",
 		"application", app.ID, "environment", app.Environment,
-		"supervisors", len(s.managers), "owner", s.owner)
+		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "owner", s.owner)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -879,6 +1114,11 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}(manager)
 	}
+
+	// The pipelines share runCtx with the managers: the fence that stops the workers stops the
+	// job pool too, because this process must not keep executing jobs after it has lost
+	// ownership of the pool (docs/adr/0015 item 3).
+	s.startPipelines(runCtx, &wg)
 
 	// Telemetry is observation: Run never returns an error and never touches the
 	// workers, so a Redis outage degrades telemetry and nothing else (handoff §2.11).
@@ -941,6 +1181,11 @@ func (s *Service) Run(ctx context.Context) error {
 	s.consumer.Drain(drainCtx)
 	cancelDrain()
 
+	// The loss record is written beside all of the above, so it may still be in flight; the process
+	// must not exit with it half-done, or that exit leaves no durable trace of why it happened
+	// (docs/adr/0004). Its own attempts bound the wait.
+	s.lossWrites.Wait()
+
 	// The lock loss explains the exit, so it outranks a manager error that the same
 	// shutdown produced.
 	if lockLost != nil {
@@ -986,7 +1231,7 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 					return
 				}
 				s.log.Warn("supervisor lock renewal failed; supervision continues, telemetry is degraded", "error", err)
-				s.setLock(false, err.Error())
+				s.noteUnconfirmedLock(err)
 			case !held:
 				reason := errLockKeyGone
 				if holder != "" {
@@ -996,7 +1241,7 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 				return
 			default:
 				confirmedAt = now
-				s.setLock(true, "")
+				s.confirmLock()
 			}
 		}
 	}
@@ -1006,6 +1251,10 @@ func (s *Service) renewLoop(ctx context.Context, lost chan<- error, confirmedAt 
 // gracefully instead of sharing it with whoever owns the lock now.
 func (s *Service) fence(lost chan<- error, reason error) {
 	fenced := fmt.Errorf("%w (%v)", ErrLockLost, reason)
+	// Started, not waited for: the record is the only trace that outlives this process, but it is
+	// written beside the drain rather than before it, because Redis going silent is both a cause of
+	// the loss and the reason the write retries (docs/adr/0004).
+	s.recordLockLossAsync(fenced.Error())
 	s.setLock(false, fenced.Error())
 	// Never blocks the loop's exit: Run may already be stopping for a signal.
 	select {
@@ -1021,11 +1270,130 @@ func shouldFence(confirmedAt, now time.Time, allowance time.Duration) bool {
 	return !now.Before(confirmedAt.Add(allowance))
 }
 
+// setLock records ownership and, when it is lost, why. The reason is kept bounded because health
+// publishes it: a Redis failure can arrive with a whole command and its reply in the message, and
+// the dashboard would reprint all of it (see errtext).
 func (s *Service) setLock(held bool, lastErr string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lockHeld = held
-	s.lockErr = lastErr
+	s.lockErr = errtext.Clip(lastErr)
+}
+
+// confirmLock records that this instance owns the pool: the acquisition, or a renewal Redis
+// answered. It stamps the instant so the age of the last proof is published, and clears the
+// streak, because one answer is what makes every failed renewal before it history.
+func (s *Service) confirmLock() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockHeld = true
+	s.lockErr = ""
+	s.lockConfirmed = time.Now()
+	s.lockUnconfirmed = 0
+}
+
+// noteUnconfirmedLock records a renewal that did not confirm ownership. It is not a loss yet —
+// the fence stops the workers only once the allowance has run out — so the confirmation instant
+// stays where it was: its age is what measures the window left, and re-stamping it here would
+// make a lock that has not been confirmed for a minute look a second old.
+func (s *Service) noteUnconfirmedLock(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockHeld = false
+	s.lockErr = errtext.Clip(err.Error())
+	s.lockUnconfirmed++
+}
+
+// recordStart counts this launch in the durable record. It is not retried and never refuses
+// supervision: Redis that cannot answer is also a lock that cannot be acquired, so the launch fails
+// on its own terms a moment later — and the count, like the loss, is only as good as the record it
+// is written to (docs/adr/0014).
+func (s *Service) recordStart(ctx context.Context) {
+	if s.losses == nil {
+		return
+	}
+	startCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	starts, err := s.losses.RecordSupervisorStart(startCtx)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("could not record this supervisor start; the restart count undercounts", "error", err)
+		}
+		return
+	}
+	s.mu.Lock()
+	s.startCount = starts
+	s.mu.Unlock()
+}
+
+// loadLockLoss reads the durable record at startup. A record that cannot be read is a missing
+// history, never a reason to refuse supervision.
+func (s *Service) loadLockLoss(ctx context.Context) {
+	if s.losses == nil {
+		return
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	record, err := s.losses.SupervisorLockLoss(loadCtx)
+	if err != nil {
+		s.log.Warn("could not read the recorded supervisor lock loss", "error", err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockLossCount = record.Count
+	s.lockLossAt = record.LastAt
+	s.lockLossReason = errtext.Clip(record.Reason)
+	s.startCount = record.Starts
+}
+
+// recordLockLossAsync starts the durable write and returns at once. The fence is the moment the
+// workers have to start stopping: the drain may not wait out the write's retries, which is seconds
+// exactly when Redis is the thing that failed. Run waits for the write before the process returns,
+// so nothing is lost by not waiting here (docs/adr/0004).
+func (s *Service) recordLockLossAsync(reason string) {
+	if s.losses == nil {
+		return
+	}
+	s.lossWrites.Add(1)
+	go func() {
+		defer s.lossWrites.Done()
+		s.recordLockLoss(reason)
+	}()
+}
+
+// recordLockLoss writes the loss where the next instance will read it, beside the drain. The write is
+// retried because Redis going silent is one of the ways ownership is
+// lost, and bounded because a dead Redis must not hold the exit open; a loss that could not be
+// recorded is logged as such, and the reason the process manager carries is unchanged.
+func (s *Service) recordLockLoss(reason string) {
+	if s.losses == nil {
+		return
+	}
+	reason = errtext.Clip(reason)
+	at := time.Now()
+	var err error
+	for attempt := 1; attempt <= lockLossAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), lockLossTimeout)
+		count, recordErr := s.losses.RecordSupervisorLockLoss(ctx, at, reason)
+		cancel()
+		if recordErr == nil {
+			s.mu.Lock()
+			s.lockLossCount = count
+			s.lockLossAt = at
+			s.lockLossReason = reason
+			s.mu.Unlock()
+			return
+		}
+		err = recordErr
+		if attempt < lockLossAttempts {
+			time.Sleep(lockLossRetryDelay)
+		}
+	}
+	if s.log != nil {
+		s.log.Warn("could not record the supervisor lock loss; this exit leaves no durable trace",
+			"error", err, "attempts", lockLossAttempts)
+	}
 }
 
 // unservedQueues returns the queues that get no worker slot. A manager assigns
@@ -1060,6 +1428,9 @@ func warnIfShortPool(log *slog.Logger, sup *config.Supervisor) {
 func (s *Service) Report() health.Report {
 	s.mu.Lock()
 	held, lockErr := s.lockHeld, s.lockErr
+	confirmed, unconfirmed := s.lockConfirmed, s.lockUnconfirmed
+	lossCount, lossAt, lossReason := s.lockLossCount, s.lockLossAt, s.lockLossReason
+	starts := s.startCount
 	queues := s.queueDepth
 	s.mu.Unlock()
 
@@ -1078,8 +1449,19 @@ func (s *Service) Report() health.Report {
 		Status:        "ok",
 		Version:       version.Version,
 		UptimeSeconds: int64(time.Since(s.started).Seconds()),
-		Lock:          health.Lock{Held: held, Degraded: lockErr != "", LastError: lockErr},
-		Queues:        queues,
+		StartedAt:     unixSeconds(s.started),
+		Starts:        starts,
+		Lock: health.Lock{
+			Held:                held,
+			Degraded:            lockErr != "",
+			LastConfirmedAt:     unixSeconds(confirmed),
+			UnconfirmedRenewals: unconfirmed,
+			LossCount:           lossCount,
+			LastLossAt:          unixSeconds(lossAt),
+			LastLossReason:      lossReason,
+			LastError:           lockErr,
+		},
+		Queues: queues,
 		Capabilities: health.Capabilities{
 			Available:     capsErr == nil && caps.Supported(),
 			Schema:        caps.Schema,
@@ -1111,6 +1493,8 @@ func (s *Service) Report() health.Report {
 		report.Status = "degraded"
 	}
 
+	report.Jobs = jobPipelines(s.pipelines)
+
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
 		sup := health.Supervisor{
@@ -1123,19 +1507,59 @@ func (s *Service) Report() health.Report {
 			Escalations: stats.Escalations,
 		}
 		for _, worker := range stats.Workers {
-			sup.Workers = append(sup.Workers, health.Worker{
-				UUID:           worker.UUID,
-				Queue:          worker.Queue,
-				PID:            worker.PID,
-				State:          string(worker.State),
-				Restarts:       worker.RestartCount,
-				CrashLooping:   worker.CrashLooping,
-				LastExitCode:   worker.LastExitCode,
-				LastExitReason: worker.LastExitReason,
-				Adopted:        worker.Adopted,
-			})
+			sup.Workers = append(sup.Workers, healthWorker(worker))
 		}
 		report.Supervisors = append(report.Supervisors, sup)
 	}
 	return report
+}
+
+// jobPipelines turns the runners' counters into the report's per-pipeline rows, in the order the
+// configuration lists them, each with the window its counter covers.
+func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
+	// One deadline for the whole report. The backlogs are read one after another, so a bound on
+	// each would make a report wait for every pipeline in turn when Redis stops answering.
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
+	pipelines := make([]health.JobPipeline, 0, len(runners))
+	for _, runner := range runners {
+		stats := runner.Stats()
+		row := health.JobPipeline{
+			Pipeline:     runner.Pipeline(),
+			Handled:      health.Lifetime(stats.Handled),
+			Failed:       health.SinceStart(stats.Failed),
+			Discarded:    health.Lifetime(stats.Discarded),
+			DeadLettered: health.Lifetime(stats.DeadLettered),
+		}
+		backlog, err := runner.DeadLetterBacklog(ctx)
+		if err == nil {
+			current := health.Current(backlog)
+			row.DeadLetterBacklog = &current
+		}
+		pipelines = append(pipelines, row)
+	}
+	return pipelines
+}
+
+// backlogReadTimeout bounds the reads of every pipeline's dead-letter backlog in one report. A
+// report is built on every scrape and on other endpoints, so a Redis that stops answering must not
+// hold them; the fields that could not be read are left out, and nothing else records the failure.
+const backlogReadTimeout = time.Second
+
+// healthWorker is one worker as the health report publishes it. The exit reason is a sentence
+// from the runtime or from PHP's own output, so it is bounded where it is kept: the record's full
+// reason still reaches the log, but a payload a person reads carries at most errtext.Limit runes
+// (docs/adr/0014).
+func healthWorker(worker process.Record) health.Worker {
+	return health.Worker{
+		UUID:           worker.UUID,
+		Queue:          worker.Queue,
+		PID:            worker.PID,
+		State:          string(worker.State),
+		Restarts:       worker.RestartCount,
+		CrashLooping:   worker.CrashLooping,
+		LastExitCode:   worker.LastExitCode,
+		LastExitReason: errtext.Clip(worker.LastExitReason),
+		Adopted:        worker.Adopted,
+	}
 }

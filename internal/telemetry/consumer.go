@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/redis"
 )
@@ -309,12 +310,14 @@ func (c *Consumer) discard(entryID, reason string) {
 }
 
 // failed marks ingestion as currently failing, which /api/v1/health reports. The
-// workers never see it.
+// workers never see it. The reason is kept bounded because health publishes it, and a
+// Redis failure can arrive with a whole command and its reply in the message (see
+// errtext).
 func (c *Consumer) failed(err error) {
 	c.count(func(n *Stats) {
 		n.Errors++
 		n.Failing = true
-		n.LastError = err.Error()
+		n.LastError = errtext.Clip(err.Error())
 	})
 	c.log.Warn("telemetry consumer degraded; workers are unaffected", "error", err)
 }

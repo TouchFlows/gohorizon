@@ -1,0 +1,137 @@
+THIRD-PARTY NOTICES — GoHorizon
+
+GoHorizon is licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE). This file lists
+the third-party components that GoHorizon distributes, and the licence under which each is provided.
+The full licence texts and copyright notices are in the licenses/ directory, one folder per component:
+
+  licenses/go/<module path>/       Go modules compiled into the gohorizon binary
+  licenses/npm/<package>/          npm packages in the embedded dashboard bundle (web/dist)
+  licenses/php/<vendor>/<package>/ PHP packages in the Laravel adapter (packages/laravel)
+  licenses/MPL-2.0.txt             Mozilla Public License 2.0 (for go-sql-driver/mysql)
+
+Generated 2026-12-04 from go.mod, web/package-lock.json and packages/laravel/composer.lock. Regenerate
+when a dependency changes. Elections made by the product owner are marked "elected".
+
+The MySQL driver is licensed under MPL-2.0. GoHorizon does not modify it. Its source is available at
+https://github.com/go-sql-driver/mysql/tree/v1.11.0.
+
+== 1. Go modules compiled into the gohorizon binary (cmd/gohorizon) ==
+
+Module                                               Version                              Licence
+filippo.io/edwards25519                              v1.2.0                               BSD-3-Clause
+github.com/cespare/xxhash/v2                         v2.3.0                               MIT
+github.com/dustin/go-humanize                        v1.1.0                               MIT
+github.com/go-chi/chi/v5                             v5.5.0                               MIT
+github.com/go-sql-driver/mysql                       v1.11.0                              MPL-2.0
+github.com/go-viper/mapstructure/v2                  v2.5.0                               MIT
+github.com/google/uuid                               v1.6.0                               BSD-3-Clause
+github.com/knadh/koanf/maps                          v0.1.2                               MIT
+github.com/knadh/koanf/parsers/yaml                  v1.1.1                               MIT
+github.com/knadh/koanf/providers/rawbytes            v1.0.1                               MIT
+github.com/knadh/koanf/v2                            v2.4.1                               MIT
+github.com/mitchellh/copystructure                   v1.2.0                               MIT
+github.com/mitchellh/reflectwalk                     v1.0.2                               MIT
+github.com/redis/go-redis/v9                         v9.24.0                              BSD-2-Clause
+github.com/remyoudompheng/bigfft                     v0.0.0-20230129092748-24d4a6f8daec   BSD-3-Clause
+go.uber.org/atomic                                   v1.12.0                              MIT
+go.yaml.in/yaml/v3                                   v3.0.5                               MIT  (elected MIT by the product owner)
+golang.org/x/sys                                     v0.50.0                              BSD-3-Clause
+modernc.org/libc                                     v1.80.1                              BSD-3-Clause
+modernc.org/mathutil                                 v1.7.1                               BSD-3-Clause
+modernc.org/memory                                   v1.12.1                              BSD-3-Clause
+modernc.org/sqlite                                   v1.63.0                              BSD-3-Clause
+
+== 2. npm packages in the embedded dashboard bundle (web/dist) ==
+
+Package              Version    Licence
+react                19.3.1     MIT
+react-dom            19.3.1     MIT
+scheduler            0.28.0     MIT
+
+== 3. PHP packages in the Laravel adapter (packages/laravel) ==
+
+Package                                        Version      Licence
+brick/math                                     1.0.0        MIT
+carbonphp/carbon-doctrine-types                3.2.1        MIT
+dflydev/dot-access-data                        v3.0.3       MIT
+doctrine/inflector                             2.1.1        MIT
+doctrine/lexer                                 3.0.3        MIT
+dragonmantank/cron-expression                  v3.6.1       MIT
+egulias/email-validator                        4.0.4        MIT
+fruitcake/php-cors                             v1.4.0       MIT
+graham-campbell/result-type                    v1.2.0       MIT
+guzzlehttp/guzzle                              8.5.2        MIT
+guzzlehttp/promises                            3.1.1        MIT
+guzzlehttp/psr7                                3.5.1        MIT
+guzzlehttp/uri-template                        v2.0.1       MIT
+laravel/framework                              v13.43.0     MIT
+laravel/prompts                                v0.3.27      MIT
+laravel/serializable-closure                   v2.2.0       MIT
+league/commonmark                              2.10.7       BSD-3-Clause
+league/config                                  v1.2.0       BSD-3-Clause
+league/flysystem                               3.36.0       MIT
+league/flysystem-local                         3.35.3       MIT
+league/mime-type-detection                     1.17.0       MIT
+league/uri                                     7.10.0       MIT
+league/uri-interfaces                          7.10.0       MIT
+monolog/monolog                                3.13.0       MIT
+nesbot/carbon                                  3.15.1       MIT
+nette/schema                                   v1.4.0       BSD-3-Clause,GPL-2.0-only,GPL-3.0-only  (elected BSD-3-Clause by the product owner)
+nette/utils                                    v4.1.6       BSD-3-Clause,GPL-2.0-only,GPL-3.0-only  (elected BSD-3-Clause by the product owner)
+nunomaduro/termwind                            v2.4.1       MIT
+phpoption/phpoption                            1.10.0       Apache-2.0
+psr/clock                                      1.0.0        MIT
+psr/container                                  2.0.2        MIT
+psr/event-dispatcher                           1.0.0        MIT
+psr/http-client                                1.0.3        MIT
+psr/http-factory                               1.1.0        MIT
+psr/http-message                               2.0          MIT
+psr/log                                        3.0.2        MIT
+psr/simple-cache                               3.0.0        MIT
+ramsey/collection                              2.1.1        MIT
+ramsey/uuid                                    4.10.0       MIT
+symfony/clock                                  v8.1.9       MIT
+symfony/console                                v8.1.11      MIT
+symfony/css-selector                           v8.1.10      MIT
+symfony/deprecation-contracts                  v3.8.1       MIT
+symfony/error-handler                          v8.1.10      MIT
+symfony/event-dispatcher                       v8.1.5       MIT
+symfony/event-dispatcher-contracts             v3.8.1       MIT
+symfony/finder                                 v8.1.11      MIT
+symfony/http-foundation                        v8.1.11      MIT
+symfony/http-kernel                            v8.1.11      MIT
+symfony/mailer                                 v8.1.10      MIT
+symfony/mime                                   v8.1.10      MIT
+symfony/polyfill-ctype                         v1.37.0      MIT
+symfony/polyfill-intl-grapheme                 v1.43.3      MIT
+symfony/polyfill-intl-idn                      v1.43.0      MIT
+symfony/polyfill-intl-normalizer               v1.43.0      MIT
+symfony/polyfill-mbstring                      v1.43.3      MIT
+symfony/polyfill-php80                         v1.43.0      MIT
+symfony/polyfill-php82                         v1.43.0      MIT
+symfony/polyfill-php84                         v1.43.0      MIT
+symfony/polyfill-php85                         v1.44.0      MIT
+symfony/polyfill-php86                         v1.43.0      MIT
+symfony/polyfill-time                          v1.42.0      MIT
+symfony/polyfill-uuid                          v1.43.0      MIT
+symfony/process                                v8.1.10      MIT
+symfony/routing                                v8.1.11      MIT
+symfony/service-contracts                      v3.8.1       MIT
+symfony/string                                 v8.1.10      MIT
+symfony/translation                            v8.1.11      MIT
+symfony/translation-contracts                  v3.8.1       MIT
+symfony/uid                                    v8.1.9       MIT
+symfony/var-dumper                             v8.1.10      MIT
+tijsverkoyen/css-to-inline-styles              v2.4.0       BSD-3-Clause
+vlucas/phpdotenv                               v5.8.0       BSD-3-Clause
+voku/portable-ascii                            2.1.1        MIT
+
+Notes
+
+- MPL-2.0 (go-sql-driver/mysql): the licence is in licenses/MPL-2.0.txt and licenses/go/github.com/go-sql-driver/mysql/LICENSE.
+- nette/schema and nette/utils are dual-licensed (BSD-3-Clause, GPL-2.0-only, GPL-3.0-only). GoHorizon
+  uses them under BSD-3-Clause.
+- Build-time and development-only dependencies (tests, lint, Vite tooling, PHPUnit, Testbench) are not
+  distributed and are not listed.
+- Status: the texts are copied verbatim from the dependency sources. This file has not been reviewed by
+  counsel.

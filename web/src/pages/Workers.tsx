@@ -2,6 +2,8 @@ import type { Capabilities, HealthReport } from '../api'
 import { workerControls } from '../capabilities'
 import { buildWorkers, countNoun } from '../view'
 import RestartWorker from '../components/RestartWorker'
+import DescriptorState from '../components/DescriptorState'
+import DescriptorFacts from '../components/DescriptorFacts'
 import RereadCapabilities from '../components/RereadCapabilities'
 
 // canAct is whether this deployment has administrative routes at all: a service started
@@ -45,46 +47,64 @@ export default function Workers({
           {supervisor.workers.length === 0 ? (
             <p className="muted">This supervisor has no workers yet.</p>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Worker</th>
-                  <th>Queue</th>
-                  <th className="num">PID</th>
-                  <th>State</th>
-                  <th className="num">Restarts</th>
-                  <th>Last exit</th>
-                  {controls.restart && <th>Action</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {supervisor.workers.map((worker) => (
-                  <tr key={worker.uuid}>
-                    <td className="mono">{worker.uuid}</td>
-                    <td>{worker.queue}</td>
-                    <td className="num">{worker.pid}</td>
-                    <td>
-                      {worker.state}
-                      {worker.crashLooping && <span className="badge badge--bad">crash looping</span>}
-                      {worker.adopted && <span className="badge">adopted</span>}
-                    </td>
-                    <td className="num">{worker.restarts}</td>
-                    <td>
-                      {worker.lastExit}
-                      {worker.reason !== '' && <span className="muted"> {worker.reason}</span>}
-                    </td>
-                    {controls.restart && (
-                      <td className="workers__action">
-                        <RestartWorker uuid={worker.uuid} />
-                      </td>
-                    )}
+            <>
+              {/* What a restart costs when the descriptor offers it without a graceful stop, said
+                  above the buttons so it is read before one is pressed (docs/adr/0014). */}
+              {controls.restart && controls.consequence !== '' && (
+                <p className="notice notice--bad" role="status">
+                  {controls.consequence}
+                </p>
+              )}
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Worker</th>
+                    <th>Queue</th>
+                    <th className="num">PID</th>
+                    <th>State</th>
+                    <th className="num">Restarts</th>
+                    <th>Last exit</th>
+                    {controls.restart && <th>Action</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {supervisor.workers.map((worker) => (
+                    <tr key={worker.uuid}>
+                      <td className="mono">{worker.uuid}</td>
+                      <td>{worker.queue}</td>
+                      <td className="num">{worker.pid}</td>
+                      <td>
+                        {worker.state}
+                        {worker.crashLooping && <span className="badge badge--bad">crash looping</span>}
+                        {worker.adopted && <span className="badge">adopted</span>}
+                      </td>
+                      <td className="num">{worker.restarts}</td>
+                      <td>
+                        {worker.lastExit}
+                        {worker.reason !== '' && <span className="muted"> {worker.reason}</span>}
+                      </td>
+                      {controls.restart && (
+                        <td className="workers__action">
+                          <RestartWorker uuid={worker.uuid} />
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
           )}
         </section>
       ))}
+
+      {/* What the descriptor says about its own answer — a configuration the launch would have
+          refused, a document the loop stopped refreshing — drawn whether or not a control is
+          withheld, because neither takes a control away (docs/adr/0014). */}
+      <DescriptorState capabilities={capabilities} />
+
+      {/* What the application reported about itself, so a reason that names a schema or a
+          missing event can be read against its numbers instead of a curl (docs/adr/0014). */}
+      <DescriptorFacts capabilities={capabilities} />
 
       {/* Mounted whether or not a banner is drawn: a successful re-read removes the banner and has
           to leave its answer on screen (docs/adr/0014). */}

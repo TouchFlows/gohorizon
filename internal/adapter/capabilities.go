@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/errtext"
 )
 
 const (
@@ -108,7 +109,7 @@ func (c Capabilities) Supported() bool { return c.Schema == SchemaVersion }
 // can be used, and the caller decides whether it can (Supported).
 func (c Capabilities) Reason(err error) string {
 	if err != nil {
-		return err.Error()
+		return errtext.Clip(err.Error())
 	}
 	return fmt.Sprintf("the application reports capabilities schema %d; this GoHorizon understands schema %d",
 		c.Schema, SchemaVersion)

@@ -9,6 +9,7 @@ use GoHorizon\Laravel\Console\FailedJobsCommand;
 use GoHorizon\Laravel\Console\InspectQueuesCommand;
 use GoHorizon\Laravel\Inspection\FailedJobLister;
 use GoHorizon\Laravel\Inspection\QueueInspector;
+use GoHorizon\Laravel\Jobs\JobPublisher;
 use GoHorizon\Laravel\Redis\Keys;
 use GoHorizon\Laravel\Telemetry\JobEventSubscriber;
 use GoHorizon\Laravel\Telemetry\RedisStreamPublisher;
@@ -42,6 +43,14 @@ final class GoHorizonServiceProvider extends ServiceProvider
             (bool) $app['config']->get('gohorizon.tags.enabled', true),
             (int) $app['config']->get('gohorizon.telemetry.batch_size', 100),
             (int) $app['config']->get('gohorizon.telemetry.buffer_size', 1000),
+        ));
+
+        // The producer side of the job plane (docs/adr/0015 item 5): a pipeline can only
+        // be fed from the application that publishes its work.
+        $this->app->singleton(JobPublisher::class, static fn ($app): JobPublisher => new JobPublisher(
+            $app['redis'],
+            $app['config']->get('gohorizon.redis.connection'),
+            $app->make(Keys::class),
         ));
 
         $this->app->singleton(QueueInspector::class, static fn ($app): QueueInspector => new QueueInspector($app['queue']));

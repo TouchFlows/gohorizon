@@ -79,6 +79,10 @@ type capabilitiesAnswer struct {
 	OperationReasons map[string]string `json:"operation_reasons"`
 	// ReadOnlySince is when the deployment went read-only, 0 while it is readable.
 	ReadOnlySince int64 `json:"read_only_since"`
+	// LastReadAt is when the loop last got an answer, 0 before the first one.
+	LastReadAt int64 `json:"last_read_at"`
+	// Contradiction is what the answer contradicts in the launch configuration, "" when nothing.
+	Contradiction string `json:"contradiction"`
 	// ApplicationPayloadSchemas is what the application says its own commands emit.
 	ApplicationPayloadSchemas *struct {
 		Inspect    int `json:"inspect"`
@@ -237,9 +241,16 @@ func lastSuccessTimestamp(t *testing.T, body []byte) int64 {
 // pcntl present so the retry_after is the only thing the preflight can object to, and this
 // package version so a test can make an upgrade visible.
 func capabilitiesAnswerFor(retryAfter int, packageVersion string) string {
+	return capabilitiesAnswerWithStream(retryAfter, packageVersion, "gohorizon:events")
+}
+
+// capabilitiesAnswerWithStream is that descriptor with the telemetry stream named, so a test can
+// have the application stop reporting one while the rest of its answer stays readable: one field
+// changing under a running service, rather than the whole answer failing.
+func capabilitiesAnswerWithStream(retryAfter int, packageVersion, stream string) string {
 	return fmt.Sprintf(`{"schema":1,"package":"gohorizon/laravel","package_version":"%s","laravel":"13.0.0","php":"8.4.0",`+
 		`"queue":{"connections":{"redis":{"driver":"redis","retry_after":%d}}},`+
-		`"runtime":{"pcntl":true},"telemetry":{"stream":"gohorizon:events"},"events":[]}`, packageVersion, retryAfter)
+		`"runtime":{"pcntl":true},"telemetry":{"stream":"%s"},"events":[]}`, packageVersion, retryAfter, stream)
 }
 
 // auditRecord returns the first audit line for action whose detail contains fragment, once it is
@@ -320,6 +331,18 @@ func TestContradictionAppearsWhenTheApplicationLowersRetryAfter(t *testing.T) {
 		}
 		return nil
 	})
+
+	// The descriptor the dashboard gates on carries the same objection, so a screen that only
+	// follows it can say what the launch would have refused without polling health for it.
+	published := h.fetchCapabilities(t, base)
+	if published.LastReadAt <= 0 {
+		t.Errorf("last_read_at = %d, want the read that found the contradiction", published.LastReadAt)
+	}
+	for _, want := range []string{"retry_after", "worker.timeout"} {
+		if !strings.Contains(published.Contradiction, want) {
+			t.Errorf("descriptor contradiction = %q, want it to name %q", published.Contradiction, want)
+		}
+	}
 
 	// The scrape carries the same state, so an alert needs no log and no JSON field.
 	resp, err := http.Get(base + "/metrics")
@@ -419,6 +442,15 @@ func TestCapabilitiesEndpointMatchesTheApplicationsPayload(t *testing.T) {
 
 	if !answer.Available || answer.Error != "" {
 		t.Fatalf("available=%t error=%q, want the application's descriptor", answer.Available, answer.Error)
+	}
+
+	// The document dates the read that published it, and a launch that approved this configuration
+	// has nothing to object to (docs/adr/0014).
+	if answer.LastReadAt <= 0 || answer.LastReadAt > time.Now().Unix() {
+		t.Errorf("last_read_at = %d, want the launch read's own instant", answer.LastReadAt)
+	}
+	if answer.Contradiction != "" {
+		t.Errorf("contradiction = %q, want none for a configuration the launch accepted", answer.Contradiction)
 	}
 
 	// Identifiers the application reports about itself.
@@ -732,6 +764,40 @@ func TestCapabilitiesWithholdWhatTheDescriptorCannotSupport(t *testing.T) {
 		if reason, ok := answer.OperationReasons[operation]; ok {
 			t.Errorf("operation_reasons[%q] = %q, want no reason for an offered operation", operation, reason)
 		}
+	}
+
+	// The reads follow that fact too: a deployment with no telemetry stream has no history to
+	// page through, so the history routes answer with the descriptor's own reason instead of
+	// running a read that cannot fill them. This is the real-binary half of the gate — the
+	// dashboard's pages and a monitoring script read the same refusal.
+	for _, target := range []string{"/api/v1/jobs", "/api/v1/metrics?queue=default"} {
+		resp, err := http.Get(base + target)
+		if err != nil {
+			t.Fatalf("GET %s: %v", target, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s = %d, want 503 (body %s)", target, resp.StatusCode, body)
+		}
+		if !strings.Contains(string(body), "no telemetry stream") {
+			t.Errorf("GET %s body = %s, want the reason the descriptor publishes", target, body)
+		}
+	}
+
+	// The failed list is a different fact and is not withheld by the missing stream, so it is
+	// still served: the deployment loses the screen it cannot fill, not every screen.
+	resp, err := http.Get(base + "/api/v1/failed")
+	if err != nil {
+		t.Fatalf("GET /api/v1/failed: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /api/v1/failed = %d, want 200 while only the telemetry-derived reads are withheld", resp.StatusCode)
 	}
 }
 
@@ -1047,6 +1113,87 @@ func TestCapabilitiesRefreshConfirmsARepairWithoutWaitingForTheTick(t *testing.T
 	}
 }
 
+// TestCapabilitiesRefreshPublishesAFieldThatChangedWhileTheServiceRan is the other half of the
+// re-read's promise. The test above repairs an answer this service could not read, so it can only
+// prove that availability moves; this one changes a field under an answer it can read. The
+// application stops reporting a telemetry stream while still describing itself, so the new
+// document is not "readable again" but a narrower deployment — and the operations derived from
+// that field have to narrow with it, or the refresh would publish a page still offering a
+// history the deployment no longer has (docs/adr/0014).
+func TestCapabilitiesRefreshPublishesAFieldThatChangedWhileTheServiceRan(t *testing.T) {
+	h := newHarness(t)
+	answerPath := filepath.Join(h.dir, "capabilities.json")
+
+	if err := os.WriteFile(answerPath, []byte(capabilitiesAnswerWithStream(90, "0.1.0", "gohorizon:events")), 0o644); err != nil {
+		t.Fatalf("write the application's answer: %v", err)
+	}
+	hash, err := auth.HashPassword(testOperatorPassword)
+	if err != nil {
+		t.Fatalf("hash the test password: %v", err)
+	}
+	configPath, base := h.writeConfigWithRole(h.fileAnsweringPHP(answerPath), hash, auth.RoleAdministrator)
+	h.startBinary(h.buildBinary(), configPath)
+	cookies := h.signIn(t, base, testOperator, testOperatorPassword)
+	awaitRunning(h, base, cookies...)
+
+	before := h.fetchCapabilities(t, base, cookies...)
+	if !before.Available || before.TelemetryStream != "gohorizon:events" || !before.Operations["telemetry"] {
+		t.Fatalf("launch descriptor = %+v, want a readable deployment with the stream it reports", before)
+	}
+	if status, body := h.call(t, base, http.MethodGet, "/api/v1/metrics?queue=default", cookies); status != http.StatusOK {
+		t.Fatalf("GET /api/v1/metrics = %d before the change, want 200 (body %s)", status, body)
+	}
+
+	// The one change. The command still answers a payload this service reads, so nothing about
+	// this is the missing-package failure the other test repairs.
+	if err := os.WriteFile(answerPath, []byte(capabilitiesAnswerWithStream(90, "0.1.0", "")), 0o644); err != nil {
+		t.Fatalf("rewrite the application's answer: %v", err)
+	}
+
+	status, body := h.call(t, base, http.MethodPost, "/api/v1/capabilities/refresh", cookies)
+	if status != http.StatusOK {
+		t.Fatalf("POST /api/v1/capabilities/refresh = %d, want 200 (body %s)", status, body)
+	}
+	var refreshed capabilitiesAnswer
+	if err := json.Unmarshal([]byte(body), &refreshed); err != nil {
+		t.Fatalf("decode the refresh answer: %v (%s)", err, body)
+	}
+	if !refreshed.Available {
+		t.Fatalf("available = false for a readable answer, want the changed field published (error %q)", refreshed.Error)
+	}
+	if refreshed.TelemetryStream != "" {
+		t.Errorf("telemetry_stream = %q, want the empty stream the application now reports", refreshed.TelemetryStream)
+	}
+	if refreshed.Operations["telemetry"] {
+		t.Error("operations[telemetry] = true, want the missing stream to withhold it")
+	}
+	if reason := refreshed.OperationReasons["telemetry"]; !strings.Contains(reason, "telemetry stream") {
+		t.Errorf("operation_reasons[telemetry] = %q, want the reason the stream is missing", reason)
+	}
+	// Readable is still readable: the change narrowed one screen rather than making the
+	// deployment one this service cannot describe.
+	if refreshed.ReadOnlySince != 0 {
+		t.Errorf("read_only_since = %d, want 0 while the descriptor still answers", refreshed.ReadOnlySince)
+	}
+	if !refreshed.Operations["restart_workers"] || !refreshed.Operations["failed_jobs_list"] {
+		t.Errorf("operations = %v, want the screens the descriptor still fills", refreshed.Operations)
+	}
+
+	// The published state moved with the answer, and the read the field withholds is refused by
+	// the service in the same sentence — the page and the route gate on one document.
+	published := h.fetchCapabilities(t, base, cookies...)
+	if published.TelemetryStream != "" || published.Operations["telemetry"] {
+		t.Errorf("published = %+v, want the refreshed document", published)
+	}
+	status, body = h.call(t, base, http.MethodGet, "/api/v1/metrics?queue=default", cookies)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/v1/metrics = %d after the change, want 503 (body %s)", status, body)
+	}
+	if !strings.Contains(body, "telemetry stream") {
+		t.Errorf("/api/v1/metrics = %s, want the reason the descriptor publishes", body)
+	}
+}
+
 // descriptorDifferences lists every path at which two decoded JSON documents disagree, so a
 // field the re-read loses is named — `descriptor.connections.redis.retry_after: absent, want
 // 10` — instead of the whole documents being reported as different.
@@ -1231,6 +1378,20 @@ func TestCapabilitiesRefreshPublishesTheSameDescriptorAsTheLaunchRead(t *testing
 	if err := json.Unmarshal([]byte(refreshBody), &got); err != nil {
 		t.Fatalf("decode the re-read document as a map: %v", err)
 	}
+	// The one field the two documents must not agree on: the forced read happened after the launch
+	// read, so it dates its answer later. Freshness is compared in order rather than for
+	// equality, and then removed from both so every other path is still compared.
+	launchRead, launchOK := want["last_read_at"].(float64)
+	refreshRead, refreshOK := got["last_read_at"].(float64)
+	if !launchOK || launchRead <= 0 {
+		t.Fatalf("launch last_read_at = %v, want the instant of the launch read", want["last_read_at"])
+	}
+	if !refreshOK || refreshRead < launchRead {
+		t.Fatalf("re-read last_read_at = %v, want no earlier than the launch read's %v", got["last_read_at"], launchRead)
+	}
+	delete(want, "last_read_at")
+	delete(got, "last_read_at")
+
 	if diffs := descriptorDifferences("descriptor", want, got); len(diffs) > 0 {
 		t.Errorf("the forced re-read published a document the launch read did not:\n%s", strings.Join(diffs, "\n"))
 	}
