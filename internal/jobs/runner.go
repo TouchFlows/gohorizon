@@ -270,11 +270,11 @@ func (r *Runner) dispatch(ctx context.Context, wg *sync.WaitGroup, slots chan st
 	}
 }
 
-// loadCounts seeds the handled and discarded counts from the records that survive a restart,
-// so a discard followed by one before the next scrape is still the increase the alert reads,
-// and a handled job is still counted after it. They are read once, like the supervisor's loss
-// record: a Redis that is not answering leaves them at zero and this launch reports only what
-// it handles and discards itself.
+// loadCounts seeds the handled, discarded and dead-lettered counts from the records that survive
+// a restart, so a discard followed by one before the next scrape is still the increase the alert
+// reads, and a handled or dead-lettered job is still counted after it. They are read once, like
+// the supervisor's loss record: a Redis that is not answering leaves them at zero and this launch
+// reports only what it handles, discards and dead-letters itself.
 func (r *Runner) loadCounts(ctx context.Context) {
 	loadCtx, cancel := context.WithTimeout(ctx, countTimeout)
 	defer cancel()
@@ -293,9 +293,9 @@ func (r *Runner) loadCounts(ctx context.Context) {
 	count, err = r.streams.DeadLetteredJobs(loadCtx, r.spec.Pipeline)
 	if err != nil {
 		r.warn("jobs runner could not read its dead-lettered count", err)
-		return
+	} else {
+		r.count(func(s *Stats) { s.DeadLettered = count })
 	}
-	r.count(func(s *Stats) { s.DeadLettered = count })
 }
 
 // ensureGroup creates the consumer group, retrying a Redis that is not answering. A pipeline
