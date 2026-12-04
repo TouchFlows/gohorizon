@@ -219,7 +219,8 @@ groups:
       # The entries that wait in a pipeline's dead-letter stream now. GoHorizonJobsDeadLettered pages
       # on each new one; this warns when they pile up without anyone dealing with them. The threshold
       # is a placeholder for the product owner to set (docs/architecture/dead-letter-retention.md §3).
-      # A missing sample is a failed Redis read at the scrape, and does not fire this rule.
+      # A missing sample is a failed read, which GoHorizonJobsDeadLetterBacklogUnreadable reports, so
+      # this rule does not fire on it.
       - alert: GoHorizonJobsDeadLetterBacklog
         expr: max by (pipeline) (gohorizon_jobs_dead_letter_backlog) > 100
         for: 1h
@@ -228,3 +229,15 @@ groups:
         annotations:
           summary: "Dead-lettered native jobs have been waiting in the dead-letter stream for an hour or more, so they have not been dealt with."
           runbook: "docs/runbook.md#gohorizonjobsdeadletterbacklog"
+
+      # The backlog is unreadable: Redis did not answer at the scrape, so the backlog gauge is stale or
+      # absent and says nothing about the stream. Separate from the backlog warning, so an outage is not
+      # reported as an empty stream, and so it is not mistaken for a queue that is being worked.
+      - alert: GoHorizonJobsDeadLetterBacklogUnreadable
+        expr: min by (pipeline) (gohorizon_jobs_dead_letter_backlog_read_ok) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The dead-letter backlog of a native pipeline could not be read from Redis for fifteen minutes, so the backlog warning cannot tell whether work is waiting."
+          runbook: "docs/runbook.md#gohorizonjobsdeadletterbacklogunreadable"

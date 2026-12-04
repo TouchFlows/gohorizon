@@ -90,6 +90,9 @@ const (
 	// The backlog is what the dead-letter stream holds now. It is a gauge because it falls when an
 	// operator trims the stream, and it has no sample when Redis could not be read at the report.
 	metricJobsDeadLetterBacklog = "gohorizon_jobs_dead_letter_backlog"
+	// The read status is written for every pipeline, so an unreadable backlog is a 0 an alert can
+	// see, not a missing sample it cannot tell from an empty stream.
+	metricJobsDeadLetterBacklogReadOK = "gohorizon_jobs_dead_letter_backlog_read_ok"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -308,6 +311,15 @@ func exposition(report health.Report, now time.Time) string {
 		if pipeline.DeadLetterBacklog != nil {
 			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "pipeline", pipeline.Pipeline)
 		}
+	}
+	writeFamily(&b, metricJobsDeadLetterBacklogReadOK, "gauge",
+		"Whether the dead-letter backlog could be read at the scrape, per pipeline: 1 when it was, 0 when Redis did not answer. A 0 means the backlog gauge is stale or absent, not that the stream is empty.")
+	for _, pipeline := range pipelines {
+		ok := 0
+		if pipeline.DeadLetterBacklog != nil {
+			ok = 1
+		}
+		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "pipeline", pipeline.Pipeline)
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and
