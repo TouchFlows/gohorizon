@@ -87,14 +87,13 @@ policy is written and approved, nothing is moved. This is a product decision (as
 ## 4. Dependency direction
 
 ```
-commercial (private repo) ──► pkg/* (public, Apache or PolyForm, per decision)
+commercial (private repo) ──► pkg/* (public, Apache-2.0)
                                 ▲
 core: internal/* ──────────────┘  (core implements pkg/*; core never imports commercial)
 ```
 
 The core depends on nothing commercial, and the commercial repository depends on the core only
-through `pkg/*`. The direction is one-way and is enforced by where the code lives: the core has
-no path to the commercial repository.
+through `pkg/*`. The direction is one-way, enforced by where the code lives.
 
 ## 5. Build and distribution
 
@@ -110,22 +109,83 @@ no path to the commercial repository.
   check the exit status, not the output text. **Not added now**; there is nothing to guard yet, and
   the CI change is a workflow edit that needs approval.
 
-## 6. Future licensing boundary
+## 6. Licensing boundary and commercial model
 
-The licence boundary is the module boundary, which is the reason to keep commercial code out of
-this tree. The boundary has two parts, and neither exists yet:
+**Status: approved in principle by the product owner. Apache-2.0 in effect since 2026-12-04. C1
+authorised, instrument not yet signed. C3 accepted. C2 open.** The Community target (Apache-2.0) is authorised. The product owner makes all
+licence decisions.
 
-- **Community tree**: whatever licence the product owner chooses. The current `LICENSE` is
-  PolyForm Noncommercial 1.0.0 (assessment §5.1). The handoff's Apache-2.0 plan requires that
-  decision before any file header or `LICENSE` changes.
-- **Public `pkg/*`**: the handoff says SDKs and public interfaces are Apache-2.0. Whether they
-  carry a different licence from the core is a separate decision.
-- **Commercial repository**: proprietary EULA, with no code copied from the core except what its
-  licence allows.
+### 6.1 Model
 
-The MPL-2.0 driver (`go-sql-driver/mysql`) stays a dependency of the core's provider handler. Any
-change that moves that handler into a commercial module must be checked against MPL's file-level
-terms first.
+| Part | Where | Licence | Notes |
+|---|---|---|---|
+| Community core (`internal/*`, `cmd/*`, `web/`) | this repository | Apache-2.0 | In effect. Open items: C1 signature, G3, G4, G6, G7. |
+| Public SDKs and contract (`pkg/*`) | this repository | Apache-2.0 | Needed so commercial code and third-party SDKs can depend on it. |
+| Documentation | this repository | CC BY 4.0 | Third-party material excepted. |
+| Name and logo | n/a | Trademark policy | Keeps the name with the maintainer even though code is forkable. |
+| Commercial modules (fleet, enterprise identity, governance, analytics) | private repository | Proprietary commercial EULA, annual subscription | Depend on `pkg/*` only. Licence key verified inside the module at composition time, never in the core. |
+
+The Community Edition is the complete execution plane and stays Apache-2.0. The commercial
+modules sell the management plane. Under Apache-2.0 anyone may fork and run the Community code
+commercially. That is accepted: the core is meant to be production-grade (handoff §2), and the
+commercial value is the separately licensed management plane and support, not gated core features.
+
+### 6.1a What the model protects, and what it does not
+
+Protects:
+- The commercial modules. They are closed, in a private repository, and depend only on `pkg/*`, so
+  there is nothing in them to fork.
+- Commercialisation. Subscriptions, licence keys and the EULA apply to the commercial modules, and
+  the core never checks a licence.
+- The name, if the trademark policy (C2) is in place.
+
+Does not protect:
+- The Community code itself. Anyone may fork it under Apache-2.0 and run or sell it, including a
+  cloud provider hosting it as a service. This is the residual risk of Apache-2.0. Accepted because
+  the commercial case is the management plane, not gated core features.
+- Against a competitor building their own management plane on `pkg/*`. The mitigation is that
+  `pkg/*` stays the minimal contract, and the fleet, identity and governance features stay private
+  (handoff §2).
+
+Conditions for approval:
+- **C1 (blocking; authorised by the product owner, signature pending):** the author assigns
+  copyright in the existing code to the company, in writing, before `LICENSE` changes. The company cannot license the commercial modules or grant Apache-2.0
+  on code it does not own. Check whether any other co-owner must consent.
+- **C2:** a trademark policy for "GoHorizon" and the logo, before the licence change.
+- **C3 (accepted):** the residual fork and hosting risk in this section is accepted by the product
+  owner. The AGPL-3.0 alternative (§6.3) is not pursued.
+
+### 6.2 Contributions
+
+- Use DCO sign-off for future contributions to this repository. No CLA now.
+- DCO does not cover past contributions. Current history shows one human author (76 commits), so
+  the provenance audit is about the copyright holder and the employer, not third parties.
+- A CLA becomes necessary only if the maintainer later wants to relicense the core itself. This
+  model does not need that.
+
+### 6.3 Alternatives considered
+
+| Option | Why not |
+|---|---|
+| Fair Source / BSL on the core | Conflicts with the Apache-2.0 target and with handoff §6. |
+| AGPL-3.0 core with a commercial exception | Network copyleft deters the same enterprises the commercial modules target, and adds review cost. |
+| Apache core plus a commercial dual licence on the core | Needs a CLA over all contributions and gives up nothing the proprietary modules do not already hold. Revisit only if a buyer requires it. |
+| PolyForm Noncommercial (current) | Superseded by the Apache-2.0 authorisation. Kept in `LICENSE-DECISION.md` as history. |
+
+### 6.4 Core boundary rules
+
+The licence boundary is the module boundary, which is why commercial code stays out of this tree.
+Neither side exists yet.
+
+- **Public `pkg/*`**: Apache-2.0, as above.
+- **MPL-2.0 driver**: `go-sql-driver/mysql` is compiled into the Community binary. MPL-2.0 is
+  file-level copyleft: its own files stay MPL, and no commercial module may move that handler
+  without checking MPL's terms first.
+- **Dual-licensed dependencies**: where a dependency offers a choice (for example nette/schema,
+  GPL or BSD-3), the product owner decides which option applies. The provenance audit records the
+options and a proposal, not a decision.
+- **Dev-only copyleft** (for example `lightningcss`, MPL-2.0, Vite build tooling) is not
+  redistributed and is recorded but does not affect the licence of the shipped artifact.
 
 No licence checks are added to the core. The handoff's §3A forbids them in execution paths, and
 the boundary is enforced by build composition rather than by a runtime flag.
@@ -158,7 +218,8 @@ Required before any phase after 0 is called done. None of it is run for this doc
 
 ## 9. Not decided here
 
-- The licence model and whether to relicense existing code.
+- Whether the commercial model in §6.1 is approved.
+- Whether existing code is relicensed to Apache-2.0 (depends on the provenance audit).
 - Contributor provenance (DCO or CLA).
 - Whether basic auth and roles are Community or commercial.
 - Whether the handoff's execution list is the Community contract or a target.

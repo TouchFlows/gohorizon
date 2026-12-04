@@ -1,6 +1,18 @@
 # GoHorizon — License Decision
 
-## Decision
+## Current decision (2026-12-04)
+
+The Community Edition is licensed under the **Apache License 2.0**. The product owner authorised
+this, and `LICENSE` was replaced with the Apache-2.0 text. `NOTICE`, `README.md`, `CONTRIBUTING.md`
+and `packages/laravel/composer.json` were updated in the same change.
+
+Open items before the change can be called complete (see `architecture/licence-provenance-audit.md`
+§8): the signature of the copyright assignment to the company (C1, drafted in
+`architecture/c1-cession-droits-auteur.fr.md`), the trademark policy (C2), and gates G3, G4, G6, G7.
+
+Commercial modules stay under a proprietary commercial EULA in a separate repository (design §6.1).
+
+## Previous decision (November 2026), superseded
 
 GoHorizon is licensed under the **PolyForm Noncommercial License 1.0.0**, recorded in the
 repository root as [`LICENSE`](../LICENSE) and chosen in November 2026.
