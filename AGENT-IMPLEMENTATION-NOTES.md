@@ -1,8 +1,13 @@
-# Coding-Agent Handoff — GoHorizon Sponsorship and Repository Presentation Refresh
+# Coding-Agent Handoff — GoHorizon Repository Presentation Refresh
+
+> **Status update (product owner, 2026-12-04).** The sponsorship scope of this brief is withdrawn:
+> `.github/FUNDING.yml` is removed and the README has no sponsorship content. Licence: Apache-2.0
+> (see `LICENSE-DECISION.md`). Constraints 5 and 6 and the sponsorship bullets below no longer apply.
+> The remaining presentation work is unchanged.
 
 ## Objective
 
-Apply the accompanying documentation and repository-metadata refresh to the existing GoHorizon repository. Improve clarity, discoverability, contributor onboarding, and sponsorship conversion without overstating implementation status or changing product behavior.
+Apply the accompanying documentation and repository-metadata refresh to the existing GoHorizon repository. Improve clarity, discoverability and contributor onboarding without overstating implementation status or changing product behavior.
 
 ## Important constraints
 
@@ -11,7 +16,7 @@ Apply the accompanying documentation and repository-metadata refresh to the exis
 3. Do not claim exactly-once processing or uniform broker semantics.
 4. Preserve existing working Laravel/Redis functionality.
 5. Do not choose or add a license without explicit maintainer approval.
-6. Do not modify GitHub Sponsors or Buy Me a Coffee tiers. The repository already has a `FUNDING.yml` pointing to `marktamis` on both services.
+6. ~~Do not modify GitHub Sponsors or Buy Me a Coffee tiers.~~ Withdrawn: `FUNDING.yml` was removed by the product owner.
 7. Do not create a release or tag without explicit maintainer approval.
 8. Do not invent screenshots, performance numbers, compatibility claims, or security guarantees.
 
@@ -35,7 +40,7 @@ Before editing, inspect:
 - Actual implemented API routes and dashboard views.
 - Worker lifecycle and broker operations.
 - Authentication/authorization and audit behavior.
-- Existing license files, dependency notices, and funding configuration.
+- Existing license files and dependency notices.
 - Existing contribution/security policies.
 
 Use the current repository state as source of truth. If the supplied draft conflicts with code or tests, correct the draft rather than changing working product code to match marketing copy.
@@ -49,8 +54,8 @@ Use the current repository state as source of truth. If the supplied draft confl
 - Add “Planned integrations” for RabbitMQ and other runtimes.
 - Keep accurate quick-start instructions from the existing README.
 - Move long implementation/API details into linked docs only if those docs exist or are created in this task.
-- Add sponsorship links near the top or after the initial value proposition, and retain a shorter CTA near the bottom.
-- Explain concrete sponsorship impact and clarify that sponsorship does not buy an SLA or guaranteed features.
+- ~~Add sponsorship links near the top.~~ Withdrawn.
+- ~~Explain sponsorship impact.~~ Withdrawn.
 - Keep existing badges only if they are valid and useful.
 - Add screenshot/demo section only when real assets exist.
 
@@ -77,7 +82,7 @@ The public repository review found no root `LICENSE` file at that time. Recheck.
 - Run relevant Go, PHP, and frontend checks where available.
 - Check Markdown formatting and heading hierarchy.
 - Ensure no future feature is described as implemented.
-- Ensure funding links and `FUNDING.yml` remain correct.
+- Ensure no funding links remain (`FUNDING.yml` was removed).
 - Review diff for accidental removal of important technical documentation.
 
 ## Final report

@@ -6,7 +6,7 @@ Suggested repository metadata based on the public repository review in November 
 
 Recommended description:
 
-> A source-available queue operations and worker orchestration platform. Built in Go, starting with Laravel and Redis, with a React dashboard and a roadmap towards multi-broker, multi-language support.
+> An open-source queue operations and worker orchestration platform. Built in Go, starting with Laravel and Redis, with a React dashboard and a roadmap towards multi-broker, multi-language support.
 
 This communicates the broader ambition while making the current starting point clear. It does not imply that RabbitMQ or other runtimes are already supported.
 
@@ -66,20 +66,9 @@ Publish the first GitHub Release only when:
 
 ## Funding
 
-The repository's `FUNDING.yml` was already configured with:
-
-```yaml
-github: marktamis
-buy_me_a_coffee: marktamis
-```
-
-No change is required unless the maintainer's funding accounts change.
-
-Suggested sponsorship links for README:
-
-- https://github.com/sponsors/marktamis
-- https://buymeacoffee.com/marktamis
+Withdrawn by the product owner. `.github/FUNDING.yml` has been removed, and the repository carries
+no sponsorship links. Do not add funding links without a new decision.
 
 ## About description versus README
 
-The About description should be short and searchable. The README should explain the product, current functionality, limitations, roadmap, installation, contribution process, and why sponsorship matters. Avoid trying to fit the whole project pitch into the repository description.
+The About description should be short and searchable. The README should explain the product, current functionality, limitations, roadmap, installation, and contribution process. Avoid trying to fit the whole project pitch into the repository description.

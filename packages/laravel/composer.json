@@ -2,7 +2,7 @@
     "name": "gohorizon/laravel",
     "description": "Laravel 13 adapter for GoHorizon: lifecycle telemetry, capabilities and queue inspection.",
     "type": "library",
-    "license": "PolyForm-Noncommercial-1.0.0",
+    "license": "Apache-2.0",
     "require": {
         "php": "^8.3",
         "illuminate/console": "^13.0",
