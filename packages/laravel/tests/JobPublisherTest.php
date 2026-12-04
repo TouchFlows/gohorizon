@@ -62,8 +62,31 @@ final class JobPublisherTest extends TestCase
         self::assertSame('provider-ingestion', $envelope['pipeline']);
         self::assertSame('provider.fetch-and-store', $envelope['handler']);
         self::assertSame('provider-a:record:12345', $envelope['idempotency_key']);
-        self::assertSame(['timeout_seconds' => 120], $envelope['limits']);
+        self::assertSame(['timeout_seconds' => 120, 'max_attempts' => JobPublisher::DefaultMaxAttempts], $envelope['limits']);
         self::assertSame(['source' => 'provider-a', 'record_id' => '12345', 'data' => ['total' => 420]], $envelope['payload']);
+    }
+
+    public function test_a_published_job_is_bounded_by_the_default_attempt_limit(): void
+    {
+        self::assertSame(5, JobPublisher::DefaultMaxAttempts);
+    }
+
+    public function test_the_producer_can_set_a_different_attempt_limit(): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        $publisher->publish(
+            'provider-ingestion',
+            'provider.fetch-and-store',
+            'provider-a:record:12345',
+            ['source' => 'provider-a', 'record_id' => '12345', 'data' => []],
+            0,
+            3,
+        );
+
+        $envelope = json_decode($redis->commands[0][4], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['timeout_seconds' => 0, 'max_attempts' => 3], $envelope['limits']);
     }
 
     public function test_the_bounded_retention_is_the_go_envelopes_limit(): void
@@ -89,6 +112,8 @@ final class JobPublisherTest extends TestCase
             'missing idempotency key' => [['idempotencyKey' => ''], 'idempotency key'],
             'idempotency key past the bound' => [['idempotencyKey' => str_repeat('k', 201)], 'idempotency key'],
             'negative timeout' => [['timeoutSeconds' => -1], 'timeout_seconds'],
+            'zero attempts would be no limit' => [['maxAttempts' => 0], 'max_attempts'],
+            'negative attempts' => [['maxAttempts' => -2], 'max_attempts'],
             'no payload' => [['payload' => []], 'payload'],
             'payload that is a list' => [['payload' => ['provider-a', '12345']], 'must be a JSON object'],
             'payload with a numeric source' => [['payload' => ['source' => 42, 'record_id' => '1', 'data' => []]], 'source as a non-empty string'],
@@ -122,6 +147,7 @@ final class JobPublisherTest extends TestCase
                 (string) ($overrides['idempotencyKey'] ?? 'provider-a:record:12345'),
                 (array) ($overrides['payload'] ?? ['source' => 'provider-a', 'record_id' => '12345']),
                 (int) ($overrides['timeoutSeconds'] ?? 0),
+                (int) ($overrides['maxAttempts'] ?? JobPublisher::DefaultMaxAttempts),
             );
             self::fail('the publisher accepted a job the runner could not read');
         } catch (InvalidArgumentException $e) {
