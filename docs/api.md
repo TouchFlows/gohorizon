@@ -2,6 +2,67 @@
 
 _The routes the service serves today, with their requests, responses and status codes. Authentication, roles and CSRF are described in [implementation status](implementation-status.md) and architecture decisions 0009–0014._
 
+## Status and stability
+
+This document is the public contract for the `/api/v1` routes. It is published from the merge of the change
+that added this section. Before that, the routes were served but not declared public. The product owner's
+decision to make them public (`docs/architecture/open-core-design.md` §3.1) and this publication are separate
+steps. This section is the publication.
+
+**Covered:** every `/api/v1` route in the inventory below, the JSON fields and status codes this document
+describes, and the Prometheus text at `/metrics` (metric names and labels). **Not covered:** the dashboard
+bundle and its client routes, and any field this document does not describe.
+
+**Versioning.** The major version is in the path. Within `v1`, the service may add a route, an optional request
+parameter, or a response field. Clients must ignore response fields they do not know. A change that removes or
+renames a route or field, changes a field's meaning or type, makes an optional parameter required, or changes a
+documented status code is breaking and needs `/api/v2`.
+
+**Deprecation.** A route or field that will be removed is marked deprecated in this document and in the release
+notes, at least six months before removal. A removal is never made in a patch release.
+
+**Support.** After `/api/v2` ships, `v1` is supported for at least twelve months.
+
+**Errors.** The routes answer errors with a JSON object, `{"error": "<message>"}`, and the status code the route
+documents. The message is for people, so clients branch on the status code, not on the message text. The one
+exception is an unexpected server failure, which answers `500` with the plain text `internal server error`. A read
+whose operation the application withholds answers `503` with the descriptor's reason in `error`.
+
+**Authentication.** Today a signed-in browser session, created by `POST /api/v1/session`, is the only way in.
+Every mutating route also needs the `X-CSRF-Token` header (docs/adr/0009, docs/adr/0011). Machine clients that use
+tokens are designed but not implemented. Until they are, do not build automation that uses session cookies.
+
+**Roles.** Reads need any signed-in role. Restart, failed-job retry and failed-job delete need the `operator` role
+or above. Capability refresh needs the `administrator` role.
+
+**Availability.** Without `server.auth.users`, the read routes answer without a session, and the session and
+mutating routes are not mounted.
+
+### Route inventory
+
+| Method and path | Role | Mutating | Also needs |
+|---|---|---|---|
+| `POST /api/v1/session` | none (sign-in) | no | auth configured |
+| `GET /api/v1/session` | any signed-in | no | auth configured |
+| `DELETE /api/v1/session` | any signed-in | no | auth configured |
+| `GET /api/v1/health` | any signed-in | no | |
+| `GET /api/v1/metrics` | any signed-in | no | telemetry capability |
+| `GET /api/v1/jobs` | any signed-in | no | telemetry capability |
+| `GET /api/v1/jobs/{id}` | any signed-in | no | telemetry capability |
+| `GET /api/v1/failed` | any signed-in | no | failed-jobs-list capability |
+| `POST /api/v1/failed/{job}/retry` | `operator` | yes | failed-job-retry capability |
+| `DELETE /api/v1/failed/{job}` | `operator` | yes | failed-job-delete capability |
+| `POST /api/v1/workers/{worker}/restart` | `operator` | yes | restart-workers capability |
+| `GET /api/v1/capabilities` | any signed-in | no | |
+| `POST /api/v1/capabilities/refresh` | `administrator` | yes | |
+
+The capability column names the application's descriptor operation that must be available for the route to act.
+The read routes refuse with the descriptor's own reason when the operation is unavailable.
+
+`GET /api/v1/health` returns the service report as JSON: `status`, `version`, `application`, `environment`,
+`uptime_seconds`, `started_at`, `starts`, `lock`, `telemetry`, `queues`, `capabilities`, `supervisors` and `jobs`.
+It answers 200 when `status` is `ok` and 503 otherwise, so a probe can use the code alone.
+
 `GET /api/v1/metrics?queue=default[&resolution=minute|hourly|daily][&from=…&to=…]`
 returns one queue's persisted buckets as `{queue, resolution, from, to, buckets: [{start,
 processed, released, failed, timed_out, duration_ms}]}`, oldest first.
