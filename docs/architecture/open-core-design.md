@@ -482,6 +482,52 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 | C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Approval of location |
 | D | Node.js producer | New SDK | A concrete consumer. Not started |
 
+### 10.10 Handler payload schemas (proposed; decision recommended, implementation not approved)
+
+**Problem.** The envelope is standardised, but its `payload` is not. The runner treats it as opaque (`pkg/jobs/envelope.go`).
+The MySQL sink requires `source`, `record_id` and `data`, and checks them when it runs (§7). The PHP publisher checks the
+same fields before it publishes. A failed check at run time is a handler failure, so it is retried, not rejected. A producer in any
+other language has no shared rule to follow, and a payload the handler cannot decode is retried without bound at
+`max_attempts` 0 (`job-wire-contract.md`, gaps 2 and 3).
+
+**Proposal.**
+
+- **One schema per handler.** Each handler's payload is described by a JSON Schema, draft 2020-12, one file per handler and
+  version. The schema is the shared contract. A producer in any language validates against it, and the handler's own decoder
+  is tested against the same fixtures.
+- **Location (proposed).** `pkg/jobs/schemas/<handler>/v1.json`, inside the existing `pkg/jobs` package, so no new top-level
+  folder is created. Confirmation needed.
+- **Producer validation.** A producer validates before it publishes, so a mistake fails at the call site, not in the stream.
+- **Runner validation.** The runner validates the payload against the handler's schema before it calls the handler. A payload
+  that fails is a **permanent rejection**, with the same treatment as a bad envelope (§4 of the wire contract): it is
+  acknowledged, counted under `discarded`, and not retried. This closes gap 2. It is a behaviour change and needs approval.
+- **Versioning.** The envelope's `protocol_version` does not change. The payload schema follows the same compatibility rules
+  as the envelope (§10.5): an additive optional field needs no version change, and a breaking change needs a new schema
+  version, served alongside the old one for the support window. The handler name is not changed for an additive change.
+- **Conformance.** Valid and invalid example payloads live beside the schema. Each producer's test suite, and the runner's
+  tests, must accept and refuse the same examples. This is the language-neutral check.
+
+**What this does not do.** A schema does not replace idempotency. A valid payload can still be delivered twice, and the
+handler still needs its unique key (§5 of the wire contract). A schema also does not check the handler's business rules
+beyond its shape.
+
+**Costs and approvals needed.**
+
+- A JSON Schema validator in the Go runner, and in each producer language. Adding dependencies needs approval (CLAUDE.md
+  rule: no new dependencies without asking).
+- Validating up to 1 MiB of JSON on every delivery costs CPU. It should be measured before it is enabled on the runner.
+- The change to runner behaviour for bad payloads (retry becomes discard) needs approval.
+
+**Phases, each waiting for approval.**
+
+| Step | Work | Changes behaviour? | Needs |
+|---|---|---|---|
+| D1 | Approve this decision: format, location, enforcement, versioning | No | Product owner |
+| D2 | Write the schema and fixtures for `provider.fetch-and-store`, version 1 | No | D1 |
+| D3 | The PHP publisher validates against the schema, replacing its hand-written checks | Publisher only | D2; a PHP validator dependency |
+| D4 | The runner validates and discards a bad payload as a permanent rejection | Yes: retry becomes discard | D2; a Go validator dependency; measurement |
+| D5 | Conformance tests shared by the producer and runner suites | Tests only | D2 |
+
 ## 11. Unresolved decisions
 
 Product owner. Decided items are kept for the record:
@@ -505,7 +551,11 @@ Product owner. Decided items are kept for the record:
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 
-Still open for the product owner: items 5, 8, 9 and 10 above, and the trigger for reconsidering Option B
+11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location
+    `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10, step D1). **Open.** Approval also needed
+    for the new validator dependencies and for the behaviour change in the runner.
+
+Still open for the product owner: items 5, 8, 9, 10 and 11 above, and the trigger for reconsidering Option B
 (item 1).
 
 Legal (counsel):
