@@ -515,6 +515,77 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 	}
 }
 
+// TestDeadLetterRetryAfterALostReplyCopiesNothingTwice covers the runner losing the reply to a
+// dead-letter that the script had already committed: the retry must find the entry acknowledged,
+// copy nothing, and leave one copy and one count.
+func TestDeadLetterRetryAfterALostReplyCopiesNothingTwice(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("lostreply"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	stream, err := keys.Jobs(pipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	dead, err := keys.JobsDead(pipeline)
+	if err != nil {
+		t.Fatalf("JobsDead: %v", err)
+	}
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, dead).Err()
+		_ = client.Close()
+	}()
+
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	const payload = `{"record_id":"11"}`
+	added, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": payload}}).Result()
+	if err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+
+	// The script commits the move; the reply is then treated as lost, so the caller retries.
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", payload); err != nil || !moved {
+		t.Fatalf("first DeadLetterJob = %v, %v; want the entry moved", moved, err)
+	}
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", payload)
+	if err != nil {
+		t.Fatalf("retry after a lost reply: %v", err)
+	}
+	if moved {
+		t.Error("the retry after a lost reply copied the entry a second time")
+	}
+	if n, _ := client.rdb.XLen(ctx, dead).Result(); n != 1 {
+		t.Errorf("dead-letter stream holds %d entries after the retry, want 1", n)
+	}
+	if n, err := client.DeadLetteredJobs(ctx, pipeline); err != nil || n != 1 {
+		t.Errorf("DeadLetteredJobs after the retry = %d, %v; want 1", n, err)
+	}
+	if got := pendingCount(t, client, stream, group); got != 0 {
+		t.Errorf("pending after the retry = %d, want 0", got)
+	}
+}
+
 // pendingCount is how many entries the group still holds unacknowledged.
 func pendingCount(t *testing.T, client *Client, stream, group string) int64 {
 	t.Helper()
