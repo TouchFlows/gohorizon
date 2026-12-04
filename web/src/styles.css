@@ -230,6 +230,12 @@ a {
   background: var(--raised);
 }
 
+/* A pipeline with jobs waiting on the dead-letter stream: the row is marked, not the whole table. */
+.table__row--warn td {
+  background: var(--warn-surface);
+  color: var(--warn);
+}
+
 .card--warn {
   border-color: var(--warn);
   background: var(--warn-surface);

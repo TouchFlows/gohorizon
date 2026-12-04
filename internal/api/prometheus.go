@@ -80,11 +80,13 @@ const (
 	metricCrashLooping      = "gohorizon_crash_looping_workers"
 	// The job plane's deliveries, per pipeline: handled means a handler returned nil and the
 	// delivery was acknowledged; failed means it stayed pending for a retry; discarded means it
-	// was acknowledged without being handled. Only the last is work lost, so only it has an
-	// alert (docs/adr/0015).
-	metricJobsHandled   = "gohorizon_jobs_handled_total"
-	metricJobsFailed    = "gohorizon_jobs_failed_total"
-	metricJobsDiscarded = "gohorizon_jobs_discarded_total"
+	// was acknowledged without being handled; dead-lettered means it used its attempts and was
+	// copied to the dead-letter stream (docs/adr/0016). Discarded is work lost, so it has an
+	// alert (docs/adr/0015); dead-lettered is work waiting for a person, and is exposed for one.
+	metricJobsHandled      = "gohorizon_jobs_handled_total"
+	metricJobsFailed       = "gohorizon_jobs_failed_total"
+	metricJobsDiscarded    = "gohorizon_jobs_discarded_total"
+	metricJobsDeadLettered = "gohorizon_jobs_dead_lettered_total"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -291,6 +293,11 @@ func exposition(report health.Report, now time.Time) string {
 		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline, since the record was created.")
 	for _, pipeline := range pipelines {
 		writeSample(&b, metricJobsDiscarded, pipeline.Discarded.Total, "pipeline", pipeline.Pipeline)
+	}
+	writeFamily(&b, metricJobsDeadLettered, "counter",
+		"Native jobs that used their max_attempts and were moved to the dead-letter stream, per pipeline, since the stream was created. They wait there for a person; they are not lost.")
+	for _, pipeline := range pipelines {
+		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "pipeline", pipeline.Pipeline)
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and

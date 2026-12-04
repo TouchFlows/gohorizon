@@ -29,7 +29,7 @@ func prometheusReport() health.Report {
 		},
 		Jobs: []health.JobPipeline{
 			{Pipeline: "reports"}, // configured second, written first here to prove the order
-			{Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1)},
+			{Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1), DeadLettered: health.Lifetime(4)},
 		},
 		Supervisors: []health.Supervisor{{
 			ID:      "default",
@@ -59,6 +59,9 @@ func TestMetricsExpositionReportsJobDeliveriesPerPipeline(t *testing.T) {
 		"# TYPE gohorizon_jobs_discarded_total counter\n" +
 			"gohorizon_jobs_discarded_total{pipeline=\"provider-ingestion\"} 1\n" +
 			"gohorizon_jobs_discarded_total{pipeline=\"reports\"} 0\n",
+		"# TYPE gohorizon_jobs_dead_lettered_total counter\n" +
+			"gohorizon_jobs_dead_lettered_total{pipeline=\"provider-ingestion\"} 4\n" +
+			"gohorizon_jobs_dead_lettered_total{pipeline=\"reports\"} 0\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("exposition missing:\n%s", want)
@@ -381,22 +384,31 @@ func TestMetricsExpositionReportsTheRecordedLoss(t *testing.T) {
 
 // TestHealthAndMetricsAgreeOnEveryJobPipeline is the cross-check the runbook describes for after
 // a publish: the report and the exposition render the same counters in two places, and a build can
-// ship one without the other. Every configured pipeline must appear in `jobs[]` and in all three
-// families -- a zero included -- and the totals must agree, not only the shape
-// (docs/runbook.md).
+// ship one without the other. Every configured pipeline must appear in `jobs[]` and in every
+// family -- a zero included -- each count must carry its family's window, and the totals must
+// agree, not only the shape (docs/runbook.md).
 func TestHealthAndMetricsAgreeOnEveryJobPipeline(t *testing.T) {
 	type jobCount struct {
-		Total int `json:"total"`
+		Total  int    `json:"total"`
+		Window string `json:"window"`
 	}
 
-	provider := &stubProvider{report: prometheusReport()}
+	fixture := prometheusReport()
+	for i := range fixture.Jobs {
+		fixture.Jobs[i].Handled.Window = health.WindowLifetime
+		fixture.Jobs[i].Failed.Window = health.WindowProcess
+		fixture.Jobs[i].Discarded.Window = health.WindowLifetime
+		fixture.Jobs[i].DeadLettered.Window = health.WindowLifetime
+	}
+	provider := &stubProvider{report: fixture}
 
 	var report struct {
 		Jobs []struct {
-			Pipeline  string   `json:"pipeline"`
-			Handled   jobCount `json:"handled"`
-			Failed    jobCount `json:"failed"`
-			Discarded jobCount `json:"discarded"`
+			Pipeline     string   `json:"pipeline"`
+			Handled      jobCount `json:"handled"`
+			Failed       jobCount `json:"failed"`
+			Discarded    jobCount `json:"discarded"`
+			DeadLettered jobCount `json:"dead_lettered"`
 		} `json:"jobs"`
 	}
 	if err := json.Unmarshal(get(t, provider, "/api/v1/health").Body.Bytes(), &report); err != nil {
@@ -411,10 +423,25 @@ func TestHealthAndMetricsAgreeOnEveryJobPipeline(t *testing.T) {
 	configured := make(map[string]bool, len(report.Jobs))
 	for _, pipeline := range report.Jobs {
 		configured[pipeline.Pipeline] = true
+		for _, window := range []struct {
+			name string
+			got  string
+			want string
+		}{
+			{"handled", pipeline.Handled.Window, health.WindowLifetime},
+			{"failed", pipeline.Failed.Window, health.WindowProcess},
+			{"discarded", pipeline.Discarded.Window, health.WindowLifetime},
+			{"dead_lettered", pipeline.DeadLettered.Window, health.WindowLifetime},
+		} {
+			if window.got != window.want {
+				t.Errorf("%s.window for pipeline %q = %q, want %q", window.name, pipeline.Pipeline, window.got, window.want)
+			}
+		}
 		for metric, want := range map[string]int{
-			metricJobsHandled:   pipeline.Handled.Total,
-			metricJobsFailed:    pipeline.Failed.Total,
-			metricJobsDiscarded: pipeline.Discarded.Total,
+			metricJobsHandled:      pipeline.Handled.Total,
+			metricJobsFailed:       pipeline.Failed.Total,
+			metricJobsDiscarded:    pipeline.Discarded.Total,
+			metricJobsDeadLettered: pipeline.DeadLettered.Total,
 		} {
 			got, ok := samples[pipeline.Pipeline][metric]
 			if !ok {
@@ -445,7 +472,7 @@ func jobTotals(t *testing.T, body string) map[string]map[string]int {
 			continue
 		}
 		name, rest, ok := strings.Cut(line, "{")
-		if !ok || (name != metricJobsHandled && name != metricJobsFailed && name != metricJobsDiscarded) {
+		if !ok || (name != metricJobsHandled && name != metricJobsFailed && name != metricJobsDiscarded && name != metricJobsDeadLettered) {
 			continue
 		}
 		labels, value, ok := strings.Cut(rest, "} ")

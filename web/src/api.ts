@@ -11,6 +11,24 @@ export interface HealthReport {
   telemetry: Telemetry
   queues: Queues
   supervisors: Supervisor[] | null
+  // jobs is one row per native pipeline, absent until one is configured.
+  jobs?: JobPipeline[] | null
+}
+
+// JobCount is one counter and the window it covers: "lifetime" counts survive a restart, "process"
+// counts start again with this process.
+export interface JobCount {
+  total: number
+  window: 'lifetime' | 'process' | string
+}
+
+export interface JobPipeline {
+  pipeline: string
+  handled: JobCount
+  failed: JobCount
+  discarded: JobCount
+  // Absent from a report written before the dead-letter counter existed.
+  dead_lettered?: JobCount
 }
 
 export interface LockState {

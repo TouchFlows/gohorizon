@@ -66,10 +66,11 @@ func SinceStart(total int) JobCount {
 // count that says work was dropped rather than retried, and Handled and Discarded are kept in
 // Redis because a restart before the next scrape would otherwise hide them (docs/adr/0015).
 type JobPipeline struct {
-	Pipeline  string   `json:"pipeline"`
-	Handled   JobCount `json:"handled"`
-	Failed    JobCount `json:"failed"`
-	Discarded JobCount `json:"discarded"`
+	Pipeline     string   `json:"pipeline"`
+	Handled      JobCount `json:"handled"`
+	Failed       JobCount `json:"failed"`
+	Discarded    JobCount `json:"discarded"`
+	DeadLettered JobCount `json:"dead_lettered"`
 }
 
 // Capabilities is what the application said about itself and whether this service can act on

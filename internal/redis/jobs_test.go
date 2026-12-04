@@ -39,8 +39,10 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		// The stream holds the group with it, so one key is the whole fixture.
-		_ = client.rdb.Del(cleanup, stream).Err()
+		// The stream holds the group with it; the handled count is a key of its own, and a leftover
+		// one is what every run of this test used to leave on the shared server.
+		handled, _ := keys.JobsHandled("provider-ingestion")
+		_ = client.rdb.Del(cleanup, stream, handled).Err()
 		_ = client.Close()
 	}()
 
@@ -398,4 +400,127 @@ func TestPersistenceRequiresAOFAndANonEvictingPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts is the store's half of the attempt limit: the
+// attempt count is read where the copy is made, so an entry with attempts left stays pending, the
+// one that has used them is copied with its payload and acknowledged in one script, and a repeat
+// finds nothing to move. A skipped test means no Redis is reachable.
+func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("deadletter"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	stream, err := keys.Jobs(pipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	dead, err := keys.JobsDead(pipeline)
+	if err != nil {
+		t.Fatalf("JobsDead: %v", err)
+	}
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, dead).Err()
+		_ = client.Close()
+	}()
+
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	if n, err := client.DeadLetteredJobs(ctx, pipeline); err != nil || n != 0 {
+		t.Fatalf("DeadLetteredJobs before any move = %d, %v; want 0 for a stream that does not exist", n, err)
+	}
+	const payload = `{"record_id":"7"}`
+	added, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": payload}}).Result()
+	if err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+
+	read, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", ">", 10, -1)
+	if err != nil || len(read) != 1 || read[0].ID != added {
+		t.Fatalf("ReadJobsGroup = %v, %v; want the one entry", read, err)
+	}
+
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "first attempt failed", payload)
+	if err != nil {
+		t.Fatalf("DeadLetterJob with an attempt left: %v", err)
+	}
+	if moved {
+		t.Fatal("an entry delivered once was dead-lettered under a limit of 2")
+	}
+	if got := pendingCount(t, client, stream, group); got != 1 {
+		t.Fatalf("pending after the first attempt = %d, want 1 (left for the next claim)", got)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	if _, err := client.ClaimJobsGroup(ctx, pipeline, group, "runner-b", time.Millisecond, 10); err != nil {
+		t.Fatalf("ClaimJobsGroup: %v", err)
+	}
+	moved, err = client.DeadLetterJob(ctx, pipeline, group, added, 2, "second attempt failed", payload)
+	if err != nil {
+		t.Fatalf("DeadLetterJob after the limit: %v", err)
+	}
+	if !moved {
+		t.Fatal("an entry delivered twice was not dead-lettered under a limit of 2")
+	}
+	if got := pendingCount(t, client, stream, group); got != 0 {
+		t.Errorf("pending after dead-lettering = %d, want 0", got)
+	}
+
+	if n, err := client.DeadLetteredJobs(ctx, pipeline); err != nil || n != 1 {
+		t.Errorf("DeadLetteredJobs after the move = %d, %v; want 1", n, err)
+	}
+
+	entries, err := client.rdb.XRange(ctx, dead, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("XRange dead stream: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dead-letter stream holds %d entries, want 1", len(entries))
+	}
+	fields := entries[0].Values
+	if fields["payload"] != payload || fields["source_id"] != added || fields["attempts"] != "2" || fields["reason"] != "second attempt failed" {
+		t.Errorf("dead-letter entry = %v, want the payload, the source id, attempts 2 and the reason", fields)
+	}
+
+	again, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "again", payload)
+	if err != nil {
+		t.Fatalf("DeadLetterJob on a dead-lettered entry: %v", err)
+	}
+	if again {
+		t.Error("a dead-lettered entry was copied twice")
+	}
+	if n, _ := client.rdb.XLen(ctx, dead).Result(); n != 1 {
+		t.Errorf("dead-letter stream holds %d entries after a repeat, want 1", n)
+	}
+
+	if _, err := client.DeadLetterJob(ctx, pipeline, group, added, 0, "no limit", payload); err == nil {
+		t.Error("DeadLetterJob accepted a zero limit; a zero limit means no dead-lettering and must not reach the store")
+	}
+}
+
+// pendingCount is how many entries the group still holds unacknowledged.
+func pendingCount(t *testing.T, client *Client, stream, group string) int64 {
+	t.Helper()
+	summary, err := client.rdb.XPending(context.Background(), stream, group).Result()
+	if err != nil {
+		t.Fatalf("XPending: %v", err)
+	}
+	return summary.Count
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/redis"
+	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 // publishThroughPHP publishes one job through the fixture's own JobPublisher, so the producer
@@ -144,7 +145,7 @@ func TestAPhPPublishRunsOnTheGoRunner(t *testing.T) {
 		Pipeline:      phpJobsPipeline,
 		Group:         group,
 		Consumer:      "php-e2e",
-		Handlers:      map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
+		Handlers:      map[string]jobsapi.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
 		Concurrency:   1,
 		Batch:         8,
 		Block:         time.Second,
@@ -300,7 +301,7 @@ func TestAPhPPublishLandsInTheApplicationTable(t *testing.T) {
 		Pipeline:      phpJobsPipeline,
 		Group:         group,
 		Consumer:      "php-mysql-e2e",
-		Handlers:      map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
+		Handlers:      map[string]jobsapi.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
 		Concurrency:   1,
 		Batch:         8,
 		Block:         time.Second,
@@ -494,7 +495,7 @@ func TestTheCrashAfterACommittedWriteLeavesOneRow(t *testing.T) {
 		Pipeline:      phpJobsPipeline,
 		Group:         group,
 		Consumer:      "recovered",
-		Handlers:      map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
+		Handlers:      map[string]jobsapi.Handler{provider.HandlerName: provider.FetchAndStore{Sink: sink}},
 		Concurrency:   1,
 		Batch:         8,
 		Block:         time.Second,
@@ -592,7 +593,7 @@ func TestJobRunnerCrashHelperProcess(t *testing.T) {
 		Pipeline:    phpJobsPipeline,
 		Group:       group,
 		Consumer:    "crashed",
-		Handlers:    map[string]jobs.Handler{provider.HandlerName: provider.FetchAndStore{Sink: crashAfterStore{sink}}},
+		Handlers:    map[string]jobsapi.Handler{provider.HandlerName: provider.FetchAndStore{Sink: crashAfterStore{sink}}},
 		Concurrency: 1,
 		Batch:       8,
 		Block:       time.Second,

@@ -23,10 +23,10 @@ import (
 	"github.com/gohorizon/gohorizon/internal/api"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/config"
-	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/supervisor"
 	"github.com/gohorizon/gohorizon/internal/version"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 func main() {

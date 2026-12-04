@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/redis"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 const (
@@ -43,19 +44,6 @@ const (
 	maxBackoff = 5 * time.Second
 )
 
-// Handler executes one envelope. Returning nil is the only thing that acknowledges a
-// delivery; returning an error leaves the entry pending for a later claim, and the handler's
-// own unique key is what makes the redelivery a no-op (docs/adr/0015 item 2).
-type Handler interface {
-	Handle(ctx context.Context, envelope Envelope) error
-}
-
-// HandlerFunc adapts a function to Handler.
-type HandlerFunc func(ctx context.Context, envelope Envelope) error
-
-// Handle implements Handler.
-func (f HandlerFunc) Handle(ctx context.Context, envelope Envelope) error { return f(ctx, envelope) }
-
 // Stream is the Redis surface a Runner needs: the delivery itself, and the count that says a
 // discarded delivery will never run. *redis.Client implements it; tests supply a fake, so the
 // runner's ordering is provable without a server.
@@ -75,6 +63,12 @@ type Stream interface {
 	// DiscardJobs acknowledges one entry it cannot route and counts it in the same step,
 	// returning the new total, which a restart does not reset.
 	DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error)
+	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream and
+	// acknowledges it, in one step, reporting whether it did (docs/adr/0016).
+	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error)
+	// DeadLetteredJobs is how many entries this pipeline has dead-lettered, from the stream that
+	// survives a restart; zero means it never has.
+	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -85,7 +79,7 @@ type Spec struct {
 	Group    string
 	Consumer string
 	// Handlers routes an envelope's handler name to its implementation.
-	Handlers map[string]Handler
+	Handlers map[string]jobs.Handler
 
 	Concurrency   int
 	Batch         int64
@@ -111,6 +105,10 @@ type Stats struct {
 	// could not fix them: a malformed envelope, another pipeline's job, or an unregistered
 	// handler. It is written by the same step that acknowledges, like Handled.
 	Discarded int
+	// DeadLettered counts the entries moved to the dead-letter stream after their attempts reached
+	// the envelope's max_attempts (docs/adr/0016). It starts from the stream's length, so like
+	// Handled and Discarded it is the pipeline's lifetime total, not this run's.
+	DeadLettered int
 }
 
 // Runner consumes one pipeline's stream and executes what it finds.
@@ -289,9 +287,15 @@ func (r *Runner) loadCounts(ctx context.Context) {
 	count, err = r.streams.DiscardedJobs(loadCtx, r.spec.Pipeline)
 	if err != nil {
 		r.warn("jobs runner could not read its discarded count", err)
+	} else {
+		r.count(func(s *Stats) { s.Discarded = count })
+	}
+	count, err = r.streams.DeadLetteredJobs(loadCtx, r.spec.Pipeline)
+	if err != nil {
+		r.warn("jobs runner could not read its dead-lettered count", err)
 		return
 	}
-	r.count(func(s *Stats) { s.Discarded = count })
+	r.count(func(s *Stats) { s.DeadLettered = count })
 }
 
 // ensureGroup creates the consumer group, retrying a Redis that is not answering. A pipeline
@@ -337,7 +341,7 @@ func (r *Runner) handle(message redis.StreamMessage) {
 		r.discard(message.ID, "entry has no payload field")
 		return
 	}
-	envelope, err := Decode([]byte(payload))
+	envelope, err := jobs.Decode([]byte(payload))
 	if err != nil {
 		r.discard(message.ID, err.Error())
 		return
@@ -361,6 +365,7 @@ func (r *Runner) handle(message redis.StreamMessage) {
 		// handler's unique key is what makes that safe (docs/adr/0015 item 2).
 		r.count(func(s *Stats) { s.Failed++ })
 		r.warn("job handler failed; the delivery stays pending", err)
+		r.deadLetterIfExhausted(message.ID, envelope, payload, err)
 		return
 	}
 
@@ -385,6 +390,30 @@ func (r *Runner) discard(id, reason string) {
 		return
 	}
 	r.count(func(s *Stats) { s.Discarded = count })
+}
+
+// deadLetterIfExhausted moves a failed delivery to the dead-letter stream once its attempts reach
+// the envelope's max_attempts. A limit of zero is no limit, and the entry keeps being redelivered
+// as it always was. The check and the move are one step in the store, so this runner can only
+// dead-letter an entry that has really been delivered that many times. A failed step leaves the
+// entry pending, and the next claim tries again.
+func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payload string, cause error) {
+	if envelope.Limits.MaxAttempts <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
+	defer cancel()
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, id, envelope.Limits.MaxAttempts, cause.Error(), payload)
+	if err != nil {
+		r.warn("jobs runner could not check the attempt limit; the delivery stays pending", err)
+		return
+	}
+	if !moved {
+		return
+	}
+	r.log.Warn("job dead-lettered after reaching its attempt limit",
+		"entry", id, "job_id", envelope.JobID, "max_attempts", envelope.Limits.MaxAttempts)
+	r.count(func(s *Stats) { s.DeadLettered++ })
 }
 
 // ack acknowledges the delivery and counts it in one step, even when the caller has stopped:

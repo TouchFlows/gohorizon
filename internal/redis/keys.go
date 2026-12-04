@@ -7,6 +7,7 @@
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:workers consumer group for it
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:discarded durable discard count (ADR 0015)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:handled   durable handled count (ADR 0015)
+//	gohorizon:{application}:{environment}:jobs:{pipeline}:dead      dead-letter stream for exhausted jobs (ADR 0016)
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
 //	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
@@ -117,4 +118,15 @@ func (k Keys) SupervisorControl(supervisorID string) (string, error) {
 		return "", fmt.Errorf("supervisor id %q must match %s", supervisorID, segmentRE)
 	}
 	return k.Coordinates() + "supervisor:" + supervisorID, nil
+}
+
+// JobsDead is the dead-letter stream of one pipeline (ADR 0016): an entry whose attempts reached
+// its max_attempts is copied here, with its payload, before it is acknowledged. The stream is
+// not trimmed, so its length is the total that was dead-lettered and needs no counter of its own.
+func (k Keys) JobsDead(pipeline string) (string, error) {
+	stream, err := k.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	return stream + ":dead", nil
 }
