@@ -151,7 +151,7 @@ Each check must be read by exit status, not by eye.
 | G5 | Nette option (§5): BSD-3-Clause. `go.yaml` option (§3): MIT. | Closed by product owner decision | Done |
 | G6 | Frontend bundle inspected (§4) | Closed 2026-12-04 for copyleft strings: no MPL, Mozilla or other licence text in `web/dist`. The bundle is minified with no licence banners and no source map, so the attribution for React and scheduler rests on the lock file. | Done |
 | G7 | Repository history reviewed (§2) | Closed 2026-12-04: one root commit (`ec2186a`), so no grafted or imported history. All refs: 276 commits by the author, 11 by Dependabot, no tags, one remote (`origin`). This covers the clone only, not any history on GitHub that is not fetched. | Done |
-| G8 | Trademark policy drafted (§6) | Open | Approved by product owner |
+| G8 | Trademark policy drafted (§6) | Draft prepared (`c2-trademark-policy.draft.md`); clearance search, adoption and counsel review open | Policy adopted by product owner after clearance and counsel review |
 | G9 | DCO sign-off added to `CONTRIBUTING.md` | Done in working tree; not committed | Merged |
 | G10 | `LICENSE`, `NOTICE`, `README.md`, `CONTRIBUTING.md`, `composer.json` changed | Done in working tree; not committed; `grep` for PolyForm in these files returns no hits | Reviewed commit |
 
