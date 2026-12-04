@@ -25,24 +25,51 @@ type Report struct {
 	Queues       Queues       `json:"queues"`
 	Capabilities Capabilities `json:"capabilities"`
 	Supervisors  []Supervisor `json:"supervisors"`
-	// Jobs are the native pipelines' delivery counters since this process started. They are
-	// body-only for the same reason telemetry is: work dropped by the job plane is a state to
-	// look at, not a failed health check, and /metrics is where a rule reads it
-	// (docs/adr/0015).
+	// Jobs are the native pipelines' delivery counters, each printed with the window it
+	// covers. They are body-only for the same reason telemetry is: work dropped by the job
+	// plane is a state to look at, not a failed health check, and /metrics is where a rule
+	// reads it (docs/adr/0015).
 	Jobs []JobPipeline `json:"jobs,omitempty"`
 }
 
-// JobPipeline is one pipeline's deliveries: Handled and Failed are since this process started,
-// while Discarded is read from the record that survives a restart. A discard is a delivery
-// acknowledged without being handled — a malformed envelope, another pipeline's job, or a handler
-// this build does not register — so it is the count that says work was dropped rather than
-// retried, and it is kept in Redis because a restart before the next scrape would otherwise
-// hide it (docs/adr/0015).
+// JobCount is one count of native deliveries and the window it covers. The two are printed
+// together because they no longer agree between counters: a reader who assumes they share a
+// window would take a lifetime total and a per-process total for a rate. A count that stops
+// moving after a restart is a lifetime one rather than a pipeline that stopped working.
+type JobCount struct {
+	Total  int    `json:"total"`
+	Window string `json:"window"`
+}
+
+// WindowLifetime is a count read from its record in Redis: it keeps its total across a
+// restart, so it is the pipeline's whole life rather than this process's.
+const WindowLifetime = "lifetime"
+
+// WindowProcess is a count kept in memory: it is since this process started, and a restart
+// begins it again at zero.
+const WindowProcess = "process"
+
+// Lifetime is a count read from the record that survives a restart.
+func Lifetime(total int) JobCount {
+	return JobCount{Total: total, Window: WindowLifetime}
+}
+
+// SinceStart is a count kept in memory since this process started.
+func SinceStart(total int) JobCount {
+	return JobCount{Total: total, Window: WindowProcess}
+}
+
+// JobPipeline is one pipeline's deliveries, each with its own window: Handled and Discarded
+// are lifetime totals read from the records that survive a restart, while Failed is since this
+// process started. A discard is a delivery acknowledged without being handled — a malformed
+// envelope, another pipeline's job, or a handler this build does not register — so it is the
+// count that says work was dropped rather than retried, and Handled and Discarded are kept in
+// Redis because a restart before the next scrape would otherwise hide them (docs/adr/0015).
 type JobPipeline struct {
-	Pipeline  string `json:"pipeline"`
-	Handled   int    `json:"handled"`
-	Failed    int    `json:"failed"`
-	Discarded int    `json:"discarded"`
+	Pipeline  string   `json:"pipeline"`
+	Handled   JobCount `json:"handled"`
+	Failed    JobCount `json:"failed"`
+	Discarded JobCount `json:"discarded"`
 }
 
 // Capabilities is what the application said about itself and whether this service can act on

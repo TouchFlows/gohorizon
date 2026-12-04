@@ -1514,16 +1514,16 @@ func (s *Service) Report() health.Report {
 }
 
 // jobPipelines turns the runners' counters into the report's per-pipeline rows, in the order the
-// configuration lists them.
+// configuration lists them, each with the window its counter covers.
 func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
 	pipelines := make([]health.JobPipeline, 0, len(runners))
 	for _, runner := range runners {
 		stats := runner.Stats()
 		pipelines = append(pipelines, health.JobPipeline{
 			Pipeline:  runner.Pipeline(),
-			Handled:   stats.Handled,
-			Failed:    stats.Failed,
-			Discarded: stats.Discarded,
+			Handled:   health.Lifetime(stats.Handled),
+			Failed:    health.SinceStart(stats.Failed),
+			Discarded: health.Lifetime(stats.Discarded),
 		})
 	}
 	return pipelines

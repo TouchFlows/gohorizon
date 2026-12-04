@@ -272,24 +272,25 @@ func exposition(report health.Report, now time.Time) string {
 	}
 
 	// One sample per configured pipeline, zero included: a rules file compares the count, and
-	// a pipeline that has not run is a zero rather than a missing series. Handled and failed
-	// are counters since start; discarded is read from its record in Redis, so a restart before
-	// the next scrape still moves it, and the rule compares the increase, not a raw value.
+	// a pipeline that has not run is a zero rather than a missing series. Handled and discarded
+	// are lifetime counters read from their records in Redis, so a restart before the next scrape
+	// still moves them; failed is since this process started, which the help line of each family
+	// says and the health report repeats per pipeline (docs/adr/0015).
 	pipelines := sortedPipelines(report.Jobs)
 	writeFamily(&b, metricJobsHandled, "counter",
-		"Native jobs a handler completed and this runner acknowledged, per pipeline.")
+		"Native jobs a handler completed and this runner acknowledged, per pipeline, since its record was created.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsHandled, pipeline.Handled, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsHandled, pipeline.Handled.Total, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsFailed, "counter",
-		"Native jobs whose handler failed and whose delivery stayed pending for a retry, per pipeline.")
+		"Native jobs whose handler failed and whose delivery stayed pending for a retry, per pipeline, since this process started.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsFailed, pipeline.Failed, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsFailed, pipeline.Failed.Total, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsDiscarded, "counter",
-		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline.")
+		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline, since the record was created.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsDiscarded, pipeline.Discarded, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsDiscarded, pipeline.Discarded.Total, "pipeline", pipeline.Pipeline)
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and

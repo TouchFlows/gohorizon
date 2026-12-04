@@ -27,7 +27,7 @@ func prometheusReport() health.Report {
 		},
 		Jobs: []health.JobPipeline{
 			{Pipeline: "reports"}, // configured second, written first here to prove the order
-			{Pipeline: "provider-ingestion", Handled: 9, Failed: 2, Discarded: 1},
+			{Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1)},
 		},
 		Supervisors: []health.Supervisor{{
 			ID:      "default",

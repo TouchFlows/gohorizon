@@ -74,7 +74,11 @@ one changes what the first increment is.
   losses, because a delivery followed by a restart before the next scrape would otherwise
   lose its count or, for a discard, never be the increase an alert reads. One script
   acknowledges and counts for both, so a crash between them loses neither and a retry
-  cannot count the same entry twice. The Laravel queue keys stay the application's, and
+  cannot count the same entry twice. `failed` stays this run's count, because a failed
+  attempt may still succeed on its redelivery, so the three counters no longer share a
+  window: `jobs[]` prints each one as `{total, window}` (`lifetime` or `process`) and the
+  help lines of `gohorizon_jobs_*_total` say which, so no reader takes a lifetime total
+  and a per-run total for a rate. The Laravel queue keys stay the application's, and
   safety rule 1 in the README is unchanged.
 - Increment 1a needs no new dependency: the envelope, the stream key, the runner and the
   handler interface are proved with a fixture stream and a fixture handler. Increment 1b adds

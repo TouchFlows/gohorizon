@@ -25,13 +25,15 @@ for the process itself (exported as `gohorizon_process_start_time_seconds`, whos
 restarts), from the workers screen, and from the service log, which names the lock loss, the exit
 that crashed a worker and its next start.
 
-The job pipeline entries are answered from `jobs[]` in `GET /api/v1/health` — each configured
-pipeline's `handled` and `discarded` counts from the records that survive a restart
-(`jobs:{pipeline}:handled`, `jobs:{pipeline}:discarded`), and its `failed` count since this
-process started — and from the
-`discarding a job this runner cannot route` line in the service log, which names the entry and why a
-redelivery cannot fix it. `/metrics` exports the same three counts as
-`gohorizon_jobs_*_total` labelled by `pipeline`.
+The job pipeline entries are answered from `jobs[]` in `GET /api/v1/health`: each configured
+pipeline's `handled` and `discarded` counts read their `total` from the records that survive a
+restart (`jobs:{pipeline}:handled`, `jobs:{pipeline}:discarded`), while its `failed` count is
+since this process started. Every count carries the `window` it covers — `lifetime` for the two
+records, `process` for `failed` — so the three are not a rate side by side and a count that stops
+moving after a restart is a lifetime one rather than a paused pipeline. The
+`discarding a job this runner cannot route` line in the service log names the entry and why a
+redelivery cannot fix it. `/metrics` exports the same three counts as `gohorizon_jobs_*_total`
+labelled by `pipeline`, and each family's help line names its window.
 
 The sections below are the alerts, in the order they can fire, apart from three procedures that sit
 beside the states which send an operator to them: `Pressed Re-read and the descriptor is still

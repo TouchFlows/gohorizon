@@ -2509,7 +2509,15 @@ func TestJobPipelineCountersReachTheReport(t *testing.T) {
 	cancel()
 	wg.Wait()
 
-	want := health.JobPipeline{Pipeline: "provider-ingestion", Handled: 1, Failed: 1, Discarded: 1}
+	// The windows are the other half of the report: handled and discarded are live totals that
+	// survive a restart, failed is this run's, and the payload says so rather than leaving a reader
+	// to guess it.
+	want := health.JobPipeline{
+		Pipeline:  "provider-ingestion",
+		Handled:   health.Lifetime(1),
+		Failed:    health.SinceStart(1),
+		Discarded: health.Lifetime(1),
+	}
 	if got := jobPipelines(runners); len(got) != 1 || got[0] != want {
 		t.Errorf("jobs = %+v, want %+v", got, want)
 	}
