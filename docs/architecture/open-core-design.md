@@ -81,6 +81,13 @@ Reasons: it leaves the execution plane unchanged (§8), it needs no exported Go 
 it isolates failures, and it fits multi-instance fleet management, which is the commercial target
 (handoff §6).
 
+**Positioning.** GoHorizon Community is a language-neutral execution platform. GoHorizon Enterprise is the
+control centre for an organisation that runs that platform across applications, environments and
+infrastructure. Enterprise is not a special edition of the worker engine. A customer adopts Community without
+commercial terms, and pays for the operational capabilities that matter as the deployment grows. Because the
+core is not tied to one framework, GoHorizon does not need to replace each framework's own worker to be useful.
+This is the reason Option A was chosen over an embeddable Enterprise build (reviewer feedback, 2026-12-04).
+
 Option B is reconsidered only when a concrete commercial feature needs in-process execution (§7).
 
 ### 2.3 Where commercial code lives
