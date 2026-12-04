@@ -36,18 +36,22 @@ redelivery cannot fix it. `/metrics` exports the same four counts as `gohorizon_
 labelled by `pipeline`, and each family's help line names its window.
 
 The job counters are also the one entry with a check to run after a publish, because the report
-and the exposition render the same four numbers in two places and a build can ship one without
+and the exposition render the same numbers in two places and a build can ship one without
 the other: read `jobs[]` in `GET /api/v1/health` and the `gohorizon_jobs_*_total` samples in
-`/metrics` on the running instance, then compare them pipeline by pipeline. A pass is a report
+`/metrics`, and the backlog and read-status samples, on the running instance, then compare them pipeline by pipeline. A pass is a report
 entry for every configured pipeline, each count carrying both `total` and `window` (`lifetime` for
-`handled`, `discarded` and `dead_lettered`, `process` for `failed`); a sample for that pipeline in all four
-families, a zero included; the report's `total` equal to the sample for the same pipeline; and
+`handled`, `discarded` and `dead_lettered`, `process` for `failed`, `current` for `dead_letter_backlog`); a
+sample for that pipeline in all four counter families, a zero included; a `gohorizon_jobs_dead_letter_backlog_read_ok`
+sample of 1, because a 0 is a read that failed and not an empty stream, so check Redis before rolling back; the
+`gohorizon_jobs_dead_letter_backlog` sample when the report carries `dead_letter_backlog`, and none when it does
+not; the report's `total` equal to the sample for the same pipeline, the backlog included; and
 help lines that name their window, because a line still saying `since start` for `handled` is the
 old binary showing through, as is a count with no `window`. A report with no `jobs` at all is a
 deployment with no pipelines configured rather than a failed check, which is why the comparison
 needs one. After a restart, `handled`, `discarded` and `dead_lettered` keep their totals while `failed`
 returns to zero: a count that vanishes with the restart was kept in memory, and one that resets with it is
-the window to report as wrong.
+the window to report as wrong. The backlog is read again on every report, so it follows the stream and not the
+restart: it can fall after an operator trims the stream, and that is not a reset.
 
 The sections below are the alerts, in the order they can fire, apart from three procedures that sit
 beside the states which send an operator to them: `Pressed Re-read and the descriptor is still
