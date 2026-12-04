@@ -216,6 +216,99 @@ Required before any phase after 0 is called done. None of it is run for this doc
 - Before/after package structure, as a diff of `go list ./...`.
 - A list of public-API and persisted-data changes, with the approval each one needed.
 
+## 10. Language-neutral job contract (proposed; reconciled 2026-12-04)
+
+This section responds to the review that asked for the cross-language contract to be a first-class
+concern. It describes what the code does today, what is undefined, and what needs a decision. It
+changes no code and no public wire format.
+
+### 10.1 What exists
+
+| Element | State | Evidence |
+|---|---|---|
+| Envelope, protocol v1 | Implemented, public | `pkg/jobs/envelope.go`; `Version = 1` |
+| Producer, PHP/Laravel | Implemented | `packages/laravel/src/Jobs/JobPublisher.php`, `ProtocolVersion = 1`; integration test `tests/integration/jobs_test.go` |
+| Consumer and handler, Go | Implemented; one native handler (provider sink) | `internal/jobs/runner.go`, `internal/jobs/provider/mysql.go` |
+| Producer, Node.js or Go | Not implemented. No SDK | — |
+| Wire-contract document for other languages | Not written. The Go type and the PHP publisher are the only specification | — |
+
+The envelope fields are `protocol_version`, `job_id`, `application`, `pipeline`, `handler`,
+`idempotency_key`, `payload` (raw JSON, at most 1 MiB), `limits` (`timeout_seconds`, `max_attempts`)
+and an optional `trace_id`. A reader refuses any `protocol_version` other than 1.
+
+### 10.2 Delivery semantics (as implemented)
+
+- **At-least-once.** A delivery is acknowledged only after the handler's write returns. A crash
+  before the acknowledgement causes redelivery to the same handler.
+- **Idempotency is the application's responsibility.** The one sink relies on the application's own
+  unique key (`INSERT … ON DUPLICATE KEY UPDATE`). GoHorizon keeps no ledger of effects (ADR 0015,
+  item 2). A handler that is not idempotent can run twice.
+- **Retry is bounded.** After a handler failure the runner checks the delivery count. Once it reaches
+  `limits.max_attempts` (0 means no limit), the entry is copied with its payload to a dead-letter
+  stream and acknowledged (ADR 0016).
+- **Unroutable entries are not retried.** An entry for an unknown application, or for a handler no
+  one registered, is acknowledged and counted, because a redelivery cannot fix it (ADR 0015).
+- **Abandoned work is reclaimed** after `DefaultClaimIdle`.
+
+### 10.3 Gaps the cross-language design must close
+
+1. **Authentication of producers.** A producer writes to a Redis stream with the same Redis
+   credentials the operator configures for the service. There is no per-application or per-producer
+   ACL. Any client with those credentials can publish to any application's pipeline. Application
+   namespacing is by key prefix only (`gohorizon:{application}:{environment}:…`), which is an organisation of keys,
+   not an isolation boundary.
+2. **Tenant isolation between independent applications.** Follows from (1). Needs a decision on
+   whether isolation is by Redis ACL per application, by a separate producer API, or accepted as a
+   trusted-network assumption for Community.
+3. **A written wire contract.** Field types, size and key limits, error handling on a rejected
+   envelope, and the Redis stream and group names a producer must use. Currently this exists only
+   in code and in the PHP publisher.
+4. **Compatibility policy.** `protocol_version` is an integer that the reader accepts only if equal to
+   its own. This is safe but not a compatibility story. A v2 requires a Go release first. The policy
+   for additive fields, deprecation and the minimum supported reader version is not written.
+5. **Acknowledgement and failure from a non-PHP producer.** A Node.js or Go producer has no
+   reference publisher. Its behaviour on Redis failure, on a duplicate `job_id`, and on oversize
+   payloads is undefined.
+6. **Result reporting.** There is no way for a producer to learn the outcome of a job except by
+   inspecting history. Whether results should be returned, polled or not exposed is undecided.
+
+### 10.4 Proposed sequence (each step waits for approval)
+
+| Step | Work | Public change? | Needs |
+|---|---|---|---|
+| A | Write `docs/architecture/job-wire-contract.md`: the v1 contract as implemented, with the semantics in §10.2 and the gaps in §10.3 marked | Documentation only | Review |
+| B | Decide producer authentication (item 1) and compatibility policy (item 4) | Decision only | Product owner |
+| C | Add a conformance test suite that any producer can run against a running service, using the PHP publisher as the first client | Test only | Approval of the suite's location |
+| D | Node.js producer, against the contract in step A | New SDK | A concrete Node.js consumer |
+
+No step changes the execution architecture. Step C is what would show whether a second language can
+produce work correctly.
+
+### 10.5 Commercial management services
+
+A commercial management service consumes only public interfaces: `pkg/jobs`, the wire contract (step
+A) and the documented HTTP API. It does not import `internal/`. It may read health, history and
+metrics from the Community service, and it may not write to a pipeline's stream except through a
+documented producer path. The Community core never imports the commercial service, and the dependency
+guard in §5 applies when the first commercial module exists.
+
+### 10.6 Execution plane and management plane
+
+- **Execution plane (Community):** job submission, queues, workers, retry, dead-lettering, recovery,
+  the local dashboard, the health and metrics endpoints.
+- **Management plane (commercial, when built):** fleet inventory across independent installations,
+  central identity and organisation permissions, cross-environment analytics, governance reporting.
+
+Local authentication and the three existing roles stay in Community (ADRs 0009 and 0010). Basic
+single-instance metrics stay in Community. Cross-environment analytics do not.
+
+### 10.7 Questions for the product owner
+
+1. Is the producer ACL in §10.3 (item 1) required for Community, or is a trusted-network assumption
+   acceptable for the first release?
+2. Is protocol v1 the public contract that external producers may rely on from now on?
+3. Should results be exposed to producers, and if so by which mechanism?
+
 ## 9. Not decided here
 
 - Whether the commercial model in §6.1 is approved.
