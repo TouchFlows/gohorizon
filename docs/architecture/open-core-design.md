@@ -142,7 +142,8 @@ Each new public interface needs a real consumer first (handoff §3C).
 
 The management service needs to read health, metrics, capabilities, workers and failed jobs, and to
 issue the existing operator actions: failed-job retry and delete, worker restart and capability refresh.
-Today `/api/v1` serves the embedded dashboard and is not declared a public contract. Three decisions
+Today `/api/v1` serves the operator API that the embedded dashboard uses (`internal/api/router.go`), and it is
+not declared a public contract. Three decisions
 come first:
 
 1. **Public contract.** Declare the read and operator endpoints a public, versioned contract, with a
@@ -367,15 +368,16 @@ is not a compatibility story. Proposed policy, not implemented:
 
 ### 10.7 Dead-letter transfer: idempotency and crash recovery
 
-- **Atomicity (as implemented).** Dead-lettering is one Redis script that copies the entry, with its
-  payload, to the dead-letter stream and acknowledges the original (`internal/redis/jobs.go`,
-  `DeadLetterJob`). A crash cannot leave the work both pending and copied, or copied and uncounted. The
-  count is updated in the same script as the acknowledgement (`countScript`).
+- **Atomicity (as implemented).** Dead-lettering is one Redis script, `deadLetterScript` in
+  `internal/redis/jobs.go`, called by `DeadLetterJob`. In one step it checks the entry is still pending and
+  has reached `max_attempts`, copies it with its payload to the dead-letter stream, increments the durable
+  count, and acknowledges the original. A crash cannot leave the work both pending and copied, or copied and
+  uncounted.
 - **Failure of the script.** If the script fails it acknowledges nothing, so the entry stays pending and the
   transfer is attempted again on redelivery.
-- **Lost reply.** If the script succeeds but its reply is lost, the retry finds the entry already acknowledged.
-  **To verify:** that this produces one dead-letter copy. `DeadLetter` tests exist in `internal/redis/jobs_test.go`
-  and `internal/jobs/runner_test.go`; the lost-reply case is not confirmed in either.
+- **Lost reply.** If the script succeeds but its reply is lost, the retry finds the entry no longer pending and
+  the script returns 0, so nothing is copied twice. **To verify:** a named test for this case. The existing
+  `DeadLetter` tests in `internal/redis/jobs_test.go` and `internal/jobs/runner_test.go` do not yet name it.
 - **Operator actions on native dead letters** (list, retry, delete) are not verified in this revision. The
   Laravel failed-jobs path is separate.
 - Changing this behaviour would change persisted data and is out of scope.
