@@ -32,21 +32,21 @@ since this process started. Every count carries the `window` it covers — `life
 records, `process` for `failed` — so the three are not a rate side by side and a count that stops
 moving after a restart is a lifetime one rather than a paused pipeline. The
 `discarding a job this runner cannot route` line in the service log names the entry and why a
-redelivery cannot fix it. `/metrics` exports the same three counts as `gohorizon_jobs_*_total`
+redelivery cannot fix it. `/metrics` exports the same four counts as `gohorizon_jobs_*_total`
 labelled by `pipeline`, and each family's help line names its window.
 
 The job counters are also the one entry with a check to run after a publish, because the report
-and the exposition render the same three numbers in two places and a build can ship one without
+and the exposition render the same four numbers in two places and a build can ship one without
 the other: read `jobs[]` in `GET /api/v1/health` and the `gohorizon_jobs_*_total` samples in
 `/metrics` on the running instance, then compare them pipeline by pipeline. A pass is a report
 entry for every configured pipeline, each count carrying both `total` and `window` (`lifetime` for
-`handled` and `discarded`, `process` for `failed`); a sample for that pipeline in all three
+`handled`, `discarded` and `dead_lettered`, `process` for `failed`); a sample for that pipeline in all four
 families, a zero included; the report's `total` equal to the sample for the same pipeline; and
 help lines that name their window, because a line still saying `since start` for `handled` is the
 old binary showing through, as is a count with no `window`. A report with no `jobs` at all is a
 deployment with no pipelines configured rather than a failed check, which is why the comparison
-needs one. After a restart, `handled` and `discarded` keep their totals while `failed` returns to
-zero: a count that vanishes with the restart was kept in memory, and one that resets with it is
+needs one. After a restart, `handled`, `discarded` and `dead_lettered` keep their totals while `failed`
+returns to zero: a count that vanishes with the restart was kept in memory, and one that resets with it is
 the window to report as wrong.
 
 The sections below are the alerts, in the order they can fire, apart from three procedures that sit
@@ -136,6 +136,26 @@ state, not something that pages.
 **Means:** the job plane acknowledged at least one native delivery without handling it, so that job will not run and a redelivery will not fix it — `gohorizon_jobs_discarded_total` rose within the last fifteen minutes for at least one pipeline. A delivery is discarded only when a retry cannot change it: an entry with no `payload` field, an entry that does not decode or names another protocol version, an envelope for another application or pipeline, or a handler this build does not register. The log line `discarding a job this runner cannot route` names the entry id and the reason. Nothing was written for it: the row the job would have produced does not exist. The acknowledgement and the count are one step, so an entry whose step failed stays pending, is logged again when it is retried, and is counted once.
 
 **Do:** read the reason in that log line. `no handler is registered` is a configuration the deployment does not match — the pipeline lists a handler this binary does not implement, so deploy the build that registers it or correct `applications[].pipelines[].handlers` and restart; the discarded jobs are not replayed. `envelope belongs to` another application or pipeline means a producer is publishing to the wrong stream, usually a stale `GOHORIZON_APPLICATION` or pipeline name in the publisher; fix the publisher, and stop it publishing before restarting, since the entries already published are gone. A decode or `protocol_version` failure means the producer and this service disagree on the envelope: upgrade the package and the service together, as a mixed pair keeps discarding. A missing `payload` field is the producer's own bug, not a Redis one. The count is kept in Redis and does not fall, and it survives a restart, so an instance that restarts before the next scrape still fires; it clears by itself once fifteen minutes pass without another discard. If it keeps firing, the producer is still publishing what this service cannot route.
+
+## GoHorizonJobsDeadLettered
+
+**Means:** a native job used every attempt its producer allowed (`max_attempts`) and was copied to the
+dead-letter stream, so the service will not run it again. `gohorizon_jobs_dead_lettered_total` rose within
+the last fifteen minutes for at least one pipeline. Unlike a discard, the job was routed correctly: its
+handler returned an error on every attempt. Nothing has been written for it, but its payload is kept on
+the stream, so the work can still be recovered (docs/adr/0016).
+
+**Do:** read the stream first. It is `gohorizon:{application}:{environment}:jobs:{pipeline}:dead`, and
+each entry carries `source_id` (the entry id it had on the jobs stream), `attempts`, `reason` (the handler's
+last error, cut to 1024 bytes) and `payload` (the job's envelope as JSON, which can hold customer data, so
+read it only as far as the decision needs). `XRANGE <key> - + COUNT 20` lists the newest ones. Find out
+why the handler failed before anything else, because a requeued job that meets the same failure is
+dead-lettered again after the same number of attempts. There is no replay or purge tool yet. A job is
+requeued by hand, with `XADD <jobs key> * payload <envelope JSON>`, and only once a person has decided
+to; its attempts start again at zero, and the handler's unique key makes a repeat of work it already
+committed a no-op. The dead-letter stream is not trimmed, so the total keeps its value after the alert
+clears. Clearing the alert does not remove the entries. Do not trim or delete the stream to clear it: the
+total falls, Prometheus reads the fall as a counter reset, and the next scrape can page on its own.
 
 ## Redis cannot keep a published job
 

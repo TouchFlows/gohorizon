@@ -560,3 +560,30 @@ tests:
               summary: "The job plane discarded work it could not route (a malformed envelope, another pipeline's job, or an unregistered handler), so those jobs were acknowledged without running."
               runbook: "docs/runbook.md#gohorizonjobsdiscarding"
 
+  # A dead-letter total that stays where it is, however high it sits, is no new job waiting: the
+  # total is lifetime, so a restart that reads it back is silent.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_dead_lettered_total{pipeline="provider-ingestion"}'
+        values: "4x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonJobsDeadLettered
+        exp_alerts: []
+
+  # One job moved to the dead-letter stream inside the window is a job waiting for a person: the
+  # step past the counter pages, whatever the plane's total was before it.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_jobs_dead_lettered_total{pipeline="provider-ingestion"}'
+        values: "4x3 5x27"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GoHorizonJobsDeadLettered
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              pipeline: provider-ingestion
+            exp_annotations:
+              summary: "A native job used every attempt its producer allowed and was moved to the dead-letter stream, so it will not run again until someone acts on it."
+              runbook: "docs/runbook.md#gohorizonjobsdeadlettered"

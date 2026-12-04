@@ -4,8 +4,9 @@
 rehearsal record is committed with it).
 
 This file is the working plan: what the repository does today, what the current thread is, what was
-measured rather than assumed, and what is left. The strategic handoff it follows is
-`docs/GoHorizon-Universal-Implementation-Handoff.md`; the decisions are the ADRs under `docs/adr/`.
+measured rather than assumed, and what is left. The reference for structure and organisation is the open-core handoff,
+`docs/HANDOFF-OPEN-CORE-ARCHITECTURE.md`, with its assessment and design under
+`docs/architecture/open-core-*.md`; the decisions are the ADRs under `docs/adr/`.
 
 ## Where the work stands
 

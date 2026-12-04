@@ -23,6 +23,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/internal/telemetry"
 	"github.com/gohorizon/gohorizon/internal/version"
+	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 const (
@@ -238,13 +239,13 @@ type Option func(*options)
 // options is everything a caller can supply at construction. None of it outlives New: the
 // handler map is read once, when the runners are built, so it is not service state.
 type options struct {
-	handlers map[string]jobs.Handler
+	handlers map[string]jobsapi.Handler
 }
 
 // WithHandlers registers the job handlers this build implements, by the name a pipeline
 // configures. A pipeline naming a handler absent here refuses startup rather than reading work
 // it cannot execute (docs/adr/0015).
-func WithHandlers(handlers map[string]jobs.Handler) Option {
+func WithHandlers(handlers map[string]jobsapi.Handler) Option {
 	return func(o *options) { o.handlers = handlers }
 }
 
@@ -445,10 +446,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 // buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
 // handler this build does not implement. The group name is derived from the key layout rather
 // than configured, so the producer and the consumer cannot disagree about the address.
-func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]jobs.Handler, streams jobs.Stream, consumer string, log *slog.Logger) ([]*jobs.Runner, error) {
+func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]jobsapi.Handler, streams jobs.Stream, consumer string, log *slog.Logger) ([]*jobs.Runner, error) {
 	runners := make([]*jobs.Runner, 0, len(app.Pipelines))
 	for _, pipeline := range app.Pipelines {
-		routed := make(map[string]jobs.Handler, len(pipeline.Handlers))
+		routed := make(map[string]jobsapi.Handler, len(pipeline.Handlers))
 		for _, name := range pipeline.Handlers {
 			handler, ok := handlers[name]
 			if !ok {
@@ -1520,10 +1521,11 @@ func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
 	for _, runner := range runners {
 		stats := runner.Stats()
 		pipelines = append(pipelines, health.JobPipeline{
-			Pipeline:  runner.Pipeline(),
-			Handled:   health.Lifetime(stats.Handled),
-			Failed:    health.SinceStart(stats.Failed),
-			Discarded: health.Lifetime(stats.Discarded),
+			Pipeline:     runner.Pipeline(),
+			Handled:      health.Lifetime(stats.Handled),
+			Failed:       health.SinceStart(stats.Failed),
+			Discarded:    health.Lifetime(stats.Discarded),
+			DeadLettered: health.Lifetime(stats.DeadLettered),
 		})
 	}
 	return pipelines

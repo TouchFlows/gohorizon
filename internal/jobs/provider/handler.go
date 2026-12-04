@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/config"
-	"github.com/gohorizon/gohorizon/internal/jobs"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 // HandlerName is the name a pipeline configures to route here.

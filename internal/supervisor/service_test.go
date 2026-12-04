@@ -22,12 +22,12 @@ import (
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/health"
-	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/internal/telemetry"
+	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 	goredis "github.com/redis/go-redis/v9"
 )
 
@@ -2376,6 +2376,17 @@ func (f *fixtureJobsStream) DiscardJobs(_ context.Context, pipeline, _, id strin
 	return f.discarded[pipeline], nil
 }
 
+// DeadLetteredJobs answers that no entry has been dead-lettered.
+func (f *fixtureJobsStream) DeadLetteredJobs(context.Context, string) (int, error) {
+	return 0, nil
+}
+
+// DeadLetterJob answers that no entry has used its attempts: the fixture's jobs are delivered
+// once, so a supervisor test never reaches the dead-letter path through this fake.
+func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string) (bool, error) {
+	return false, nil
+}
+
 func (f *fixtureJobsStream) acked() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2385,8 +2396,8 @@ func (f *fixtureJobsStream) acked() []string {
 // jobEnvelope is one published job for a configured pipeline.
 func jobEnvelope(t *testing.T, app config.Application, pipeline, handler string) redis.StreamMessage {
 	t.Helper()
-	body, err := json.Marshal(jobs.Envelope{
-		ProtocolVersion: jobs.Version,
+	body, err := json.Marshal(jobsapi.Envelope{
+		ProtocolVersion: jobsapi.Version,
 		JobID:           "01J00000000000000000000aa",
 		Application:     app.ID,
 		Pipeline:        pipeline,
@@ -2419,8 +2430,8 @@ func TestServicePipelinesRunBesideTheManagers(t *testing.T) {
 	}
 
 	var handled atomic.Int32
-	handlers := map[string]jobs.Handler{
-		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error {
 			handled.Add(1)
 			return nil
 		}),
@@ -2478,9 +2489,9 @@ func TestJobPipelineCountersReachTheReport(t *testing.T) {
 		t.Fatalf("NewKeys: %v", err)
 	}
 
-	handlers := map[string]jobs.Handler{
-		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
-		"provider.fails": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
+	handlers := map[string]jobsapi.Handler{
+		"provider.fetch-and-store": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
+		"provider.fails": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error {
 			return errors.New("the handler failed")
 		}),
 	}
@@ -2512,11 +2523,14 @@ func TestJobPipelineCountersReachTheReport(t *testing.T) {
 	// The windows are the other half of the report: handled and discarded are live totals that
 	// survive a restart, failed is this run's, and the payload says so rather than leaving a reader
 	// to guess it.
+	// The fixture never exhausts an entry, so its dead-letter count is a lifetime zero: the counter
+	// is reported, and it reads zero rather than being left out of the row.
 	want := health.JobPipeline{
-		Pipeline:  "provider-ingestion",
-		Handled:   health.Lifetime(1),
-		Failed:    health.SinceStart(1),
-		Discarded: health.Lifetime(1),
+		Pipeline:     "provider-ingestion",
+		Handled:      health.Lifetime(1),
+		Failed:       health.SinceStart(1),
+		Discarded:    health.Lifetime(1),
+		DeadLettered: health.Lifetime(0),
 	}
 	if got := jobPipelines(runners); len(got) != 1 || got[0] != want {
 		t.Errorf("jobs = %+v, want %+v", got, want)
@@ -2605,8 +2619,8 @@ func TestNewAppliesTheAOFGuardToConfiguredPipelines(t *testing.T) {
 		Name:     "provider-ingestion",
 		Handlers: []string{"fixture.handler"},
 	}}
-	handlers := WithHandlers(map[string]jobs.Handler{
-		"fixture.handler": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
+	handlers := WithHandlers(map[string]jobsapi.Handler{
+		"fixture.handler": jobsapi.HandlerFunc(func(context.Context, jobsapi.Envelope) error { return nil }),
 	})
 
 	service, err := New(ctx, cfg, logger, handlers)
@@ -2705,8 +2719,8 @@ func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
 
 	// Published before the runner starts, so the group is created at 0 and reads it: the same
 	// ordering a producer that got ahead of the service creates.
-	body, err := json.Marshal(jobs.Envelope{
-		ProtocolVersion: jobs.Version,
+	body, err := json.Marshal(jobsapi.Envelope{
+		ProtocolVersion: jobsapi.Version,
 		JobID:           "01J00000000000000000000e2",
 		Application:     app.ID,
 		Pipeline:        "provider-ingestion",
@@ -2725,7 +2739,7 @@ func TestConfiguredPipelineRunsItsHandlerEndToEnd(t *testing.T) {
 	}
 
 	sink := &recordingSink{}
-	runners, err := buildRunners(&app, keys, map[string]jobs.Handler{
+	runners, err := buildRunners(&app, keys, map[string]jobsapi.Handler{
 		provider.HandlerName: provider.FetchAndStore{Sink: sink},
 	}, client, "e2e-jobs", logger)
 	if err != nil {

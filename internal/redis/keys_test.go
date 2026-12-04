@@ -67,7 +67,14 @@ func TestJobsKeysMatchDocumentedLayout(t *testing.T) {
 	if got, want := handled, "gohorizon:production:production:jobs:provider-ingestion:handled"; got != want {
 		t.Errorf("JobsHandled() = %q, want %q", got, want)
 	}
-	for _, key := range []string{jobs, group, discarded, handled} {
+	dead, err := k.JobsDead("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsDead: %v", err)
+	}
+	if got, want := dead, "gohorizon:production:production:jobs:provider-ingestion:dead"; got != want {
+		t.Errorf("JobsDead() = %q, want %q", got, want)
+	}
+	for _, key := range []string{jobs, group, discarded, handled, dead} {
 		if len(key) <= len(k.Scope()) || key[:len(k.Scope())] != k.Scope() {
 			t.Errorf("key %q escapes scope %q", key, k.Scope())
 		}

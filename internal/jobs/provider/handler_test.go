@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/config"
-	"github.com/gohorizon/gohorizon/internal/jobs"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 // memorySink is the Sink the handler is proved against: no server, and it records exactly what

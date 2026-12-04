@@ -261,3 +261,68 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 	}
 	return streamMessages(messages), nil
 }
+
+// maxDeadLetterReasonBytes bounds the reason a dead-lettered entry carries. The reason is a
+// handler's error text, which a handler does not bound, and a dead-letter entry should stay the
+// size of the job it records.
+const maxDeadLetterReasonBytes = 1024
+
+// deadLetterScript copies an entry to the dead-letter stream and acknowledges it, only when the
+// entry is still pending for this group and has been delivered at least max_attempts times. The
+// delivery count is read inside the script, so the decision and the copy see the same state: a
+// crash cannot leave the job acknowledged but not copied, and a retry cannot copy it twice.
+// An entry that is not pending was already acknowledged, and nothing is copied.
+var deadLetterScript = goredis.NewScript(`
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 then
+	return 0
+end
+local attempts = tonumber(pending[1][4])
+if attempts < tonumber(ARGV[3]) then
+	return 0
+end
+redis.call('XADD', KEYS[2], '*', 'payload', ARGV[5], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4])
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`)
+
+// DeadLetterJob moves one entry to the dead-letter stream and acknowledges it, once it has been
+// delivered maxAttempts times (docs/adr/0016). It reports whether the entry was dead-lettered: false
+// means the entry has attempts left, or is no longer pending, and it stays where it was. maxAttempts
+// must be positive; zero means no limit, and the caller must not ask for one.
+func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error) {
+	if maxAttempts <= 0 {
+		return false, fmt.Errorf("dead-lettering needs a positive attempt limit, got %d", maxAttempts)
+	}
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return false, err
+	}
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return false, err
+	}
+	if len(reason) > maxDeadLetterReasonBytes {
+		reason = reason[:maxDeadLetterReasonBytes]
+	}
+	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead}, group, id, maxAttempts, reason, payload).Int()
+	if err != nil {
+		return false, fmt.Errorf("dead-letter job %s from %s: %w", id, stream, err)
+	}
+	return moved == 1, nil
+}
+
+// DeadLetteredJobs reads how many entries one pipeline has dead-lettered. The dead-letter stream is
+// never trimmed, so its length is the lifetime total and survives a restart with it; a missing
+// stream is zero, the state before the first dead-lettered job.
+func (c *Client) DeadLetteredJobs(ctx context.Context, pipeline string) (int, error) {
+	key, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	count, err := c.rdb.XLen(ctx, key).Result()
+	if err != nil {
+		return 0, fmt.Errorf("read dead-lettered jobs on %s: %w", key, err)
+	}
+	return int(count), nil
+}

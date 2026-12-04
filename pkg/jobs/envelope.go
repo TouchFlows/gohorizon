@@ -1,5 +1,6 @@
-// Package jobs carries the language-neutral job contract of the execution plane and the
-// runner that executes it (docs/adr/0015).
+// Package jobs is the public job contract of the execution plane: the envelope a producer in any
+// language publishes, and the Handler interface an application or a licensed module implements to
+// run one. The runner that consumes it is internal (internal/jobs; docs/adr/0015).
 //
 // The contract is deliberately not Laravel's: a Go consumer never deserializes the
 // application's serialized job, and a producer in any language can publish the same envelope
@@ -34,9 +35,10 @@ const MaxIdempotencyKeyLength = 200
 type Limits struct {
 	// TimeoutSeconds bounds one attempt. Zero takes DefaultTimeoutSeconds.
 	TimeoutSeconds int `json:"timeout_seconds"`
-	// MaxAttempts is how many deliveries the producer considers useful (handoff §4). This
-	// service carries it and does not act on it yet: refusing a delivery on it is the retry
-	// policy, which arrives with the dead-lettering it needs.
+	// MaxAttempts is how many deliveries the producer considers useful. Once a delivery has
+	// failed that many times, the runner moves the entry to the dead-letter stream instead of
+	// redelivering it (docs/adr/0016). Zero is no limit: the entry is redelivered until it
+	// succeeds, which is what an envelope that asks for nothing has always meant.
 	MaxAttempts int `json:"max_attempts"`
 }
 

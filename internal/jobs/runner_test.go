@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +28,20 @@ type fakeStream struct {
 	handled    int
 	discarded  int
 	discardErr error
+	// exhausted is what the store answers when an entry has used its attempts; deadLetterErr is a
+	// store that cannot run the step. deadLetters records every call the runner made.
+	exhausted     bool
+	deadLetterErr error
+	deadLetters   []deadLetterCall
+	// lettered is the dead-letter stream's length: what a restart reads back, and what a move adds to.
+	// letteredErr is a store that cannot read it.
+	lettered    int
+	letteredErr error
+}
+
+type deadLetterCall struct {
+	id, reason, payload string
+	maxAttempts         int
 }
 
 func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
@@ -98,13 +114,41 @@ func (f *fakeStream) DiscardJobs(_ context.Context, _, _ string, id string) (int
 	return f.discarded, nil
 }
 
+func (f *fakeStream) DeadLetterJob(_ context.Context, _, _ string, id string, maxAttempts int, reason, payload string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deadLetters = append(f.deadLetters, deadLetterCall{id: id, maxAttempts: maxAttempts, reason: reason, payload: payload})
+	if f.deadLetterErr != nil {
+		return false, f.deadLetterErr
+	}
+	if f.exhausted {
+		f.lettered++
+	}
+	return f.exhausted, nil
+}
+
+func (f *fakeStream) DeadLetteredJobs(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.letteredErr != nil {
+		return 0, f.letteredErr
+	}
+	return f.lettered, nil
+}
+
+func (f *fakeStream) deadLettered() []deadLetterCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]deadLetterCall(nil), f.deadLetters...)
+}
+
 func (f *fakeStream) acked() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.acks...)
 }
 
-func message(t *testing.T, envelope Envelope) redis.StreamMessage {
+func message(t *testing.T, envelope jobs.Envelope) redis.StreamMessage {
 	t.Helper()
 	body, err := json.Marshal(envelope)
 	if err != nil {
@@ -113,7 +157,7 @@ func message(t *testing.T, envelope Envelope) redis.StreamMessage {
 	return redis.StreamMessage{ID: envelope.JobID, Fields: map[string]string{"payload": string(body)}}
 }
 
-func runnerFor(t *testing.T, streams Stream, handlers map[string]Handler) *Runner {
+func runnerFor(t *testing.T, streams Stream, handlers map[string]jobs.Handler) *Runner {
 	t.Helper()
 	runner, err := New(streams, Spec{
 		Application:   "example-app",
@@ -174,13 +218,13 @@ func TestRunnerAcknowledgesOnlyAfterTheHandlerReturns(t *testing.T) {
 	streams := &fakeStream{}
 	var mu sync.Mutex
 	ackedWhileRunning := -1
-	handler := HandlerFunc(func(context.Context, Envelope) error {
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		mu.Lock()
 		ackedWhileRunning = len(streams.acked())
 		mu.Unlock()
 		return nil
 	})
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
 
 	cancel, done := start(t, runner)
@@ -203,8 +247,8 @@ func TestRunnerAcknowledgesOnlyAfterTheHandlerReturns(t *testing.T) {
 func TestTheRetriedDeliveryIsHandledOnce(t *testing.T) {
 	streams := &fakeStream{ackErr: errors.New("redis is not answering")}
 	var runs atomic.Int32
-	runner := runnerFor(t, streams, map[string]Handler{
-		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error {
+	runner := runnerFor(t, streams, map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 			runs.Add(1)
 			return nil
 		}),
@@ -241,13 +285,13 @@ func TestRunnerLeavesAFailedDeliveryPending(t *testing.T) {
 	streams := &fakeStream{}
 	var mu sync.Mutex
 	calls := 0
-	handler := HandlerFunc(func(context.Context, Envelope) error {
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		mu.Lock()
 		calls++
 		mu.Unlock()
 		return errors.New("the destination refused the batch")
 	})
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
 
 	cancel, done := start(t, runner)
@@ -271,13 +315,13 @@ func TestRunnerDeliversADuplicateTwice(t *testing.T) {
 	streams := &fakeStream{}
 	var mu sync.Mutex
 	seen := 0
-	handler := HandlerFunc(func(context.Context, Envelope) error {
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		mu.Lock()
 		seen++
 		mu.Unlock()
 		return nil
 	})
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope()), message(t, validEnvelope())}}
 
 	cancel, done := start(t, runner)
@@ -299,8 +343,8 @@ func TestRunnerDeliversADuplicateTwice(t *testing.T) {
 // handled job followed by a restart before the next scrape would otherwise be lost, and the
 // first runner's record is what the second starts from.
 func TestTheHandledCountSurvivesARestart(t *testing.T) {
-	handlers := map[string]Handler{
-		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
 	}
 	streams := &fakeStream{batches: [][]redis.StreamMessage{{message(t, validEnvelope())}}}
 
@@ -322,8 +366,8 @@ func TestTheHandledCountSurvivesARestart(t *testing.T) {
 // resets every in-memory sample, so a discard followed by one before the next scrape would
 // otherwise never be the increase the alert reads.
 func TestTheDiscardedCountSurvivesARestart(t *testing.T) {
-	handlers := map[string]Handler{
-		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
 	}
 	streams := &fakeStream{batches: [][]redis.StreamMessage{{
 		// No payload: a redelivery cannot fix it, so it is discarded.
@@ -355,8 +399,8 @@ func TestTheDiscardedCountSurvivesARestart(t *testing.T) {
 // fails leaves the entry pending, and its redelivery is one discard, not two.
 func TestTheRetriedDiscardIsCountedOnce(t *testing.T) {
 	streams := &fakeStream{discardErr: errors.New("redis is not answering")}
-	runner := runnerFor(t, streams, map[string]Handler{
-		"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error { return nil }),
+	runner := runnerFor(t, streams, map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
 	})
 
 	runner.discard("01J0000000000000000000f1", "entry has no payload field")
@@ -387,7 +431,7 @@ func TestTheRetriedDiscardIsCountedOnce(t *testing.T) {
 // a malformed payload, an envelope for another pipeline, and a handler nobody registered.
 func TestRunnerDiscardsWhatARedeliveryCannotFix(t *testing.T) {
 	streams := &fakeStream{}
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": HandlerFunc(func(context.Context, Envelope) error {
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		return nil
 	})})
 
@@ -414,7 +458,7 @@ func TestRunnerBoundsConcurrency(t *testing.T) {
 	streams := &fakeStream{}
 	var mu sync.Mutex
 	inFlight, peak := 0, 0
-	handler := HandlerFunc(func(context.Context, Envelope) error {
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		mu.Lock()
 		inFlight++
 		if inFlight > peak {
@@ -427,7 +471,7 @@ func TestRunnerBoundsConcurrency(t *testing.T) {
 		mu.Unlock()
 		return nil
 	})
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	batch := make([]redis.StreamMessage, 6)
 	for i := range batch {
 		envelope := validEnvelope()
@@ -456,12 +500,12 @@ func TestRunnerFinishesInFlightWorkOnStop(t *testing.T) {
 	streams := &fakeStream{}
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
-	handler := HandlerFunc(func(context.Context, Envelope) error {
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
 		started <- struct{}{}
 		<-release
 		return nil
 	})
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
 
 	cancel, done := start(t, runner)
@@ -500,7 +544,7 @@ func TestRunnerRunsClaimedWorkThroughThePool(t *testing.T) {
 	var barrier sync.WaitGroup
 	barrier.Add(2)
 	joined := make(chan struct{}, 2)
-	handler := HandlerFunc(func(ctx context.Context, _ Envelope) error {
+	handler := jobs.HandlerFunc(func(ctx context.Context, _ jobs.Envelope) error {
 		barrier.Done()
 		barrier.Wait() // both claimed deliveries have to be in flight at once
 		joined <- struct{}{}
@@ -513,7 +557,7 @@ func TestRunnerRunsClaimedWorkThroughThePool(t *testing.T) {
 	second.JobID = "01J000000000000000000000b"
 	streams.claimed = []redis.StreamMessage{message(t, first), message(t, second)}
 
-	runner := runnerFor(t, streams, map[string]Handler{"provider.fetch-and-store": handler})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
 	cancel, done := start(t, runner)
 
 	for i := 0; i < 2; i++ {
@@ -527,5 +571,142 @@ func TestRunnerRunsClaimedWorkThroughThePool(t *testing.T) {
 
 	if got := streams.acked(); len(got) != 2 {
 		t.Errorf("acks = %v, want both claimed deliveries acknowledged", got)
+	}
+}
+
+// validEnvelope is the envelope every runner test delivers. The contract's own fixture is
+// unexported in pkg/jobs, so the runner keeps this copy of it.
+func validEnvelope() jobs.Envelope {
+	return jobs.Envelope{
+		ProtocolVersion: jobs.Version,
+		JobID:           "01J0000000000000000000000",
+		Application:     "example-app",
+		Pipeline:        "provider-ingestion",
+		Handler:         "provider.fetch-and-store",
+		IdempotencyKey:  "provider-a:record:12345",
+		Payload:         json.RawMessage(`{"record_id":"12345"}`),
+		Limits:          jobs.Limits{TimeoutSeconds: 120, MaxAttempts: 5},
+	}
+}
+
+// failingRun delivers one envelope to a handler that always fails, and returns once that failure
+// has been handled. It is the shape every dead-letter test shares.
+func failingRun(t *testing.T, streams *fakeStream, envelope jobs.Envelope) *Runner {
+	t.Helper()
+	handler := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error {
+		return errors.New("the destination refused the batch")
+	})
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, envelope)}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Failed == 1 }, "the handler to fail")
+	stop(t, cancel, done)
+	return runner
+}
+
+func envelopeWithAttempts(maxAttempts int) jobs.Envelope {
+	envelope := validEnvelope()
+	envelope.Limits.MaxAttempts = maxAttempts
+	return envelope
+}
+
+// TestRunnerDeadLettersAnEntryThatUsedItsAttempts is the limit enforced: when the store reports the
+// attempts are used up, the runner hands the store the limit, the reason and the payload, and counts
+// the move. The acknowledgement is the store's part of the same step, so the runner does not ack.
+func TestRunnerDeadLettersAnEntryThatUsedItsAttempts(t *testing.T) {
+	streams := &fakeStream{exhausted: true}
+	envelope := envelopeWithAttempts(2)
+	runner := failingRun(t, streams, envelope)
+
+	calls := streams.deadLettered()
+	if len(calls) != 1 {
+		t.Fatalf("dead-letter calls = %d, want 1", len(calls))
+	}
+	if calls[0].maxAttempts != 2 || calls[0].id != envelope.JobID {
+		t.Errorf("dead-lettered %+v, want job %s with max_attempts 2", calls[0], envelope.JobID)
+	}
+	if !strings.Contains(calls[0].reason, "refused the batch") {
+		t.Errorf("reason = %q, want the handler's error", calls[0].reason)
+	}
+	if calls[0].payload != message(t, envelope).Fields["payload"] {
+		t.Errorf("payload handed to the store is not the delivered payload")
+	}
+	if got := runner.Stats().DeadLettered; got != 1 {
+		t.Errorf("DeadLettered = %d, want 1", got)
+	}
+	if got := runner.Stats().Discarded; got != 0 {
+		t.Errorf("Discarded = %d, want 0: a dead-lettered entry is not a discard", got)
+	}
+}
+
+// TestRunnerLeavesAnEntryThatHasAttemptsLeft is the limit not yet reached: the store is asked, says
+// no, and the failed delivery stays pending for the next claim, as it did before the limit existed.
+func TestRunnerLeavesAnEntryThatHasAttemptsLeft(t *testing.T) {
+	streams := &fakeStream{exhausted: false}
+	runner := failingRun(t, streams, envelopeWithAttempts(5))
+
+	if got := len(streams.deadLettered()); got != 1 {
+		t.Fatalf("dead-letter calls = %d, want the check made once", got)
+	}
+	if got := runner.Stats().DeadLettered; got != 0 {
+		t.Errorf("DeadLettered = %d, want 0", got)
+	}
+}
+
+// TestRunnerKeepsRedeliveringWithoutAnAttemptLimit pins the compatibility rule: an envelope that
+// asks for no limit (max_attempts 0) is never checked against one, so nothing it carried before this
+// change is dead-lettered by it.
+func TestRunnerKeepsRedeliveringWithoutAnAttemptLimit(t *testing.T) {
+	streams := &fakeStream{exhausted: true}
+	runner := failingRun(t, streams, envelopeWithAttempts(0))
+
+	if got := len(streams.deadLettered()); got != 0 {
+		t.Errorf("dead-letter calls = %d, want none without a limit", got)
+	}
+	if got := runner.Stats().DeadLettered; got != 0 {
+		t.Errorf("DeadLettered = %d, want 0", got)
+	}
+}
+
+// TestRunnerStaysPendingWhenTheDeadLetterStepFails is the failure mode: the store cannot run the
+// step, so nothing is acknowledged and nothing is counted. The entry stays pending and the next
+// claim tries again.
+func TestRunnerStaysPendingWhenTheDeadLetterStepFails(t *testing.T) {
+	streams := &fakeStream{exhausted: true, deadLetterErr: errors.New("redis is down")}
+	runner := failingRun(t, streams, envelopeWithAttempts(1))
+
+	if got := runner.Stats().DeadLettered; got != 0 {
+		t.Errorf("DeadLettered = %d, want 0 when the step failed", got)
+	}
+	if got := streams.acked(); len(got) != 0 {
+		t.Errorf("acks = %v, want none: a failed dead-letter must leave the entry pending", got)
+	}
+}
+
+// TestTheDeadLetterCountSurvivesARestart is the count's lifetime: a runner that starts on a stream
+// already holding three dead-lettered entries reports three, and a move from this run adds to that,
+// so the figure does not restart at zero with the process.
+func TestTheDeadLetterCountSurvivesARestart(t *testing.T) {
+	streams := &fakeStream{exhausted: true, lettered: 3}
+	runner := failingRun(t, streams, envelopeWithAttempts(1))
+
+	if got := runner.Stats().DeadLettered; got != 4 {
+		t.Errorf("DeadLettered = %d, want 4: three from before the restart and this one", got)
+	}
+}
+
+// TestRunnerStartsWithoutADeadLetterCountWhenTheStoreCannotRead is the failure mode of the same
+// load: a store that cannot read the count leaves it at zero, with a warning, and the runner still
+// runs its jobs.
+func TestRunnerStartsWithoutADeadLetterCountWhenTheStoreCannotRead(t *testing.T) {
+	streams := &fakeStream{exhausted: false, letteredErr: errors.New("redis is down")}
+	runner := failingRun(t, streams, envelopeWithAttempts(5))
+
+	if got := runner.Stats().DeadLettered; got != 0 {
+		t.Errorf("DeadLettered = %d, want 0 when the count could not be read", got)
+	}
+	if got := runner.Stats().Failed; got != 1 {
+		t.Errorf("Failed = %d, want the handler still run once", got)
 	}
 }

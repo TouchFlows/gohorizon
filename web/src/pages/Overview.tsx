@@ -3,9 +3,12 @@ import { routeHref } from '../routes'
 import { buildOverview, supervisorSummary } from '../view'
 import QueueTable from '../components/QueueTable'
 import QueueSampleLine from '../components/QueueSampleLine'
+import PipelinesTable from '../components/PipelinesTable'
+import { pipelineRows } from '../pipelines'
 
 export default function Overview({ report, degraded }: { report: HealthReport; degraded: boolean }) {
   const model = buildOverview(report, Date.now())
+  const pipelines = pipelineRows(report)
 
   return (
     <>
@@ -51,6 +54,21 @@ export default function Overview({ report, degraded }: { report: HealthReport; d
         <p>
           <a href={routeHref('queues')}>All queues</a>
         </p>
+      </section>
+
+      <section className="panel">
+        <h2>Native pipelines</h2>
+        {pipelines.length === 0 ? (
+          <p className="muted">No native pipeline is configured.</p>
+        ) : (
+          <PipelinesTable rows={pipelines} />
+        )}
+        {pipelines.some((row) => row.deadLetteredWaiting) && (
+          <p className="banner">
+            Jobs that used their attempts are waiting on the dead-letter stream. They are kept, not
+            retried; a person decides what happens to them.
+          </p>
+        )}
       </section>
 
       <section className="panel">
