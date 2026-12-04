@@ -120,7 +120,7 @@ Each gap is confirmed in code. None is changed by this document.
 
 1. **Resolved: the PHP publisher sets `limits.max_attempts`.** It defaults to 5 and refuses 0 or a negative value
    (`DefaultMaxAttempts` in `packages/laravel/src/Jobs/JobPublisher.php`, PR #22). A PHP producer that asks for no
-   limit cannot publish one. Entries published before that change keep whatever limit they were written with.
+   limit cannot publish one. Entries published before that change have no `max_attempts`, so they still have no limit.
 2. **Handler failures on malformed payloads are retried without bound when `max_attempts` is `0`.** A payload the
    sink cannot decode is a handler failure (§7), so it stays pending and is redelivered. The PHP publisher checks
    the sink's payload shape before it publishes, so a PHP producer should not create such an entry. A producer in
