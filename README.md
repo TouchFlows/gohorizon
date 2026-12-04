@@ -218,8 +218,10 @@ GOHORIZON_E2E=1 npm test
 
 The fixture is `tests/fixtures/laravel-app`: a Laravel 13 app with the package installed
 by path. Its `composer.lock` is tracked so everyone runs the same dependency set, and
-`vendor/` is ignored, so install it once. The suite
-expects Redis at `127.0.0.1:6379`, works in database 15 and deletes only the keys it
+`vendor/` is ignored, so install it once. Keep `GOHORIZON_REDIS_CONNECTION=default`:
+the fixture has no `redis` Redis connection, and setting it to the queue connection's
+name makes `publish-job.php` fail with `Redis connection [redis] not configured.` The
+suite expects Redis at `127.0.0.1:6379`, works in database 15 and deletes only the keys it
 created. The outage test puts a loopback TCP proxy in front of that Redis and pauses the
 proxy, so it never stops the shared server; the fixture's Laravel workers keep their own
 direct connection, which is what makes the outage GoHorizon's alone:

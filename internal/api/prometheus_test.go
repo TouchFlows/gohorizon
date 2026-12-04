@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -375,6 +377,96 @@ func TestMetricsExpositionReportsTheRecordedLoss(t *testing.T) {
 			t.Errorf("body has no %q\n%s", want, body)
 		}
 	}
+}
+
+// TestHealthAndMetricsAgreeOnEveryJobPipeline is the cross-check the runbook describes for after
+// a publish: the report and the exposition render the same counters in two places, and a build can
+// ship one without the other. Every configured pipeline must appear in `jobs[]` and in all three
+// families -- a zero included -- and the totals must agree, not only the shape
+// (docs/runbook.md).
+func TestHealthAndMetricsAgreeOnEveryJobPipeline(t *testing.T) {
+	type jobCount struct {
+		Total int `json:"total"`
+	}
+
+	provider := &stubProvider{report: prometheusReport()}
+
+	var report struct {
+		Jobs []struct {
+			Pipeline  string   `json:"pipeline"`
+			Handled   jobCount `json:"handled"`
+			Failed    jobCount `json:"failed"`
+			Discarded jobCount `json:"discarded"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(get(t, provider, "/api/v1/health").Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if len(report.Jobs) == 0 {
+		t.Fatal("the report has no pipelines, so this check would compare nothing")
+	}
+
+	samples := jobTotals(t, get(t, provider, "/metrics").Body.String())
+
+	configured := make(map[string]bool, len(report.Jobs))
+	for _, pipeline := range report.Jobs {
+		configured[pipeline.Pipeline] = true
+		for metric, want := range map[string]int{
+			metricJobsHandled:   pipeline.Handled.Total,
+			metricJobsFailed:    pipeline.Failed.Total,
+			metricJobsDiscarded: pipeline.Discarded.Total,
+		} {
+			got, ok := samples[pipeline.Pipeline][metric]
+			if !ok {
+				t.Errorf("no %s sample for pipeline %q", metric, pipeline.Pipeline)
+				continue
+			}
+			if got != want {
+				t.Errorf("%s{pipeline=%q} = %d, the report says %d", metric, pipeline.Pipeline, got, want)
+			}
+		}
+	}
+
+	// A sample for a pipeline the report does not list would be a count nothing accounts for.
+	for pipeline := range samples {
+		if !configured[pipeline] {
+			t.Errorf("exposition has samples for pipeline %q, which the report does not list", pipeline)
+		}
+	}
+}
+
+// jobTotals reads the three job families from an exposition, keyed by pipeline and then by
+// metric name. Labels other than pipeline are not expected on these samples.
+func jobTotals(t *testing.T, body string) map[string]map[string]int {
+	t.Helper()
+	totals := make(map[string]map[string]int)
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, rest, ok := strings.Cut(line, "{")
+		if !ok || (name != metricJobsHandled && name != metricJobsFailed && name != metricJobsDiscarded) {
+			continue
+		}
+		labels, value, ok := strings.Cut(rest, "} ")
+		if !ok {
+			t.Fatalf("sample %q has no labels or value", line)
+		}
+		pipeline, ok := strings.CutPrefix(labels, `pipeline="`)
+		if !ok {
+			t.Fatalf("sample %q is not labelled by pipeline", line)
+		}
+		pipeline = strings.TrimSuffix(pipeline, `"`)
+		total, err := strconv.Atoi(value)
+		if err != nil {
+			t.Fatalf("sample %q has a non-numeric total: %v", line, err)
+		}
+		if totals[pipeline] == nil {
+			totals[pipeline] = make(map[string]int)
+		}
+		totals[pipeline][name] = total
+	}
+	return totals
 }
 
 // A service that has sampled nothing yet still exposes every family, with no sample that
