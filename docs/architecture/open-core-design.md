@@ -1,4 +1,4 @@
-# Open-core design (Deliverable B, revision 2)
+# Open-core design (Deliverable B, revision 3)
 
 **Status: design only. Nothing here is implemented, and no structural code change is authorised.**
 Each phase in §7 waits for product-owner review and explicit approval. The selected integration model
@@ -9,7 +9,20 @@ The design depends on [open-core-assessment.md](open-core-assessment.md) and on 
 0011, 0014, 0015 and 0016. Its structure follows the handoff §3 principles: a clean core, explicit
 boundaries, no speculative abstraction, no edition checks in the execution path.
 
-## 0. What changed in revision 2
+## 0. What changed in revision 3
+
+Final review corrections, with no change to the approved direction (Option A) and no implementation authorised:
+
+- §3.1 specifies the machine-token contract: instance scope, separate read and operator permissions, runtime
+  revocation and rotation, ownership, audit and the responsible human. Implementation is a later phase.
+- §2.4 states the Redis boundary: Enterprise uses only the HTTP API, and producers use the producer contract.
+- §3.2 and §2.5 separate the decision to make `pkg/jobs` public from its publication as a versioned contract.
+- §10.2 states how permanent rejections (discards) and transient producer failures become visible to operators,
+  and records the mixed-version risk.
+- §10.5 separates the compatibility guarantee, the deprecation notice period and mixed-version operation.
+- §10.6 and §11 correct idempotency: there is no submission-level deduplication. Handlers own their idempotency.
+
+## 0a. What changed in revision 2
 
 - §2 selects a commercial integration model (Option A, a separate management service) and sets aside the
   combined-binary proposal of revision 1. Option B is evaluated, not chosen.
@@ -126,11 +139,16 @@ Node.js, Go        (not built)                                                  
 A Community instance runs with no management service present. The management service is not in the job
 path.
 
+**Redis boundary.** The management service never connects to Redis and never reads or writes a stream, a
+key, or a dead-letter record. It reads and acts on Community only through the documented HTTP API (§3.1).
+Producers are the only other writers to the job streams, and they use the producer contract in §10. Enterprise
+needs no Redis credentials, and no design in this document requires them.
+
 ### 2.5 Seams that exist now
 
 | Seam | Type | Use under Option A |
 |---|---|---|
-| `pkg/jobs` envelope and `Handler` | Public package (ADR 0016) | Producers and any handler outside this repository |
+| `pkg/jobs` envelope and `Handler` | Public in the repository; publication as a versioned contract pending (§3.2) | Producers and any handler outside this repository |
 | `jobs.Handler` / `jobs.HandlerFunc`, `supervisor.WithHandlers` | Public types; the option is internal | Not used. Relevant only to Option B |
 | `/api/v1` HTTP API | Served by Community; not declared a public contract | The management service's read and operator surface (§3.1) |
 | `config.Config` sections | YAML schema | Not used |
@@ -153,8 +171,10 @@ Today `/api/v1` serves the operator API that the embedded dashboard uses (`inter
 not declared a public contract. Three decisions
 come first:
 
-1. **Public contract. Decided (product owner):** declare the read and operator endpoints a public,
-   versioned contract, with a stability policy. Nothing is promised until that policy is written.
+1. **Public contract. Decision made (product owner); publication not done.** The product owner has decided that
+   the read and operator endpoints are to become a public contract. That is a decision. Publication is the
+   separate step that makes them a documented, versioned and supported contract, with a stability policy. It
+   needs that policy written first, and nothing is promised until it is published.
 2. **Machine authentication. Decided (product owner):** a scoped API token per management service. ADR 0009
    authenticates human operators with sessions and CSRF double-submit, and no credential exists for another
    program yet, so the token store and its rotation are new work. Mutual TLS was not chosen. Community keeps
@@ -162,10 +182,41 @@ come first:
 3. **Instance identity.** The manager must tell instances apart. Whether an instance reports a stable
    identifier today is **to verify** against `internal/health` and the capability descriptor (ADR 0014).
 
-### 3.2 `pkg/jobs` (done)
+**Machine token contract (specified, not implemented).** The security properties below are the required
+contract. Implementing them is a separate phase that needs its own approval. This section does not design a
+full identity system.
 
-The envelope, `Limits`, `Decode`, protocol v1, `Handler` and `HandlerFunc`. This revision does not change
-protocol v1 (§10).
+- **Scope.** A token is bound to one Community instance. Community refuses a token presented to any other
+  instance.
+- **Permissions.** Read and operator-action permissions are separate. A read-only token cannot retry,
+  delete or restart. Operator actions (failed-job retry and delete, worker restart, capability refresh)
+  require the operator permission, which a read permission never implies.
+- **Lifecycle.** A token can be created, rotated and revoked while Community runs, with no restart. A revoked
+  token is refused on its next request. Rotation may overlap the old and new token for a window whose length is
+  not yet decided. Token secrets are stored hashed and are shown once, at creation.
+- **Ownership.** Each token records the human who created it, the creation time, the instance it is bound to
+  and the permissions it holds.
+- **Audit.** Every request authenticated by a machine token is audited with the token identity, the action,
+  the target and the outcome, under the audit rules in ADR 0010.
+- **Responsibility.** An operator action that Enterprise initiates for a human user records both the token and
+  that human. An action with no responsible human is refused, not recorded as anonymous. How the user's identity
+  is asserted to Community, and whether the user's own role limits the action, are open decisions (§11).
+- **Out of scope.** A full identity system, single sign-on for machines, and any token-issuing user interface.
+  Each is specified separately if needed.
+
+### 3.2 `pkg/jobs` (status)
+
+`pkg/jobs` is in the repository (`pkg/jobs/envelope.go`, `pkg/jobs/handler.go`). It holds the envelope, `Limits`,
+`Decode`, protocol v1, `Handler` and `HandlerFunc`. ADR 0016 decision 5 makes it the public job contract.
+
+Two things are separate:
+
+- **Decision.** The product owner has decided that `pkg/jobs` is the public contract. That is recorded.
+- **Publication.** A documented, versioned and supported contract. Not done. It needs a versioning policy,
+  which is not yet written, and the compatibility rules in §10.5.
+
+Until publication, `pkg/jobs` is public in the repository only. It makes no stability promise. This revision
+does not change protocol v1 (§10).
 
 ### 3.3 Not proposed
 
@@ -290,7 +341,7 @@ Until then Option A stands. Revisit through a written proposal, not by changing 
 | Dual-licence elections (Nette, go-yaml) | Decided by the product owner: BSD-3-Clause and MIT | Audit §3, §5 |
 | Counsel review | Not done for the notices, the C1 draft or the C2 draft | Audit §8 |
 
-## 10. Language-neutral job contract (proposed; extended in revision 2)
+## 10. Language-neutral job contract (proposed; extended in revisions 2 and 3)
 
 This section describes what the code does today, what is undefined, and what needs a decision. It changes
 no code, wire format or persisted data. Protocol v1 stays as it is.
@@ -317,8 +368,19 @@ reader refuses any `protocol_version` other than 1.
   (`INSERT … ON DUPLICATE KEY UPDATE`). GoHorizon keeps no ledger of effects (ADR 0015, item 2).
 - **Retry is bounded.** After a handler failure the runner checks the delivery count. Once it reaches
   `limits.max_attempts` (0 means no limit), the entry is dead-lettered (ADR 0016).
-- **Unroutable entries are acknowledged and counted**, not retried: unknown application, unknown pipeline,
-  unregistered handler, or an envelope that does not decode (ADR 0015).
+- **Permanent rejection is acknowledged, counted and not retried.** The runner discards an entry that no
+  redelivery can fix (ADR 0015): a payload that does not decode or validate, an envelope for another pipeline,
+  an unregistered handler, or a protocol version this reader does not read. It is acknowledged, so it leaves
+  the stream. Nothing is dead-lettered and nothing retries it.
+- **Operators see discards** in four places, all existing: `jobs[].discarded` in `GET /api/v1/health`
+  (lifetime total, persisted); `gohorizon_jobs_discarded_total{pipeline}` in `/metrics`; the
+  `GoHorizonJobsDiscarding` warning alert, which fires on any increase in fifteen minutes; and the service
+  log line that names the entry and the reason. The runbook (`docs/runbook.md`) explains the counts.
+- **Transient producer failure is not visible to GoHorizon.** A submission that fails before `XADD` reaches
+  Redis, or times out with an unknown outcome, never creates a stream entry, so the runner cannot count it. The
+  producer is the only party that sees it. Producer-side metrics are not part of the current contract.
+- **Mixed-version risk.** A v2 entry read by a v1 reader is a permanent rejection, so it is discarded and counted,
+  not held. A v2 producer must not start until every reader that consumes its stream can read v2 (§10.5).
 - **Abandoned work is reclaimed** after `DefaultClaimIdle` (5 minutes, `internal/jobs/runner.go`).
 
 ### 10.3 Producer authentication and application-level authorisation
@@ -352,28 +414,38 @@ deployment needs option A or B first.
 
 ### 10.5 Compatibility, additive fields and deprecation
 
-Current rule: `protocol_version` is an integer, and the reader accepts exactly one value. That is safe but
-is not a compatibility story. **Decided (product owner):**
+Current rule: `protocol_version` is an integer, and the reader accepts exactly one value (1). That is safe, but on
+its own it is not a compatibility story. The points below are kept separate.
 
-- **Additive fields.** A new optional field may be added without a version change. The reader must ignore
-  unknown fields. `encoding/json` does this by default, but the behaviour should be tested, not assumed.
-- **Breaking changes.** A change to the meaning of a field, an optional field made required, or a change to
-  the stream layout needs a new `protocol_version`. That is a Go release first, as `JobPublisher` already
-  states. The previous version stays readable for one release, so producers can move.
-- **Support window and deprecation.** Not yet decided: the exact period, and whether a v2 reader accepts v1
-  entries during a rolling upgrade. Deprecation of a field: one minor release notice, not yet decided.
+- **Additive optional fields (decided).** A new optional field may be added without a version change. The
+  reader must ignore unknown fields. `encoding/json` does this by default, but the behaviour should be tested,
+  not assumed.
+- **Breaking changes (decided).** A change to the meaning of a field, an optional field made required, or a
+  change to the stream layout needs a new `protocol_version`. It ships as a Go release first, as `JobPublisher`
+  already states.
+- **Compatibility guarantee for previous versions (decided in principle).** A previous protocol version stays
+  readable for a period after a new one ships. The product owner's choice was one release of overlap. The exact
+  support duration is not decided.
+- **Deprecation notice period (not decided).** How long a field or version is announced as deprecated before
+  removal. Not decided.
+- **Mixed-version operation during rolling upgrades (not decided).** Whether a v2 reader accepts v1 entries, and
+  for how long. Until this is decided, a producer must not emit a new version while any consumer of its stream
+  still reads only the old one, because the old reader discards the new entry (§10.2).
 
 ### 10.6 Duplicate submission and producer retry
 
-- Each `XADD` creates a separate stream entry with its own entry ID. The `job_id` is not checked for
-  uniqueness at submission, so two submissions with the same `job_id` are two deliveries.
-- A producer that retries after a timeout, without knowing whether the first `XADD` succeeded, causes a
-  duplicate delivery. Duplicates are suppressed only if the handler's unique key rejects the second write.
-- Recommended contract, not implemented: a producer keeps the same `idempotency_key` and `job_id` on every
-  retry of one logical job, and the sink uses `idempotency_key` as its unique key.
-- **Decided (product owner):** no deduplication at submission. Producers reuse the same `idempotency_key` on
-  retry, and the application's unique key rejects the duplicate. A Redis `SET NX` gate was not chosen, since
+- **No submission-level deduplication (decided).** Each `XADD` creates a separate stream entry with its own
+  entry ID. GoHorizon does not check `job_id` or `idempotency_key` for uniqueness at submission, so two
+  submissions with the same keys are two deliveries. A Redis `SET NX` gate was considered and not chosen, since
   it adds a key and a write path.
+- **Producer contract (decided).** A producer reuses the same `job_id` and `idempotency_key` for every retry of
+  one logical submission. A producer that retries after a timeout, without knowing whether the first `XADD`
+  succeeded, may cause a second delivery. That is expected, and the contract requires the same keys so the
+  handler can recognise the duplicate.
+- **Handler responsibility.** The application handler is responsible for making its effects idempotent. The
+  current MySQL sink is one implementation of that responsibility: it writes with `INSERT … ON DUPLICATE KEY
+  UPDATE` on the application's unique key (ADR 0015, item 2). It is not a guarantee that every handler or sink
+  deduplicates. A handler that is not idempotent applies a duplicate delivery a second time.
 
 ### 10.7 Dead-letter transfer: idempotency and crash recovery
 
@@ -417,16 +489,24 @@ Product owner. Decided items are kept for the record:
 1. Option A (separate management service) as the commercial model. **Decided.** The trigger for Option B
    is still to be set (§2.1, §2.2).
 2. Machine authentication for the HTTP API: scoped API token (§3.1, item 2). **Decided.**
-3. HTTP API v1 read and operator endpoints as a public contract (§3.1, item 1). **Decided.**
+3. HTTP API v1 read and operator endpoints: decided to be public (§3.1, item 1). Publication as a versioned,
+   supported contract is item 10. **Decided (the decision only).**
 4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
-5. Compatibility: additive fields without a version change, breaks need a new version (§10.5). **Decided.**
-   Support window and deprecation period still open.
-6. Submission deduplication: none; the sink dedupes (§10.6). **Decided.**
+5. Compatibility: additive optional fields without a version change; breaking changes need a new version
+   (§10.5). **Decided.** Still open: the support duration for previous versions, the deprecation notice
+   period, and mixed-version operation during rolling upgrades.
+6. Idempotency: no submission-level deduplication. Producers reuse `job_id` and `idempotency_key` on retry;
+   each handler makes its own effects idempotent (§10.6). **Decided.**
 7. Job results: not in the initial contract (§10.8). **Decided.**
 8. Trademark policy: adoption, clearance and filing (C2). **Open.**
+9. Machine-token details that the contract leaves open: the overlap window during rotation, how the human
+   user's identity is asserted to Community on Enterprise-initiated actions, and whether that user's own role
+   limits the action (§3.1). **Open.**
+10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
+    public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 
-Still open for the product owner: the support window and deprecation period (item 5), the trigger for
-reconsidering Option B (item 1), and the trademark policy (item 8).
+Still open for the product owner: items 5, 8, 9 and 10 above, and the trigger for reconsidering Option B
+(item 1).
 
 Legal (counsel):
 
