@@ -457,8 +457,8 @@ its own it is not a compatibility story. The points below are kept separate.
 - **Failure of the script.** If the script fails it acknowledges nothing, so the entry stays pending and the
   transfer is attempted again on redelivery.
 - **Lost reply.** If the script succeeds but its reply is lost, the retry finds the entry no longer pending and
-  the script returns 0, so nothing is copied twice. **To verify:** a named test for this case. The existing
-  `DeadLetter` tests in `internal/redis/jobs_test.go` and `internal/jobs/runner_test.go` do not yet name it.
+  the script returns 0, so nothing is copied twice. Covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice`
+  in `internal/redis/jobs_test.go`, which runs against a live Redis and fails if the retry copies or counts again.
 - **Operator actions on native dead letters** (list, retry, delete) are not verified in this revision. The
   Laravel failed-jobs path is separate.
 - Changing this behaviour would change persisted data and is out of scope.
