@@ -11,13 +11,22 @@ func TestRankOrdersTheRolesLeastToMostPrivileged(t *testing.T) {
 	}
 }
 
-func TestAnUnrecognisedRoleRanksBelowEveryThresholdInUse(t *testing.T) {
-	// The routes require operator or administrator, so a role this service does not know must
-	// fall short of both. A typo in a stored role then refuses the action rather than granting it.
-	for _, role := range []string{"", "admin", "Administrator", "root"} {
-		if Rank(role) >= Rank(RoleOperator) {
-			t.Errorf("Rank(%q) = %d, want below operator's %d", role, Rank(role), Rank(RoleOperator))
+func TestAnUnrecognisedRoleRanksBelowEveryRole(t *testing.T) {
+	// A role this service does not know must fall below viewer, the least role there is. Ranking
+	// it level with viewer would let it pass any future check that names viewer as its minimum,
+	// so a typo in a stored role would grant access instead of refusing it.
+	for _, role := range []string{"admin", "Administrator", "root"} {
+		if Rank(role) >= Rank(RoleViewer) {
+			t.Errorf("Rank(%q) = %d, want below viewer's %d", role, Rank(role), Rank(RoleViewer))
 		}
+	}
+}
+
+func TestAnEmptyRoleRanksAsViewer(t *testing.T) {
+	// The configuration reads an empty role as viewer, and a session carries that role, so an
+	// empty role must rank with viewer rather than below it.
+	if Rank("") != Rank(RoleViewer) {
+		t.Errorf("Rank(\"\") = %d, want viewer's %d", Rank(""), Rank(RoleViewer))
 	}
 }
 
