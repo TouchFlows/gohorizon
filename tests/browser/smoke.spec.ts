@@ -1795,6 +1795,9 @@ test.describe('the dashboard against the real binary', () => {
     // The operator cases before this one end by deleting the record they opened, and the store
     // now lives in the application rather than in a history GoHorizon keeps, so this case makes
     // a failed record of its own. A refusal does not care which record it is.
+    if (php === null) {
+      throw new Error('php is not on PATH')
+    }
     dispatch(php, 'fail')
     await waitFor('store a failed job for the viewer case', async () => {
       const store = (await getJSON(`${base}/api/v1/failed?limit=50`)) as FailedJobsPayload
@@ -1981,6 +1984,9 @@ test.describe('the dashboard against the real binary', () => {
 
     // A record for the controls to be missing from: the smoke's own worker runs the failing
     // fixture job, and this deployment reads the same application's failed store.
+    if (php === null) {
+      throw new Error('php is not on PATH')
+    }
     dispatch(php, 'fail')
     await page.goto(`${nocapsBase}/#/failed`)
     const record = page.getByRole('cell', { name: 'App\\Jobs\\AlwaysFails', exact: true })
