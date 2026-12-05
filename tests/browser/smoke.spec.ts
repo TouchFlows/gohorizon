@@ -4,7 +4,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page, type Response, type Route } from '@playwright/test'
 
 // The whole point of this suite is that it is not a component test: the pages below are
 // served by the compiled binary, from the embedded bundle, over a store the worker wrote.
@@ -478,11 +478,11 @@ test.describe('the dashboard against the real binary', () => {
     // The right one opens the dashboard on the report the service hands the page after it.
     await expect(page.getByLabel('Password')).toHaveValue('')
     await page.getByLabel('Password').fill(smokePassword)
-    const [health] = await Promise.all([
-      page.waitForResponse((candidate) => candidate.url().includes('/api/v1/health') && candidate.ok()),
-      page.getByRole('button', { name: 'Sign in', exact: true }).click(),
-    ])
-    const report = (await health.json()) as HealthReport
+    const report = await answered<HealthReport>(
+      page,
+      (candidate) => candidate.url().includes('/api/v1/health') && candidate.ok(),
+      () => page.getByRole('button', { name: 'Sign in', exact: true }).click(),
+    )
 
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
     await expect(page.locator('.shell__status')).toHaveText(report.status)
@@ -799,11 +799,13 @@ test.describe('the dashboard against the real binary', () => {
 
     // One poll is let through, and the status the pill then names is the one that answer
     // carried.
-    health.answer({ kind: 'through' })
-    const response = await page.waitForResponse(
+    const report = await answered<HealthReport>(
+      page,
       (candidate) => candidate.url().includes('/api/v1/health') && candidate.ok(),
+      async () => {
+        health.answer({ kind: 'through' })
+      },
     )
-    const report = (await response.json()) as HealthReport
     await expect(pill).toHaveText(report.status)
     await expect(pill).not.toHaveClass(/pill--warn/)
     await expect(waiting).toHaveCount(0)
@@ -1464,16 +1466,14 @@ test.describe('the dashboard against the real binary', () => {
     await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
     await expect(page.locator('tbody tr').first()).toBeVisible()
 
-    const [response] = await Promise.all([
-      page.waitForResponse(
-        (candidate) =>
-          candidate.url().includes('/api/v1/jobs?') &&
-          candidate.url().includes(`queue=${extraQueue}`) &&
-          candidate.ok(),
-      ),
-      page.getByLabel('Queue').selectOption(extraQueue),
-    ])
-    const payload = (await response.json()) as JobsPayload
+    const payload = await answered<JobsPayload>(
+      page,
+      (candidate) =>
+        candidate.url().includes('/api/v1/jobs?') &&
+        candidate.url().includes(`queue=${extraQueue}`) &&
+        candidate.ok(),
+      () => page.getByLabel('Queue').selectOption(extraQueue),
+    )
     expect(payload.jobs).toHaveLength(0)
 
     // The line is the table's answer to that empty page, not a failure and not a table with no
@@ -2713,14 +2713,51 @@ interface FailedJobsPayload {
   next_before: string
 }
 
+// answered runs action and returns the body of the first response the page itself receives that
+// matches. The body is read as the response arrives: a body read after the page has moved on
+// (a navigation, or a poll that landed meanwhile) is gone, and that is what used to fail here.
+// A response whose body is already gone is skipped, and the wait goes on for the next one.
+async function answered<T>(
+  page: Page,
+  matches: (candidate: Response) => boolean,
+  action: () => Promise<unknown>,
+): Promise<T> {
+  let listener: ((candidate: Response) => void) | undefined
+  const body = new Promise<T>((resolve) => {
+    listener = (candidate) => {
+      if (!matches(candidate)) return
+      candidate.json().then(
+        (value) => resolve(value as T),
+        () => {},
+      )
+    }
+    page.on('response', listener)
+  })
+  try {
+    await action()
+    return await withDeadline(body, 30_000, 'the page to receive a matching response')
+  } finally {
+    page.off('response', listener!)
+  }
+}
+
+// withDeadline is the wait waitForResponse used to have: it fails with what it was waiting for.
+function withDeadline<T>(pending: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms waiting for ${what}`)), ms)
+  })
+  return Promise.race([pending, deadline]).finally(() => clearTimeout(timer))
+}
+
 // readHealth opens a screen and returns the report it rendered, because the response the page
 // itself made is the only honest source for the numbers it should show.
 async function readHealth(page: Page, url: string): Promise<HealthReport> {
-  const [response] = await Promise.all([
-    page.waitForResponse((candidate) => candidate.url().includes('/api/v1/health') && candidate.ok()),
-    page.goto(url),
-  ])
-  return (await response.json()) as HealthReport
+  return answered<HealthReport>(
+    page,
+    (candidate) => candidate.url().includes('/api/v1/health') && candidate.ok(),
+    () => page.goto(url),
+  )
 }
 
 // idlePoolWorker picks the pool the smoke's jobs do not run through, and one of its workers: a
@@ -2764,11 +2801,11 @@ function restartRecord(since: number): AuditRecord | undefined {
 // readJobs opens the jobs screen and returns the page it was given, because the response the
 // page itself made is the only honest source for the attempt its detail should describe.
 async function readJobs(page: Page, url: string): Promise<JobsPayload> {
-  const [response] = await Promise.all([
-    page.waitForResponse((candidate) => candidate.url().includes('/api/v1/jobs') && candidate.ok()),
-    page.goto(url),
-  ])
-  return (await response.json()) as JobsPayload
+  return answered<JobsPayload>(
+    page,
+    (candidate) => candidate.url().includes('/api/v1/jobs') && candidate.ok(),
+    () => page.goto(url),
+  )
 }
 
 // readHistory opens the metrics screen, selects the queue the smoke ran on, and returns the
@@ -2776,20 +2813,14 @@ async function readJobs(page: Page, url: string): Promise<JobsPayload> {
 // source for the numbers it should draw. With two queues configured the page's default is not
 // the smoke's queue by definition, so the selection is made here rather than assumed.
 async function readHistory(page: Page, url: string, queueName: string): Promise<History> {
-  const metricsResponse = (candidate: { url(): string; ok(): boolean }) =>
+  const metricsResponse = (candidate: Response) =>
     candidate.url().includes('/api/v1/metrics') && candidate.ok()
 
-  const [initial] = await Promise.all([
-    page.waitForResponse(metricsResponse),
-    page.goto(url),
-  ])
-  let history = (await initial.json()) as History
+  let history = await answered<History>(page, metricsResponse, () => page.goto(url))
   if (history.queue !== queueName) {
-    const [selected] = await Promise.all([
-      page.waitForResponse(metricsResponse),
+    history = await answered<History>(page, metricsResponse, () =>
       page.getByLabel('Queue').selectOption(queueName),
-    ])
-    history = (await selected.json()) as History
+    )
   }
   return history
 }
