@@ -62,16 +62,19 @@ const (
 
 // Rank orders the roles from least to most privileged. A check names the least role that may
 // pass, and every role above it passes too, so a new role has to be placed here rather than
-// slipping past an equality test. A role this service does not know ranks below every named
-// threshold, so an unrecognised value fails closed.
+// slipping past an equality test. A role this service does not know ranks below viewer, the
+// least role there is, so an unrecognised value fails closed even against a check that names
+// viewer. An empty role is viewer, as the configuration reads it.
 func Rank(role string) int {
 	switch role {
-	case RoleOperator:
-		return 1
 	case RoleAdministrator:
 		return 2
+	case RoleOperator:
+		return 1
+	case RoleViewer, "":
+		return 0
 	}
-	return 0
+	return -1
 }
 
 // ValidRole reports whether role is one this service knows.
