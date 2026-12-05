@@ -8,6 +8,9 @@ export interface PipelineRow {
   failed: string
   discarded: string
   deadLettered: string
+  // backlog is what the dead-letter stream holds now. It reads "unread" when the service could not
+  // read it, so an outage is not shown as an empty stream.
+  backlog: string
   // deadLetteredWaiting is true when jobs are parked on the dead-letter stream, so the row
   // draws the eye: they wait for a person and do not retry on their own.
   deadLetteredWaiting: boolean
@@ -21,6 +24,8 @@ export function windowNote(window: string): string {
       return 'since the record was created'
     case 'process':
       return 'since this process started'
+    case 'current':
+      return 'in the stream now'
     default:
       return ''
   }
@@ -39,6 +44,7 @@ function toRow(pipeline: JobPipeline): PipelineRow {
     failed: count(pipeline.failed),
     discarded: count(pipeline.discarded),
     deadLettered: count(pipeline.dead_lettered),
+    backlog: pipeline.dead_letter_backlog ? count(pipeline.dead_letter_backlog) : 'unread',
     deadLetteredWaiting: (pipeline.dead_lettered?.total ?? 0) > 0,
   }
 }
