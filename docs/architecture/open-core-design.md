@@ -557,7 +557,6 @@ Product owner. Decided items are kept for the record:
    user's own role limits the action (§3.1). **Open.** Proposal in §3.1 for approval.
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
-
 11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location
     `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10, step D1). **Open.** Approval also needed
     for the new validator dependencies and for the behaviour change in the runner.
@@ -575,5 +574,5 @@ Legal (counsel):
 Engineering verification (no decision needed; do before the relevant phase):
 
 1. Whether an instance reports a stable identifier (§3.1, item 3).
-2. A test for the repeated dead-letter transfer after a lost reply (§10.7).
+2. The lost-reply dead-letter case (§10.7) is covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice` (PR #18).
 3. Operator actions for native dead letters (§10.7).
