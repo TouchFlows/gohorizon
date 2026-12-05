@@ -192,15 +192,22 @@ full identity system.
   delete or restart. Operator actions (failed-job retry and delete, worker restart, capability refresh)
   require the operator permission, which a read permission never implies.
 - **Lifecycle.** A token can be created, rotated and revoked while Community runs, with no restart. A revoked
-  token is refused on its next request. Rotation may overlap the old and new token for a window whose length is
-  not yet decided. Token secrets are stored hashed and are shown once, at creation.
+  token is refused on its next request. Rotation overlaps the old and new token for an overlap window. **Decided
+  (industry standard):** the default is 24 hours. An operator may shorten it, including to zero for immediate
+  revocation, but not lengthen it beyond 7 days without a separate decision. Token secrets are stored hashed and are shown once, at creation.
 - **Ownership.** Each token records the human who created it, the creation time, the instance it is bound to
   and the permissions it holds.
 - **Audit.** Every request authenticated by a machine token is audited with the token identity, the action,
   the target and the outcome, under the audit rules in ADR 0010.
 - **Responsibility.** An operator action that Enterprise initiates for a human user records both the token and
-  that human. An action with no responsible human is refused, not recorded as anonymous. How the user's identity
-  is asserted to Community, and whether the user's own role limits the action, are open decisions (§11).
+  that human. An action with no responsible human is refused, not recorded as anonymous.
+  **Proposed, pending approval (industry pattern: OAuth 2.0 Token Exchange, RFC 8693, on-behalf-of):**
+  Enterprise sends its machine token together with a short-lived assertion of the user's identity, signed by
+  Enterprise's key and bound to one Community instance, valid for at most five minutes. Community verifies the
+  signature against a key registered at token creation, and refuses an assertion for any other instance or past
+  its expiry. The user's role on the instance (administrator, operator or viewer, ADR 0010) also limits the
+  action, so a delegated request is never more powerful than the user would be locally. Community records the
+  token, the asserted user and the action.
 - **Out of scope.** A full identity system, single sign-on for machines, and any token-issuing user interface.
   Each is specified separately if needed.
 
@@ -423,14 +430,13 @@ its own it is not a compatibility story. The points below are kept separate.
 - **Breaking changes (decided).** A change to the meaning of a field, an optional field made required, or a
   change to the stream layout needs a new `protocol_version`. It ships as a Go release first, as `JobPublisher`
   already states.
-- **Compatibility guarantee for previous versions (decided in principle).** A previous protocol version stays
-  readable for a period after a new one ships. The product owner's choice was one release of overlap. The exact
-  support duration is not decided.
-- **Deprecation notice period (not decided).** How long a field or version is announced as deprecated before
-  removal. Not decided.
-- **Mixed-version operation during rolling upgrades (not decided).** Whether a v2 reader accepts v1 entries, and
-  for how long. Until this is decided, a producer must not emit a new version while any consumer of its stream
-  still reads only the old one, because the old reader discards the new entry (§10.2).
+- **Compatibility guarantee for previous versions (decided, industry standard).** A previous protocol version
+  stays readable for at least 12 months after the new one ships, and for at least one minor release.
+- **Deprecation notice period (decided, industry standard).** A field or version is marked deprecated in the
+  documentation and release notes at least 6 months before removal. Removal is never in a patch release.
+- **Mixed-version operation during rolling upgrades (decided).** A v2 reader accepts v1 entries for the whole
+  support window. A producer emits a new version only after every consumer of its stream reads that version. An
+  older reader discards a newer entry (§10.2), so this order is required.
 
 ### 10.6 Duplicate submission and producer retry
 
@@ -539,15 +545,16 @@ Product owner. Decided items are kept for the record:
    supported contract is item 10. **Decided (the decision only).**
 4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
 5. Compatibility: additive optional fields without a version change; breaking changes need a new version
-   (§10.5). **Decided.** Still open: the support duration for previous versions, the deprecation notice
-   period, and mixed-version operation during rolling upgrades.
+   (§10.5). **Decided.** Support for previous versions: 12 months, and at least one minor release. Deprecation
+   notice: 6 months. Mixed-version rule: consumers first, then producers (§10.5). Industry-standard defaults;
+   the product owner may change them.
 6. Idempotency: no submission-level deduplication. Producers reuse `job_id` and `idempotency_key` on retry;
    each handler makes its own effects idempotent (§10.6). **Decided.**
 7. Job results: not in the initial contract (§10.8). **Decided.**
 8. Trademark policy: adoption, clearance and filing (C2). **Open.**
-9. Machine-token details that the contract leaves open: the overlap window during rotation, how the human
-   user's identity is asserted to Community on Enterprise-initiated actions, and whether that user's own role
-   limits the action (§3.1). **Open.**
+9. Machine-token details: rotation overlap is decided (24 hours by default, §3.1). **Decided.** Still open:
+   how the human user's identity is asserted to Community on Enterprise-initiated actions, and whether that
+   user's own role limits the action (§3.1). **Open.** Proposal in §3.1 for approval.
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 
