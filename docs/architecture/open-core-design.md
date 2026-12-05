@@ -528,7 +528,7 @@ beyond its shape.
 
 | Step | Work | Changes behaviour? | Needs |
 |---|---|---|---|
-| D1 | Approve this decision: format, location, enforcement, versioning | No | Product owner |
+| D1 | Approve this decision: format, location, enforcement, versioning. **Approved by the product owner.** | No | Product owner |
 | D2 | Write the schema and fixtures for `provider.fetch-and-store`, version 1 | No | D1 |
 | D3 | The PHP publisher validates against the schema, replacing its hand-written checks | Publisher only | D2; a PHP validator dependency |
 | D4 | The runner validates and discards a bad payload as a permanent rejection | Yes: retry becomes discard | D2; a Go validator dependency; measurement |
@@ -558,8 +558,9 @@ Product owner. Decided items are kept for the record:
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location
-    `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10, step D1). **Open.** Approval also needed
-    for the new validator dependencies and for the behaviour change in the runner.
+    `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10). **Decided: step D1 approved** (format,
+    location, enforcement and versioning). **Open:** the validator dependency for the Go runner and for PHP, and the
+    runner behaviour change (retry becomes discard), which each need their own approval before D3 and D4.
 
 Still open for the product owner: items 5, 8, 9, 10 and 11 above, and the trigger for reconsidering Option B
 (item 1).
