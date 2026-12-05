@@ -23,6 +23,7 @@ describe('pipelineRows', () => {
         failed: '2',
         discarded: '1',
         deadLettered: '4',
+        backlog: 'unread',
         deadLetteredWaiting: true,
       },
     ])
@@ -53,5 +54,21 @@ describe('windowNote', () => {
     expect(windowNote('lifetime')).toBe('since the record was created')
     expect(windowNote('process')).toBe('since this process started')
     expect(windowNote('weekly')).toBe('')
+  })
+})
+
+describe('pipelineRows backlog', () => {
+  it('prints the backlog the stream holds now', () => {
+    const [row] = pipelineRows(report([{ ...provider, dead_letter_backlog: { total: 3, window: 'current' } }]))
+    expect(row.backlog).toBe('3')
+  })
+
+  it('says unread, not zero, when the service could not read the backlog', () => {
+    const [row] = pipelineRows(report([{ ...provider, dead_letter_backlog: undefined }]))
+    expect(row.backlog).toBe('unread')
+  })
+
+  it('names the current window', () => {
+    expect(windowNote('current')).toBe('in the stream now')
   })
 })

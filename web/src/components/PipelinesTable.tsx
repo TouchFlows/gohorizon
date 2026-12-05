@@ -14,6 +14,7 @@ export default function PipelinesTable({ rows }: { rows: PipelineRow[] }) {
           <th className="num">Failed</th>
           <th className="num">Discarded</th>
           <th className="num">Dead-lettered</th>
+          <th className="num">Backlog</th>
         </tr>
         <tr className="muted">
           <th />
@@ -21,6 +22,7 @@ export default function PipelinesTable({ rows }: { rows: PipelineRow[] }) {
           <th className="num">{windowNote('process')}</th>
           <th className="num">{windowNote('lifetime')}</th>
           <th className="num">{windowNote('lifetime')}</th>
+          <th className="num">{windowNote('current')}</th>
         </tr>
       </thead>
       <tbody>
@@ -33,6 +35,7 @@ export default function PipelinesTable({ rows }: { rows: PipelineRow[] }) {
             <td className="num">
               {row.deadLetteredWaiting ? <strong>{row.deadLettered} waiting</strong> : row.deadLettered}
             </td>
+            <td className="num">{row.backlog}</td>
           </tr>
         ))}
       </tbody>
