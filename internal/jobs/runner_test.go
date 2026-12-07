@@ -17,12 +17,14 @@ import (
 // fakeStream stands in for Redis. Reads are served from batches, claims from claimed, and an
 // empty read waits like a real blocking read would, so a runner's loop is observable.
 type fakeStream struct {
-	mu      sync.Mutex
-	ensures int
-	batches [][]redis.StreamMessage
-	claimed []redis.StreamMessage
-	acks    []string
-	ackErr  error
+	mu sync.Mutex
+	// changeOnRead replaces the stored payload of the next dead entry read, as a concurrent write would.
+	changeOnRead string
+	ensures      int
+	batches      [][]redis.StreamMessage
+	claimed      []redis.StreamMessage
+	acks         []string
+	ackErr       error
 	// handled and discarded stand in for the records that outlive the runner: the same fake
 	// across two runners is the restart, and each *Err is a Redis that cannot write its step.
 	handled    int
@@ -155,6 +157,10 @@ func (f *fakeStream) DeadJobPayload(_ context.Context, _, id string) (string, st
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	entry, ok := f.dead[id]
+	if ok && f.changeOnRead != "" {
+		f.dead[id] = deadEntry{payload: f.changeOnRead, sourceID: entry.sourceID}
+		f.changeOnRead = ""
+	}
 	return entry.payload, entry.sourceID, ok, nil
 }
 
@@ -162,8 +168,11 @@ func (f *fakeStream) RequeueDeadJob(_ context.Context, _, id, payload string) (s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	entry, ok := f.dead[id]
-	if !ok || entry.payload != payload {
+	if !ok {
 		return "", false, nil
+	}
+	if entry.payload != payload {
+		return "", false, redis.ErrDeadJobChanged
 	}
 	delete(f.dead, id)
 	f.requeued = append(f.requeued, id)
@@ -856,6 +865,26 @@ func TestRequeueDeadJobRefusesWhatTheRunnerWouldDiscard(t *testing.T) {
 				t.Errorf("requeued %v, left %v; a refused entry must stay where it is", streams.requeued, streams.dead)
 			}
 		})
+	}
+}
+
+func TestRequeueDeadJobReportsAnEntryThatChangedAfterItWasRead(t *testing.T) {
+	stored, err := json.Marshal(validEnvelope())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	runner, streams := deadRunner(t, string(stored))
+	streams.changeOnRead = `{"protocol_version":1,"job_id":"replaced"}`
+
+	_, _, err = runner.RequeueDeadJob(context.Background(), "9-0")
+	if !errors.Is(err, ErrDeadJobChanged) {
+		t.Fatalf("RequeueDeadJob = %v; want ErrDeadJobChanged", err)
+	}
+	if errors.Is(err, ErrDeadJobNotFound) {
+		t.Errorf("RequeueDeadJob reported the entry as gone; it is still there")
+	}
+	if len(streams.requeued) != 0 {
+		t.Errorf("requeued %v, want nothing moved", streams.requeued)
 	}
 }
 
