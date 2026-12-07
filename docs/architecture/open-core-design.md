@@ -179,8 +179,11 @@ come first:
    authenticates human operators with sessions and CSRF double-submit, and no credential exists for another
    program yet, so the token store and its rotation are new work. Mutual TLS was not chosen. Community keeps
    its local authentication unchanged.
-3. **Instance identity.** The manager must tell instances apart. Whether an instance reports a stable
-   identifier today is **to verify** against `internal/health` and the capability descriptor (ADR 0014).
+3. **Instance identity.** The manager must tell instances apart. Before this change an instance reported no
+   stable identifier: the health report and the capability descriptor carried only configured names, a start
+   instant that changes on every restart, and a count shared by every instance of an application. Each instance
+   now keeps a random version-4 UUID beside its storage database and publishes it as `instance_id` in the health
+   report (PR #44). The capability descriptor (ADR 0014) is the application's own answer, so it does not carry it.
 
 **Machine token contract (specified, not implemented).** The security properties below are the required
 contract. Implementing them is a separate phase that needs its own approval. This section does not design a
@@ -574,6 +577,6 @@ Legal (counsel):
 
 Engineering verification (no decision needed; do before the relevant phase):
 
-1. Whether an instance reports a stable identifier (§3.1, item 3).
+1. Whether an instance reports a stable identifier (§3.1, item 3). **Verified:** it did not; now `instance_id` in the health report (PR #44).
 2. The lost-reply dead-letter case (§10.7) is covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice` (PR #18).
 3. Operator actions for native dead letters (§10.7).
