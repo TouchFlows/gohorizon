@@ -998,3 +998,34 @@ func TestPurgeSeedsTheCountBeforeRemovingOnAStreamThatPredatesIt(t *testing.T) {
 		t.Errorf("DeadLetteredJobs = %d, want the 2 that were dead-lettered before the purge", got)
 	}
 }
+
+// TestDeadJobsListsNewestFirstAndTheLimit checks the listing against Redis: newest first, each entry
+// with its source, and a limit that cuts the list rather than reading all of it.
+func TestDeadJobsListsNewestFirstAndTheLimit(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	_, dead, _ := mustDeadKeys(t, client.keys, pipeline)
+	deadLetterOne(t, client, pipeline, group, "job-a")
+	deadLetterOne(t, client, pipeline, group, "job-b")
+
+	oldestFirst, err := client.rdb.XRange(ctx, dead, "-", "+").Result()
+	if err != nil || len(oldestFirst) != 2 {
+		t.Fatalf("dead-letter stream holds %d entries (err %v), want two", len(oldestFirst), err)
+	}
+	listed, err := client.DeadJobs(ctx, pipeline, 10)
+	if err != nil {
+		t.Fatalf("DeadJobs: %v", err)
+	}
+	if len(listed) != 2 || listed[0].ID != oldestFirst[1].ID || listed[1].ID != oldestFirst[0].ID {
+		t.Fatalf("DeadJobs = %v, want the two entries newest first", listed)
+	}
+	for _, entry := range listed {
+		if entry.SourceID == "" {
+			t.Errorf("entry %s names no source", entry.ID)
+		}
+	}
+	newest, err := client.DeadJobs(ctx, pipeline, 1)
+	if err != nil || len(newest) != 1 || newest[0].ID != oldestFirst[1].ID {
+		t.Fatalf("DeadJobs with limit 1 = %v (err %v), want only the newest", newest, err)
+	}
+}

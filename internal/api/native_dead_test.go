@@ -216,3 +216,78 @@ func TestDescriptorOffersNativeActionsOnlyWithANativePipeline(t *testing.T) {
 		t.Errorf("operations with an unreadable application = %v, want the native operations still offered", unreadable)
 	}
 }
+
+// nativeListing reads the dead-entry listing of one pipeline with the session the test signed in with.
+func nativeListing(handler http.Handler, pipeline, query string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/native/"+pipeline+"/dead"+query, nil)
+	request.RemoteAddr = "192.0.2.10:5555"
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder
+}
+
+// TestDeadJobListingAnswersEverySignedInRoleWithoutPayloads checks that a viewer may read the listing,
+// that each entry is named by its id, source and attempts, and that no other field leaves the service.
+func TestDeadJobListingAnswersEverySignedInRoleWithoutPayloads(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleViewer)
+	provider.nativePipelines = []string{testNativePipeline}
+	provider.deadEntries = []jobs.DeadJob{{ID: testDeadEntry, SourceID: "4-0", Attempts: 3}}
+	session, _ := signInForAdmin(t, handler)
+
+	recorder := nativeListing(handler, testNativePipeline, "", session)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body)
+	}
+	if provider.deadLimit != defaultNativeDeadLimit {
+		t.Errorf("limit = %d, want the default %d", provider.deadLimit, defaultNativeDeadLimit)
+	}
+	var answer struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(answer.Entries) != 1 || answer.Entries[0]["id"] != testDeadEntry || answer.Entries[0]["source_id"] != "4-0" {
+		t.Fatalf("entries = %v, want the dead entry with its source", answer.Entries)
+	}
+	for key := range answer.Entries[0] {
+		if key != "id" && key != "source_id" && key != "attempts" {
+			t.Errorf("entry carries %q; the listing names only id, source_id and attempts", key)
+		}
+	}
+}
+
+// TestDeadJobListingRefusesAnUnknownPipelineAndABadLimit checks that a bad request is answered before
+// the service reads the dead-letter stream, and that an unknown pipeline is a 404.
+func TestDeadJobListingRefusesAnUnknownPipelineAndABadLimit(t *testing.T) {
+	cases := []struct {
+		name, query string
+		err         error
+		status      int
+		calls       int
+	}{
+		{name: "an unknown pipeline", query: "", err: fmt.Errorf("%w: %q", jobs.ErrNoNativePipeline, "other"), status: http.StatusNotFound, calls: 1},
+		{name: "a limit of zero", query: "?limit=0", status: http.StatusBadRequest, calls: 0},
+		{name: "a limit over the maximum", query: "?limit=201", status: http.StatusBadRequest, calls: 0},
+		{name: "a limit that is not a number", query: "?limit=ten", status: http.StatusBadRequest, calls: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, provider, _ := adminRouter(t, auth.RoleViewer)
+			provider.nativePipelines = []string{testNativePipeline}
+			provider.deadErr = tc.err
+			session, _ := signInForAdmin(t, handler)
+
+			recorder := nativeListing(handler, testNativePipeline, tc.query, session)
+			if recorder.Code != tc.status {
+				t.Fatalf("status = %d, want %d (body %s)", recorder.Code, tc.status, recorder.Body)
+			}
+			if provider.deadCalls != tc.calls {
+				t.Errorf("the service was asked %d time(s), want %d", provider.deadCalls, tc.calls)
+			}
+		})
+	}
+}

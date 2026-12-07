@@ -19,6 +19,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 )
 
@@ -63,6 +64,8 @@ type Provider interface {
 	RequeueDeadJob(ctx context.Context, pipeline, id string) (requeued, sourceID string, err error)
 	// PurgeDeadJob removes one dead-lettered entry of a native pipeline (docs/adr/0017).
 	PurgeDeadJob(ctx context.Context, pipeline, id string) error
+	// DeadJobs lists the newest dead-lettered entries of a native pipeline, without payloads (docs/adr/0017).
+	DeadJobs(ctx context.Context, pipeline string, limit int) ([]jobs.DeadJob, error)
 }
 
 // defaultHistoryWindows is the range the metrics endpoint answers when no `from` is
@@ -164,6 +167,7 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 					requireCSRF(store, audit.ActionNativeJobPurge, auditor),
 					requireCapability(provider, "native_job_purge", audit.ActionNativeJobPurge, store, auditor),
 				).Delete("/native/{pipeline}/dead/{job}", purgeDeadJob(provider, store, log, auditor))
+				r.Get("/native/{pipeline}/dead", nativeDeadJobs(provider, log))
 				// Re-reading the descriptor is what someone asks for right after repairing a
 				// deployment. It answers with the document a GET would, and it is deliberately not
 				// gated on the descriptor: the deployment presented as read-only is exactly the one

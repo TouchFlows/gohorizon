@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -23,6 +24,52 @@ func nativeJobIdentity(w http.ResponseWriter, r *http.Request) (string, string, 
 		return "", "", false
 	}
 	return pipeline, identity, true
+}
+
+const (
+	defaultNativeDeadLimit = 50
+	maxNativeDeadLimit     = 200
+)
+
+// nativeDeadEntry is one dead entry as the listing names it. The payload and the failure reason are
+// left out: the operator chooses an entry by its id, and the reason can carry the job's data.
+type nativeDeadEntry struct {
+	ID       string `json:"id"`
+	SourceID string `json:"source_id"`
+	Attempts int    `json:"attempts"`
+}
+
+// nativeDeadJobs lists the newest dead-lettered entries of a native pipeline, so an operator can
+// choose one to requeue or purge (docs/adr/0017). Reading is open to every signed-in role.
+func nativeDeadJobs(provider Provider, log *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pipeline := strings.TrimSpace(chi.URLParam(r, "pipeline"))
+		limit := defaultNativeDeadLimit
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > maxNativeDeadLimit {
+				writeError(w, http.StatusBadRequest, "limit must be between 1 and "+strconv.Itoa(maxNativeDeadLimit))
+				return
+			}
+			limit = parsed
+		}
+		entries, err := provider.DeadJobs(r.Context(), pipeline, limit)
+		if err != nil {
+			if errors.Is(err, jobs.ErrNoNativePipeline) {
+				writeError(w, http.StatusNotFound, "the service runs no native pipeline named "+pipeline)
+				return
+			}
+			log.Warn("list native dead jobs", "pipeline", pipeline, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "the dead-letter stream cannot be read")
+			return
+		}
+		listed := make([]nativeDeadEntry, 0, len(entries))
+		for _, entry := range entries {
+			listed = append(listed, nativeDeadEntry{ID: entry.ID, SourceID: entry.SourceID, Attempts: entry.Attempts})
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"pipeline": pipeline, "entries": listed})
+	}
 }
 
 // requeueDeadJob moves one dead-lettered entry of a native pipeline back to its job stream

@@ -5,15 +5,19 @@ import {
   HistoryUnavailable,
   Unauthorized,
   deleteFailedJob,
+  fetchDeadJobs,
   fetchFailedJobs,
   fetchHistory,
   fetchJobs,
   isCapabilities,
+  isDeadJobPage,
   isFailedJobPage,
   isHealthReport,
   isHistory,
   isJobPage,
   rereadCapabilities,
+  purgeDeadJob,
+  requeueDeadJob,
   retryFailedJob,
 } from './api'
 
@@ -371,5 +375,88 @@ describe('failed list refusals', () => {
   it('never leaves the reason empty, so the screen has something to say', () => {
     expect(new FailedJobsUnavailable('  ').reason).toBe('the service did not say why')
     expect(new FailedJobsUnavailable('').message).toBe('the service did not say why')
+  })
+})
+
+const deadEntry = { id: '1733572800000-0', source_id: '1733572700000-0', attempts: 3 }
+
+describe('isDeadJobPage', () => {
+  it('accepts a listing of entries by id, source and attempts', () => {
+    expect(isDeadJobPage({ pipeline: 'provider', entries: [deadEntry] })).toBe(true)
+    expect(isDeadJobPage({ pipeline: 'provider', entries: [] })).toBe(true)
+  })
+
+  it('refuses an entry without its id, source or attempts', () => {
+    expect(isDeadJobPage({ pipeline: 'provider', entries: [{ id: '1-0', attempts: 3 }] })).toBe(false)
+    expect(isDeadJobPage({ pipeline: 'provider', entries: [{ ...deadEntry, attempts: '3' }] })).toBe(false)
+    expect(isDeadJobPage({ pipeline: 'provider' })).toBe(false)
+  })
+})
+
+describe('native dead-letter requests', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function answer(status: number, body: unknown) {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => ({
+      status,
+      json: async () => body,
+    }) as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('reads the newest fifty entries of the chosen pipeline', async () => {
+    const fetchMock = answer(200, { pipeline: 'provider', entries: [deadEntry] })
+
+    await expect(fetchDeadJobs('provider')).resolves.toEqual({ pipeline: 'provider', entries: [deadEntry] })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/native/provider/dead?limit=50')
+  })
+
+  it('names the refusal the service gives for a pipeline it does not run', async () => {
+    answer(404, { error: 'the service runs no native pipeline named nope' })
+
+    await expect(fetchDeadJobs('nope')).rejects.toThrow('the service runs no native pipeline named nope')
+  })
+
+  it('refuses a listing that is not a page of dead jobs', async () => {
+    answer(200, { pipeline: 'provider', entries: 'none' })
+
+    await expect(fetchDeadJobs('provider')).rejects.toThrow('did not return a page of dead jobs')
+  })
+
+  it('requeues one entry with a POST and answers with the new entry', async () => {
+    vi.stubGlobal('document', { cookie: 'gohorizon_csrf=token-2' })
+    const fetchMock = answer(202, { pipeline: 'provider', job: deadEntry.id, requeued: '1733572900000-0' })
+
+    await expect(requeueDeadJob('provider', deadEntry.id)).resolves.toBe('1733572900000-0')
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/provider/dead/${deadEntry.id}/requeue`)
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
+  })
+
+  it('purges one entry with a DELETE', async () => {
+    vi.stubGlobal('document', { cookie: 'gohorizon_csrf=token-2' })
+    const fetchMock = answer(200, { pipeline: 'provider', job: deadEntry.id })
+
+    await expect(purgeDeadJob('provider', deadEntry.id)).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/provider/dead/${deadEntry.id}`)
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('DELETE')
+  })
+
+  it('reports a purge of an entry that is already gone as a 404 the caller can tell apart', async () => {
+    vi.stubGlobal('document', { cookie: '' })
+    answer(404, { error: 'the dead-letter stream no longer holds 1-0' })
+
+    const failure = await purgeDeadJob('provider', '1-0').catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(AdminActionError)
+    expect((failure as AdminActionError).status).toBe(404)
+  })
+
+  it('ends the session when a native action is answered 401', async () => {
+    vi.stubGlobal('document', { cookie: '' })
+    answer(401, { error: 'sign in' })
+
+    await expect(requeueDeadJob('provider', deadEntry.id)).rejects.toBeInstanceOf(Unauthorized)
   })
 })

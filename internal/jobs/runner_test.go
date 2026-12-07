@@ -933,3 +933,13 @@ func TestRecordHandledNeverMovesBack(t *testing.T) {
 		t.Errorf("Handled = %d after 7, want 7", got)
 	}
 }
+
+func (f *fakeStream) DeadJobs(context.Context, string, int) ([]redis.DeadEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	listed := make([]redis.DeadEntry, 0, len(f.dead))
+	for id, entry := range f.dead {
+		listed = append(listed, redis.DeadEntry{ID: id, SourceID: entry.sourceID, Attempts: 1})
+	}
+	return listed, nil
+}

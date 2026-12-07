@@ -37,6 +37,16 @@ func (s *Service) PurgeDeadJob(ctx context.Context, pipeline, id string) error {
 	return runner.PurgeDeadJob(ctx, id)
 }
 
+// DeadJobs lists the newest dead-lettered entries of a native pipeline, without their payloads
+// (docs/adr/0017).
+func (s *Service) DeadJobs(ctx context.Context, pipeline string, limit int) ([]jobs.DeadJob, error) {
+	runner, err := s.nativeRunner(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	return runner.ListDeadJobs(ctx, limit)
+}
+
 // nativeRunner finds the runner for a pipeline name, so an unknown name is refused before Redis is
 // touched.
 func (s *Service) nativeRunner(pipeline string) (*jobs.Runner, error) {

@@ -11,9 +11,10 @@ import Queues from './pages/Queues'
 import Workers from './pages/Workers'
 import Jobs from './pages/Jobs'
 import Failed from './pages/Failed'
+import DeadLetters from './pages/DeadLetters'
 import Metrics from './pages/Metrics'
 
-const navigation: Route[] = ['overview', 'queues', 'workers', 'jobs', 'failed', 'metrics']
+const navigation: Route[] = ['overview', 'queues', 'workers', 'jobs', 'failed', 'dead', 'metrics']
 
 function useRoute(): Route {
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash))
@@ -132,6 +133,8 @@ function Dashboard({ route, user, role, onSignOut, onExpired }: DashboardProps) 
             reread={reread}
             canReread={canReread}
           />
+        ) : route === 'dead' ? (
+          <DeadLetters report={report} canAct={user !== null} capabilities={capabilities} />
         ) : route === 'metrics' ? (
           <Metrics report={report} capabilities={capabilities} />
         ) : (

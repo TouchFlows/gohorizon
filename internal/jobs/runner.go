@@ -81,6 +81,8 @@ type Stream interface {
 	RequeueDeadJob(ctx context.Context, pipeline, id, payload string) (requeued string, moved bool, err error)
 	// PurgeDeadJob removes one dead-lettered entry, reporting whether it was there (docs/adr/0017).
 	PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, error)
+	// DeadJobs lists the newest dead-lettered entries of this pipeline, without their payloads.
+	DeadJobs(ctx context.Context, pipeline string, limit int) ([]redis.DeadEntry, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -246,6 +248,15 @@ func (r *Runner) RequeueDeadJob(ctx context.Context, id string) (requeued, sourc
 		return "", "", ErrDeadJobNotFound
 	}
 	return requeued, sourceID, nil
+}
+
+// DeadJob is one dead-lettered entry as the native-job listing shows it.
+type DeadJob = redis.DeadEntry
+
+// ListDeadJobs lists the newest dead-lettered entries of this pipeline, without their payloads, so an
+// operator can choose one to requeue or purge (docs/adr/0017).
+func (r *Runner) ListDeadJobs(ctx context.Context, limit int) ([]DeadJob, error) {
+	return r.streams.DeadJobs(ctx, r.spec.Pipeline, limit)
 }
 
 // PurgeDeadJob removes one dead-lettered entry, and nothing else (docs/adr/0017).

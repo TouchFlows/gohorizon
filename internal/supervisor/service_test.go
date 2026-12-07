@@ -2904,6 +2904,10 @@ func (f *fixtureJobsStream) RequeueDeadJob(context.Context, string, string, stri
 	return "", false, nil
 }
 
+func (f *fixtureJobsStream) DeadJobs(context.Context, string, int) ([]redis.DeadEntry, error) {
+	return nil, nil
+}
+
 func (f *fixtureJobsStream) PurgeDeadJob(context.Context, string, string) (bool, error) {
 	return false, nil
 }

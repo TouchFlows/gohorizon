@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -485,4 +486,31 @@ func (c *Client) PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, e
 		return false, fmt.Errorf("purge dead job %s from %s: %w", id, dead, err)
 	}
 	return removed == 1, nil
+}
+
+// DeadEntry is one dead-lettered entry as listed: its id, the id it had on the job stream, how many
+// attempts it used and why it was dead-lettered. Its payload is not listed (docs/adr/0017).
+type DeadEntry struct {
+	ID       string
+	SourceID string
+	Attempts int
+}
+
+// DeadJobs lists up to limit of the newest dead-lettered entries, newest first.
+func (c *Client) DeadJobs(ctx context.Context, pipeline string, limit int) ([]DeadEntry, error) {
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := c.rdb.XRevRangeN(ctx, dead, "+", "-", int64(limit)).Result()
+	if err != nil {
+		return nil, fmt.Errorf("list dead jobs in %s: %w", dead, err)
+	}
+	listed := make([]DeadEntry, 0, len(entries))
+	for _, entry := range entries {
+		source, _ := entry.Values["source_id"].(string)
+		attempts, _ := strconv.Atoi(fmt.Sprint(entry.Values["attempts"]))
+		listed = append(listed, DeadEntry{ID: entry.ID, SourceID: source, Attempts: attempts})
+	}
+	return listed, nil
 }
