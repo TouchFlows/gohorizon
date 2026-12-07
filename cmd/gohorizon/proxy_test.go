@@ -15,6 +15,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/api"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 )
 
@@ -181,6 +182,10 @@ func (idleProvider) NativePipelines() []string { return nil }
 
 func (idleProvider) RequeueDeadJob(context.Context, string, string) (string, string, error) {
 	return "", "", errors.New("this test computes nothing")
+}
+
+func (idleProvider) DeadJobs(context.Context, string, int) ([]jobs.DeadJob, error) {
+	return nil, nil
 }
 
 func (idleProvider) PurgeDeadJob(context.Context, string, string) error {

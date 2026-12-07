@@ -14,6 +14,7 @@ import (
 
 	"github.com/gohorizon/gohorizon/internal/adapter"
 	"github.com/gohorizon/gohorizon/internal/health"
+	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 )
 
@@ -48,6 +49,10 @@ type stubProvider struct {
 	requeueNew      string
 	requeueSource   string
 	requeueErr      error
+	deadEntries     []jobs.DeadJob
+	deadErr         error
+	deadLimit       int
+	deadCalls       int
 	purgeErr        error
 	requeued        []string
 	purged          []string
@@ -594,6 +599,12 @@ func TestHealthStillReportsLockDegradation(t *testing.T) {
 }
 
 func (s *stubProvider) NativePipelines() []string { return s.nativePipelines }
+
+func (s *stubProvider) DeadJobs(_ context.Context, _ string, limit int) ([]jobs.DeadJob, error) {
+	s.deadCalls++
+	s.deadLimit = limit
+	return s.deadEntries, s.deadErr
+}
 
 func (s *stubProvider) RequeueDeadJob(_ context.Context, pipeline, id string) (string, string, error) {
 	s.requeued = append(s.requeued, pipeline+"/"+id)
