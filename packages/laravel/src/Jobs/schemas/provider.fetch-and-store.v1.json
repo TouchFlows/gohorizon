@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "provider.fetch-and-store payload, version 1",
+  "description": "The business payload of the provider.fetch-and-store handler. source and record_id are measured in bytes by the runner, so a value of 200 bytes or fewer is required; this schema counts characters, so the runner's check is the authoritative bound. Fields this version does not define are ignored by readers.",
+  "type": "object",
+  "required": ["source", "record_id", "data"],
+  "properties": {
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "record_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "data": {}
+  }
+}

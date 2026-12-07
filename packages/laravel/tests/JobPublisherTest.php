@@ -186,6 +186,15 @@ final class JobPublisherTest extends TestCase
         self::assertSame([], $redis->commands, 'a refused payload must not reach Redis');
     }
 
+    public function test_the_bundled_payload_schema_is_the_copy_the_go_runner_reads(): void
+    {
+        self::assertSame(
+            file_get_contents(dirname(__DIR__, 3).'/pkg/jobs/schemas/provider.fetch-and-store/v1.json'),
+            file_get_contents(dirname(__DIR__).'/src/Jobs/schemas/provider.fetch-and-store.v1.json'),
+            'the package schema must stay byte-identical to pkg/jobs/schemas, which the Go runner reads',
+        );
+    }
+
     /**
      * The same fixtures the Go runner's tests read (pkg/jobs/schemas): one set of examples, two suites.
      *
