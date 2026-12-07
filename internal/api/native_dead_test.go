@@ -146,6 +146,7 @@ func TestNativeActionAnswersEachRefusalWithItsStatusAndRecord(t *testing.T) {
 		{name: "an unknown pipeline", err: fmt.Errorf("%w: %q", jobs.ErrNoNativePipeline, "other"), status: http.StatusNotFound},
 		{name: "an entry that is gone", err: jobs.ErrDeadJobNotFound, status: http.StatusNotFound},
 		{name: "an entry the runner would refuse", err: fmt.Errorf("%w: envelope belongs to other-app/x", jobs.ErrDeadJobRefused), status: http.StatusConflict},
+		{name: "an entry that changed after it was read", err: jobs.ErrDeadJobChanged, status: http.StatusConflict},
 		{name: "a store that failed", err: errors.New("redis is down"), status: http.StatusServiceUnavailable},
 	}
 	for _, tc := range cases {

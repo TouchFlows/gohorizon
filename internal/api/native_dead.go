@@ -78,6 +78,10 @@ func nativeJobError(w http.ResponseWriter, r *http.Request, store *auth.Store, l
 		reason := strings.TrimPrefix(err.Error(), jobs.ErrDeadJobRefused.Error()+": ")
 		refuseNativeJob(w, r, store, auditor, action, pipeline, identity, http.StatusConflict,
 			"the job cannot be "+verb+"d: "+reason, "the job cannot be "+verb+"d")
+	case errors.Is(err, jobs.ErrDeadJobChanged):
+		refuseNativeJob(w, r, store, auditor, action, pipeline, identity, http.StatusConflict,
+			"the dead entry "+identity+" changed after it was read, so nothing was "+verb+"d; read it again before deciding",
+			"the dead entry changed since it was read")
 	default:
 		log.Warn("native dead job "+verb, "pipeline", pipeline, "job", identity, "error", err)
 		message := "the service could not " + verb + " the job"

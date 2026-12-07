@@ -381,10 +381,19 @@ func (c *Client) DeadLetterBacklog(ctx context.Context, pipeline string) (int, e
 	return int(count), nil
 }
 
+// ErrDeadJobChanged means the dead-letter entry is still there, but its payload is no longer the one the
+// caller validated, so nothing was requeued in its place.
+var ErrDeadJobChanged = errors.New("dead job changed since it was read")
+
+// requeueChangedReply is what requeueScript answers when the stored payload is not the one the caller
+// validated. The empty reply means the entry is gone.
+const requeueChangedReply = "changed"
+
 // requeueScript moves one dead-lettered entry back to the job stream and removes it from the
 // dead-letter stream, in one step. The payload the caller validated must still be the stored one: an
-// entry that changed, or is gone, is refused rather than requeued in its place. The count is seeded
-// before the entry is removed, like the dead-letter script's.
+// entry that changed is refused with requeueChangedReply, and a gone entry with an empty reply, so
+// neither is requeued in its place. The count is seeded before the entry is removed, like the
+// dead-letter script's.
 var requeueScript = goredis.NewScript(`
 local found = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[1])
 if #found == 0 then
@@ -398,7 +407,7 @@ for i = 1, #fields, 2 do
 	end
 end
 if stored ~= ARGV[2] then
-	return ''
+	return 'changed'
 end
 ` + deadLetterCountLua("KEYS[1]", "KEYS[3]") + `
 local requeued = redis.call('XADD', KEYS[2], '*', 'payload', ARGV[2])
@@ -451,6 +460,9 @@ func (c *Client) RequeueDeadJob(ctx context.Context, pipeline, id, payload strin
 	requeued, err := requeueScript.Run(ctx, c.rdb, []string{dead, stream, lettered}, id, payload).Text()
 	if err != nil {
 		return "", false, fmt.Errorf("requeue dead job %s from %s: %w", id, dead, err)
+	}
+	if requeued == requeueChangedReply {
+		return "", false, ErrDeadJobChanged
 	}
 	if requeued == "" {
 		return "", false, nil

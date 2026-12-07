@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -934,8 +935,8 @@ func TestRequeueRefusesAPayloadThatChangedSinceItWasRead(t *testing.T) {
 	deadLetterOne(t, client, pipeline, group, "job-b")
 	id := onlyDeadID(t, client, dead)
 
-	if _, moved, err := client.RequeueDeadJob(ctx, pipeline, id, "something-else"); err != nil || moved {
-		t.Fatalf("RequeueDeadJob with a changed payload moved %v (err %v); want nothing", moved, err)
+	if _, moved, err := client.RequeueDeadJob(ctx, pipeline, id, "something-else"); !errors.Is(err, ErrDeadJobChanged) || moved {
+		t.Fatalf("RequeueDeadJob with a changed payload moved %v (err %v); want ErrDeadJobChanged and nothing moved", moved, err)
 	}
 	if got := client.rdb.XLen(ctx, dead).Val(); got != 1 {
 		t.Errorf("dead-letter stream holds %d entries, want the refused one kept", got)

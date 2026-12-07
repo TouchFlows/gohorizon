@@ -76,8 +76,8 @@ type Stream interface {
 	// job stream. found is false when the entry is not in the stream.
 	DeadJobPayload(ctx context.Context, pipeline, id string) (payload, sourceID string, found bool, err error)
 	// RequeueDeadJob moves one dead-lettered entry back to the job stream with the payload it was
-	// validated against, returning the new entry's id; moved is false when the entry is gone or
-	// its payload changed (docs/adr/0017).
+	// validated against, returning the new entry's id; moved is false when the entry is gone, and
+	// redis.ErrDeadJobChanged is returned when its payload changed (docs/adr/0017).
 	RequeueDeadJob(ctx context.Context, pipeline, id, payload string) (requeued string, moved bool, err error)
 	// PurgeDeadJob removes one dead-lettered entry, reporting whether it was there (docs/adr/0017).
 	PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, error)
@@ -206,9 +206,12 @@ func (r *Runner) DeadLetterBacklog(ctx context.Context) (int, error) {
 	return r.streams.DeadLetterBacklog(ctx, r.spec.Pipeline)
 }
 
-// ErrDeadJobNotFound means the dead-letter stream holds no such entry, or its payload changed after
-// it was read.
+// ErrDeadJobNotFound means the dead-letter stream holds no such entry any more.
 var ErrDeadJobNotFound = errors.New("dead job not found")
+
+// ErrDeadJobChanged means the entry is still in the dead-letter stream, but its payload is not the one
+// the caller read, so nothing was requeued. The operator reads it again before deciding (docs/adr/0017).
+var ErrDeadJobChanged = errors.New("dead job changed since it was read")
 
 // ErrDeadJobRefused means the entry is there but this runner would not run it, so requeueing it
 // would only dead-letter or discard it again. The wrapped error says why.
@@ -233,6 +236,9 @@ func (r *Runner) RequeueDeadJob(ctx context.Context, id string) (requeued, sourc
 		return "", "", err
 	}
 	requeued, moved, err := r.streams.RequeueDeadJob(ctx, r.spec.Pipeline, id, payload)
+	if errors.Is(err, redis.ErrDeadJobChanged) {
+		return "", "", ErrDeadJobChanged
+	}
 	if err != nil {
 		return "", "", err
 	}
