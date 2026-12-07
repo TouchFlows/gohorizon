@@ -67,6 +67,23 @@ final class JobPublisherTest extends TestCase
         self::assertSame(['source' => 'provider-a', 'record_id' => '12345', 'data' => ['total' => 420]], $envelope['payload']);
     }
 
+    public function test_a_payload_for_another_handler_is_not_checked_against_the_provider_schema(): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        $publisher->publish(
+            'talkwalker-clouds',
+            'talkwalker.cloud',
+            'talkwalker:cloud:1',
+            ['utc' => 1789462283, 'topic' => 'dash-widget', 'value' => ['total' => 42]],
+        );
+
+        $envelope = json_decode($redis->commands[0][4], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('talkwalker.cloud', $envelope['handler']);
+        self::assertSame(['utc' => 1789462283, 'topic' => 'dash-widget', 'value' => ['total' => 42]], $envelope['payload']);
+    }
+
     public function test_a_published_job_is_bounded_by_the_default_attempt_limit(): void
     {
         self::assertSame(5, JobPublisher::DefaultMaxAttempts);

@@ -24,6 +24,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
+	"github.com/gohorizon/gohorizon/internal/jobs/talkwalker"
 	"github.com/gohorizon/gohorizon/internal/supervisor"
 	"github.com/gohorizon/gohorizon/internal/version"
 	"github.com/gohorizon/gohorizon/pkg/jobs"
@@ -119,11 +120,22 @@ func runService(path string, stdout, stderr io.Writer) int {
 	handlers := map[string]jobs.Handler{}
 	closeSinks := func() error { return nil }
 	if app := cfg.Application(); app != nil && len(app.Pipelines) > 0 {
-		handlers, closeSinks, err = provider.NewHandlers(ctx, *app)
+		providerHandlers, closeProvider, err := provider.NewHandlers(ctx, *app)
 		if err != nil {
 			log.Error("the native job runtime is not usable", "error", err)
 			return 1
 		}
+		talkwalkerHandlers, closeTalkwalker, err := talkwalker.NewHandlers(ctx, *app)
+		if err != nil {
+			_ = closeProvider()
+			log.Error("the native job runtime is not usable", "error", err)
+			return 1
+		}
+		for name, handler := range talkwalkerHandlers {
+			providerHandlers[name] = handler
+		}
+		handlers = providerHandlers
+		closeSinks = func() error { return errors.Join(closeProvider(), closeTalkwalker()) }
 	}
 	defer func() {
 		if err := closeSinks(); err != nil {

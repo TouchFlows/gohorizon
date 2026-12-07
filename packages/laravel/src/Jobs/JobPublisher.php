@@ -39,6 +39,8 @@ final class JobPublisher
     /** Equals jobs.MaxIdempotencyKeyLength in internal/jobs/envelope.go. */
     public const MaxKeyBytes = 200;
 
+    private const ProviderHandler = 'provider.fetch-and-store';
+
     private const ProviderPayloadSchema = __DIR__.'/schemas/provider.fetch-and-store.v1.json';
 
     private const Rfc3339Pattern = '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/';
@@ -131,7 +133,11 @@ final class JobPublisher
                 'GoHorizon job payload must be a JSON object: the handler decodes named fields, and a list cannot be decoded'
             );
         }
-        $this->assertPayloadShape($payload);
+        // The provider schema describes the provider handler's payload only. Other handlers check their own
+        // payloads, and the Go handler refuses what its schema does not allow (docs/architecture/job-wire-contract.md §9).
+        if ($handler === self::ProviderHandler) {
+            $this->assertPayloadShape($payload);
+        }
 
         $jobID = (string) Str::ulid();
 
