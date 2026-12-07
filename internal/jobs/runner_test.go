@@ -463,6 +463,44 @@ func TestRunnerDiscardsWhatARedeliveryCannotFix(t *testing.T) {
 	}
 }
 
+// refusingHandler refuses every payload before it runs, and counts the executions it is given.
+type refusingHandler struct {
+	executed atomic.Int32
+}
+
+func (h *refusingHandler) Handle(context.Context, jobs.Envelope) error {
+	h.executed.Add(1)
+	return nil
+}
+
+func (h *refusingHandler) ValidatePayload(json.RawMessage) error {
+	return errors.New("record_id is missing")
+}
+
+// TestRunnerDiscardsAPayloadItsHandlerRefuses: a refused payload is a permanent rejection. It is
+// acknowledged and counted as discarded, never executed, and not counted as a handler failure, which
+// would otherwise retry it.
+func TestRunnerDiscardsAPayloadItsHandlerRefuses(t *testing.T) {
+	streams := &fakeStream{}
+	handler := &refusingHandler{}
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": handler})
+	streams.batches = [][]redis.StreamMessage{{message(t, validEnvelope())}}
+
+	cancel, done := start(t, runner)
+	waitFor(t, time.Second, func() bool { return runner.Stats().Discarded == 1 }, "the refused payload's discard")
+	stop(t, cancel, done)
+
+	if got := handler.executed.Load(); got != 0 {
+		t.Errorf("the handler ran %d times for a payload it refused, want none", got)
+	}
+	if got := streams.acked(); len(got) != 1 {
+		t.Errorf("acks = %v, want the refused entry acknowledged", got)
+	}
+	if got := runner.Stats().Failed; got != 0 {
+		t.Errorf("Failed = %d, want no handler failure for a refused payload", got)
+	}
+}
+
 // TestRunnerBoundsConcurrency proves the pool is the spec's, not one goroutine per entry.
 func TestRunnerBoundsConcurrency(t *testing.T) {
 	streams := &fakeStream{}

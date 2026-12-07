@@ -8,11 +8,14 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/pkg/jobs"
@@ -66,36 +69,10 @@ func (h FetchAndStore) Handle(ctx context.Context, envelope jobs.Envelope) error
 	if h.Sink == nil {
 		return errors.New("the handler has no sink")
 	}
-
-	var payload Payload
-	if err := json.Unmarshal(envelope.Payload, &payload); err != nil {
-		return fmt.Errorf("decode payload: %w", err)
+	payload, observedAt, err := decodePayload(envelope.Payload)
+	if err != nil {
+		return err
 	}
-	if payload.Source == "" {
-		return errors.New("payload requires source")
-	}
-	if len(payload.Source) > maxFieldBytes {
-		return fmt.Errorf("payload source is %d bytes, longer than the %d this handler indexes", len(payload.Source), maxFieldBytes)
-	}
-	if payload.RecordID == "" {
-		return errors.New("payload requires record_id")
-	}
-	if len(payload.RecordID) > maxFieldBytes {
-		return fmt.Errorf("payload record_id is %d bytes, longer than the %d this handler indexes", len(payload.RecordID), maxFieldBytes)
-	}
-	if len(payload.Data) == 0 {
-		return errors.New("payload requires data")
-	}
-
-	observedAt := time.Now().UTC()
-	if payload.ObservedAt != "" {
-		parsed, err := time.Parse(time.RFC3339, payload.ObservedAt)
-		if err != nil {
-			return fmt.Errorf("payload observed_at is not RFC 3339: %w", err)
-		}
-		observedAt = parsed.UTC()
-	}
-
 	return h.Sink.Store(ctx, Record{
 		IdempotencyKey: envelope.IdempotencyKey,
 		Source:         payload.Source,
@@ -103,6 +80,56 @@ func (h FetchAndStore) Handle(ctx context.Context, envelope jobs.Envelope) error
 		Data:           payload.Data,
 		ObservedAt:     observedAt,
 	})
+}
+
+// ValidatePayload refuses a payload before the runner calls Handle, so a payload that no delivery
+// can store is discarded rather than retried (docs/architecture/open-core-design.md §10.10). It runs
+// the published schema, then the handler's own checks: JSON Schema counts characters, so the byte
+// bounds on the identifiers are enforced here as well.
+func (h FetchAndStore) ValidatePayload(raw json.RawMessage) error {
+	instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("decode payload: %w", err)
+	}
+	if err := providerPayloadSchema.Validate(instance); err != nil {
+		return fmt.Errorf("payload does not match its schema: %w", err)
+	}
+	_, _, err = decodePayload(raw)
+	return err
+}
+
+// decodePayload checks the handler's payload rules and reads the observation time, which defaults
+// to now when the payload does not carry one.
+func decodePayload(raw json.RawMessage) (Payload, time.Time, error) {
+	var payload Payload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return Payload{}, time.Time{}, fmt.Errorf("decode payload: %w", err)
+	}
+	if payload.Source == "" {
+		return Payload{}, time.Time{}, errors.New("payload requires source")
+	}
+	if len(payload.Source) > maxFieldBytes {
+		return Payload{}, time.Time{}, fmt.Errorf("payload source is %d bytes, longer than the %d this handler indexes", len(payload.Source), maxFieldBytes)
+	}
+	if payload.RecordID == "" {
+		return Payload{}, time.Time{}, errors.New("payload requires record_id")
+	}
+	if len(payload.RecordID) > maxFieldBytes {
+		return Payload{}, time.Time{}, fmt.Errorf("payload record_id is %d bytes, longer than the %d this handler indexes", len(payload.RecordID), maxFieldBytes)
+	}
+	if len(payload.Data) == 0 {
+		return Payload{}, time.Time{}, errors.New("payload requires data")
+	}
+
+	observedAt := time.Now().UTC()
+	if payload.ObservedAt != "" {
+		parsed, err := time.Parse(time.RFC3339, payload.ObservedAt)
+		if err != nil {
+			return Payload{}, time.Time{}, fmt.Errorf("payload observed_at is not RFC 3339: %w", err)
+		}
+		observedAt = parsed.UTC()
+	}
+	return payload, observedAt, nil
 }
 
 // NewHandlers opens one sink per configured table and returns the handlers this build
