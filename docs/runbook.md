@@ -154,10 +154,13 @@ each entry carries `source_id` (the entry id it had on the jobs stream), `attemp
 last error, cut to 1024 bytes) and `payload` (the job's envelope as JSON, which can hold customer data, so
 read it only as far as the decision needs). `XRANGE <key> - + COUNT 20` lists the newest ones. Find out
 why the handler failed before anything else, because a requeued job that meets the same failure is
-dead-lettered again after the same number of attempts. There is no replay or purge tool yet. A job is
-requeued by hand, with `XADD <jobs key> * payload <envelope JSON>`, and only once a person has decided
-to; its attempts start again at zero, and the handler's unique key makes a repeat of work it already
-committed a no-op. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
+dead-lettered again after the same number of attempts. An operator acts on one entry at a time through the
+API: `POST /api/v1/native/{pipeline}/dead/{job}/requeue` puts the stored payload back on the job stream, and
+`DELETE /api/v1/native/{pipeline}/dead/{job}` removes an entry that should never run. Both need the operator
+role, a CSRF token and the `native_job_requeue` or `native_job_purge` capability, and each writes an audit
+line. A requeue is refused when the stored payload does not decode, and the payload is never edited. Requeue
+only once a person has decided to: its attempts start again at zero, and the handler's unique key makes a
+repeat of work it already committed a no-op. The dashboard has no control for either action yet. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
 trimming the stream no longer lowers it or makes Prometheus read a counter reset. Clearing the alert does not
 remove the entries, and the total keeps its value. Do not trim or delete the stream to clear it anyway: the
 payloads are the only copy of the work, and trimming them loses it (docs/architecture/dead-letter-retention.md).
@@ -171,8 +174,8 @@ they are not being dealt with. If the backlog cannot be read, this alert stays s
 `GoHorizonJobsDeadLetterBacklogUnreadable` fires instead.
 
 **Do:** read the stream as above (`XRANGE <key> - + COUNT 20`) and find out why the entries were not handled.
-There is no replay or purge tool; a requeue is a manual decision, made per entry, as described in
-`GoHorizonJobsDeadLettered`. Trimming the stream to lower the backlog loses the payloads, so do not do it to
+Requeue and purge act on one entry each, through the API described in `GoHorizonJobsDeadLettered`; a
+requeue is a manual decision, made per entry. Trimming the stream to lower the backlog loses the payloads, so do not do it to
 clear this alert.
 
 ## GoHorizonJobsDeadLetterBacklogUnreadable
