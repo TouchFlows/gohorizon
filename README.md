@@ -57,8 +57,9 @@ carries the detail and the architecture decisions behind each item.
   cannot perform, with the reason.
 - **Health and metrics:** read-only `GET /api/v1/health` and a Prometheus scrape at `/metrics`,
   shipping with alerting rules and `promtool` tests.
-- **Dashboard:** a React dashboard at `/` with overview, queues, workers, jobs, failed jobs and
-  metrics screens.
+- **Dashboard:** a React dashboard at `/` with overview, queues, workers, jobs, failed jobs,
+  dead letters and metrics screens. The dead letters screen lists each native pipeline's newest dead
+  entries and offers Requeue and Purge on each (docs/adr/0017).
 - **Laravel package:** `gohorizon/laravel` with configuration, lifecycle telemetry,
   `gohorizon:capabilities`, `gohorizon:inspect` and `gohorizon:failed:list`.
 - **Sign-in and roles:** session authentication with PBKDF2 hashes and `gohorizon passwd`, roles

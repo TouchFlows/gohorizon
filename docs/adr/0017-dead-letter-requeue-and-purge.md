@@ -77,7 +77,7 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
 | Purge exists | **Decided by the product owner: yes.** |
 | Minimum role for requeue and for purge (decision 7) | **Decided by the product owner: `operator` for both.** |
 | Two new public routes, two capability names and two audit actions | Public API, capability descriptor (ADR 0014) and audit vocabulary (ADR 0010). |
-| UI or CLI for the actions | Left open by retention §3; needs a decision before code. |
+| UI or CLI for the actions | Decided by the product owner: the dashboard's Dead letters screen, gated on the descriptor. The API serves scripts. |
 
 ## Open questions
 

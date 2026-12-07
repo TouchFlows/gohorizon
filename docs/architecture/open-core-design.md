@@ -469,7 +469,7 @@ its own it is not a compatibility story. The points below are kept separate.
   the script returns 0, so nothing is copied twice. Covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice`
   in `internal/redis/jobs_test.go`, which runs against a live Redis and fails if the retry copies or counts again.
 - **Operator actions on native dead letters.** Requeue and purge through the API are implemented (PR #41,
-  under ADR 0017, now accepted). The dashboard has no control for them. The Laravel failed-jobs
+  under ADR 0017, now accepted). The dashboard's Dead letters screen offers both. The Laravel failed-jobs
   path is separate.
 - Changing this behaviour would change persisted data and is out of scope.
 

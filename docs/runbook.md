@@ -160,7 +160,7 @@ API: `POST /api/v1/native/{pipeline}/dead/{job}/requeue` puts the stored payload
 role, a CSRF token and the `native_job_requeue` or `native_job_purge` capability, and each writes an audit
 line. A requeue is refused when the stored payload does not decode, and the payload is never edited. Requeue
 only once a person has decided to: its attempts start again at zero, and the handler's unique key makes a
-repeat of work it already committed a no-op. The dashboard has no control for either action yet. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
+repeat of work it already committed a no-op. The dashboard's **Dead letters** screen offers both, each shown only when the descriptor reports it. The total is kept in its own Redis key (`…:jobs:{pipeline}:dead_lettered`), not read from the stream, so
 trimming the stream no longer lowers it or makes Prometheus read a counter reset. Clearing the alert does not
 remove the entries, and the total keeps its value. Do not trim or delete the stream to clear it anyway: the
 payloads are the only copy of the work, and trimming them loses it (docs/architecture/dead-letter-retention.md).
