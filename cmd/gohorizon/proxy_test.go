@@ -176,3 +176,13 @@ func sessionCookieFrom(t *testing.T, cookies []*http.Cookie) *http.Cookie {
 	t.Fatalf("no %s cookie in %v", auth.SessionCookie, cookies)
 	return nil
 }
+
+func (idleProvider) NativePipelines() []string { return nil }
+
+func (idleProvider) RequeueDeadJob(context.Context, string, string) (string, string, error) {
+	return "", "", errors.New("this test computes nothing")
+}
+
+func (idleProvider) PurgeDeadJob(context.Context, string, string) error {
+	return errors.New("this test computes nothing")
+}

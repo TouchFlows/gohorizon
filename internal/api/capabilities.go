@@ -111,11 +111,22 @@ var capabilityOperationNames = []string{
 	"failed_job_retry",
 	"failed_job_delete",
 	"restart_workers",
+	"native_job_requeue",
+	"native_job_purge",
+}
+
+// nativeOperationNames are the operations on GoHorizon's own dead-letter streams. They are offered
+// by this service, not the application, so an unreadable application descriptor does not withhold
+// them (docs/adr/0017).
+var nativeOperationNames = map[string]bool{
+	"native_job_requeue": true,
+	"native_job_purge":   true,
 }
 
 // capabilityOperations is what this service offers against the application, derived from what
 // the descriptor says rather than only from whether it could be read, together with the reason
-// for each operation it withholds.
+// for each operation it withholds. native says whether this service runs a native job pipeline,
+// which is what the native dead-letter operations depend on.
 //
 // A descriptor that cannot be read is read-only as a whole, restart included: the dashboard
 // must never offer an action beside an unexplained failure (docs/adr/0014). A descriptor that
@@ -123,7 +134,7 @@ var capabilityOperationNames = []string{
 // stream has no events to show, and a connection whose driver runs jobs inline or drops them
 // has no queue to count — so those two follow the facts the payload carries. The rest follow
 // the descriptor being readable, because the payload does not describe anything narrower.
-func capabilityOperations(caps adapter.Capabilities, available bool, unavailable string) (map[string]bool, map[string]string) {
+func capabilityOperations(caps adapter.Capabilities, available bool, unavailable string, native bool) (map[string]bool, map[string]string) {
 	operations := make(map[string]bool, len(capabilityOperationNames))
 	reasons := make(map[string]string, len(capabilityOperationNames))
 
@@ -132,8 +143,19 @@ func capabilityOperations(caps adapter.Capabilities, available bool, unavailable
 		reasons[operation] = reason
 	}
 
+	for operation := range nativeOperationNames {
+		if native {
+			operations[operation] = true
+		} else {
+			withhold(operation, "the service runs no native job pipeline")
+		}
+	}
+
 	if !available {
 		for _, operation := range capabilityOperationNames {
+			if nativeOperationNames[operation] {
+				continue
+			}
 			withhold(operation, unavailable)
 		}
 		return operations, reasons
@@ -250,7 +272,7 @@ func capabilities(provider Provider) http.HandlerFunc {
 		// One snapshot for the whole document. Reading the four facts separately would let a
 		// re-read publish between them and leave the page dating an answer it is not printing
 		// (docs/adr/0014).
-		writeDescriptor(w, provider.CapabilityRead())
+		writeDescriptor(w, provider.CapabilityRead(), len(provider.NativePipelines()) > 0)
 	}
 }
 
@@ -283,7 +305,7 @@ func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Lo
 			Address: store.ClientAddress(r),
 			Detail:  capabilityReadResult(read),
 		})
-		writeDescriptor(w, read)
+		writeDescriptor(w, read, len(provider.NativePipelines()) > 0)
 	}
 }
 
@@ -373,7 +395,7 @@ func capabilityReadResult(read health.CapabilityRead) string {
 // writeDescriptor answers with the descriptor computed from one read, so the endpoint and the
 // forced re-read cannot publish two different documents about the same deployment — and every
 // field of this one, the dates included, comes from that single snapshot (docs/adr/0014).
-func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead) {
+func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead, native bool) {
 	caps, err := read.Capabilities, read.Err
 	available := err == nil && caps.Supported()
 	// The same sentence the health report and a refused action publish, so a client cannot
@@ -382,7 +404,7 @@ func writeDescriptor(w http.ResponseWriter, read health.CapabilityRead) {
 	if !available {
 		unavailable = caps.Reason(err)
 	}
-	operations, reasons := capabilityOperations(caps, available, unavailable)
+	operations, reasons := capabilityOperations(caps, available, unavailable, native)
 	response := capabilitiesResponse{
 		Available:             available,
 		ReadOnlySince:         read.ReadOnlySince,

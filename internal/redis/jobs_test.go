@@ -845,3 +845,155 @@ func TestAckedEntriesLeaveTheStream(t *testing.T) {
 		t.Errorf("job stream holds %d entries after a repeat ack, want 1", got)
 	}
 }
+
+// openDeadTest opens a client on a fresh namespace for one pipeline, skipping when Redis is not
+// there, and removes every key it wrote when the test ends.
+func openDeadTest(t *testing.T) (*Client, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("deadtest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	client, err := Open(ctx, Config{Address: "127.0.0.1:6379", DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at 127.0.0.1:6379 is unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		stream, dead, lettered := mustDeadKeys(t, keys, pipeline)
+		handled, _ := keys.JobsHandled(pipeline)
+		discarded, _ := keys.JobsDiscarded(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded).Err()
+		_ = client.Close()
+	})
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	return client, pipeline, group
+}
+
+// onlyDeadID is the id of the one entry in the dead-letter stream, failing the test when there is not
+// exactly one.
+func onlyDeadID(t *testing.T, client *Client, dead string) string {
+	t.Helper()
+	entries, err := client.rdb.XRange(context.Background(), dead, "-", "+").Result()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("dead-letter stream holds %d entries (err %v), want exactly one", len(entries), err)
+	}
+	return entries[0].ID
+}
+
+// TestRequeueMovesTheStoredPayloadBackAndKeepsTheCount checks the requeue against Redis: the payload
+// returns to the job stream as stored, the dead entry is gone, the lifetime count is unchanged, and a
+// second requeue of the same entry moves nothing.
+func TestRequeueMovesTheStoredPayloadBackAndKeepsTheCount(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	stream, dead, _ := mustDeadKeys(t, client.keys, pipeline)
+	deadLetterOne(t, client, pipeline, group, "job-a")
+	id := onlyDeadID(t, client, dead)
+
+	payload, source, found, err := client.DeadJobPayload(ctx, pipeline, id)
+	if err != nil || !found || payload != "job-a" || source == "" {
+		t.Fatalf("DeadJobPayload = %q, %q, %v, %v; want the stored payload and its source", payload, source, found, err)
+	}
+	newID, moved, err := client.RequeueDeadJob(ctx, pipeline, id, payload)
+	if err != nil || !moved || newID == "" {
+		t.Fatalf("RequeueDeadJob = %q, %v, %v; want the entry moved", newID, moved, err)
+	}
+	if got := client.rdb.XLen(ctx, dead).Val(); got != 0 {
+		t.Errorf("dead-letter stream holds %d entries after the requeue, want 0", got)
+	}
+	back, err := client.rdb.XRange(ctx, stream, "-", "+").Result()
+	if err != nil || len(back) != 1 || back[0].Values["payload"] != "job-a" {
+		t.Errorf("job stream after the requeue = %v, %v; want the stored payload once", back, err)
+	}
+	if got := mustCount(t, client, pipeline, "after the requeue"); got != 1 {
+		t.Errorf("DeadLetteredJobs = %d after a requeue, want the lifetime 1", got)
+	}
+	if _, moved, err := client.RequeueDeadJob(ctx, pipeline, id, payload); err != nil || moved {
+		t.Errorf("a second RequeueDeadJob moved %v (err %v); want nothing", moved, err)
+	}
+}
+
+// TestRequeueRefusesAPayloadThatChangedSinceItWasRead checks that the requeue moves only the entry
+// the caller validated, never one that changed in its place.
+func TestRequeueRefusesAPayloadThatChangedSinceItWasRead(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	stream, dead, _ := mustDeadKeys(t, client.keys, pipeline)
+	deadLetterOne(t, client, pipeline, group, "job-b")
+	id := onlyDeadID(t, client, dead)
+
+	if _, moved, err := client.RequeueDeadJob(ctx, pipeline, id, "something-else"); err != nil || moved {
+		t.Fatalf("RequeueDeadJob with a changed payload moved %v (err %v); want nothing", moved, err)
+	}
+	if got := client.rdb.XLen(ctx, dead).Val(); got != 1 {
+		t.Errorf("dead-letter stream holds %d entries, want the refused one kept", got)
+	}
+	if got := client.rdb.XLen(ctx, stream).Val(); got != 0 {
+		t.Errorf("job stream holds %d entries, want none", got)
+	}
+}
+
+// TestPurgeRemovesOneEntryAndKeepsTheCount checks that a purge removes the named entry and nothing
+// else, and that the lifetime count still reads what was dead-lettered.
+func TestPurgeRemovesOneEntryAndKeepsTheCount(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	_, dead, _ := mustDeadKeys(t, client.keys, pipeline)
+	deadLetterOne(t, client, pipeline, group, "job-c")
+	deadLetterOne(t, client, pipeline, group, "job-d")
+	entries, err := client.rdb.XRange(ctx, dead, "-", "+").Result()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("dead-letter stream holds %d entries (err %v), want two", len(entries), err)
+	}
+
+	removed, err := client.PurgeDeadJob(ctx, pipeline, entries[0].ID)
+	if err != nil || !removed {
+		t.Fatalf("PurgeDeadJob = %v, %v; want the entry removed", removed, err)
+	}
+	if got := client.rdb.XLen(ctx, dead).Val(); got != 1 {
+		t.Errorf("dead-letter stream holds %d entries after the purge, want the other one", got)
+	}
+	if got := mustCount(t, client, pipeline, "after the purge"); got != 2 {
+		t.Errorf("DeadLetteredJobs = %d after a purge, want the lifetime 2", got)
+	}
+	if removed, err := client.PurgeDeadJob(ctx, pipeline, entries[0].ID); err != nil || removed {
+		t.Errorf("a second PurgeDeadJob = %v, %v; want nothing removed", removed, err)
+	}
+}
+
+// TestPurgeSeedsTheCountBeforeRemovingOnAStreamThatPredatesIt covers a deployment whose dead-letter
+// entries were written before the durable count existed: the purge must count them first, or the
+// total would fall by the entry it removes.
+func TestPurgeSeedsTheCountBeforeRemovingOnAStreamThatPredatesIt(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	_, dead, lettered := mustDeadKeys(t, client.keys, pipeline)
+	deadLetterOne(t, client, pipeline, group, "job-e")
+	deadLetterOne(t, client, pipeline, group, "job-f")
+	if err := client.rdb.Del(ctx, lettered).Err(); err != nil {
+		t.Fatalf("Del count: %v", err)
+	}
+	entries, err := client.rdb.XRange(ctx, dead, "-", "+").Result()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("dead-letter stream holds %d entries (err %v), want two", len(entries), err)
+	}
+
+	if removed, err := client.PurgeDeadJob(ctx, pipeline, entries[0].ID); err != nil || !removed {
+		t.Fatalf("PurgeDeadJob = %v, %v; want the entry removed", removed, err)
+	}
+	if got := mustCount(t, client, pipeline, "after a purge on a predating stream"); got != 2 {
+		t.Errorf("DeadLetteredJobs = %d, want the 2 that were dead-lettered before the purge", got)
+	}
+}

@@ -584,12 +584,14 @@ func TestCapabilitiesEndpointMatchesTheApplicationsPayload(t *testing.T) {
 	// The descriptor answered, so every operation that runs the package's commands is offered,
 	// and restarting a worker stays the supervisor's own action.
 	wantOperations := map[string]bool{
-		"inspect_queues":    true,
-		"telemetry":         true,
-		"failed_jobs_list":  true,
-		"failed_job_retry":  true,
-		"failed_job_delete": true,
-		"restart_workers":   true,
+		"inspect_queues":     true,
+		"telemetry":          true,
+		"failed_jobs_list":   true,
+		"failed_job_retry":   true,
+		"failed_job_delete":  true,
+		"restart_workers":    true,
+		"native_job_requeue": false,
+		"native_job_purge":   false,
 	}
 	if fmt.Sprint(answer.Operations) != fmt.Sprint(wantOperations) {
 		t.Errorf("operations = %v, want %v", answer.Operations, wantOperations)
@@ -632,12 +634,14 @@ func TestCapabilitiesReportTheApplicationsRefusal(t *testing.T) {
 
 	// Every operation is named and off, so a key that disappeared cannot pass as a refusal.
 	wantOperations := map[string]bool{
-		"inspect_queues":    false,
-		"telemetry":         false,
-		"failed_jobs_list":  false,
-		"failed_job_retry":  false,
-		"failed_job_delete": false,
-		"restart_workers":   false,
+		"inspect_queues":     false,
+		"telemetry":          false,
+		"failed_jobs_list":   false,
+		"failed_job_retry":   false,
+		"failed_job_delete":  false,
+		"restart_workers":    false,
+		"native_job_requeue": false,
+		"native_job_purge":   false,
 	}
 	if fmt.Sprint(answer.Operations) != fmt.Sprint(wantOperations) {
 		t.Errorf("operations = %v, want %v", answer.Operations, wantOperations)
@@ -973,12 +977,14 @@ func TestCapabilitiesReportASchemaThisServiceDoesNotUnderstand(t *testing.T) {
 	}
 
 	wantOperations := map[string]bool{
-		"inspect_queues":    false,
-		"telemetry":         false,
-		"failed_jobs_list":  false,
-		"failed_job_retry":  false,
-		"failed_job_delete": false,
-		"restart_workers":   false,
+		"inspect_queues":     false,
+		"telemetry":          false,
+		"failed_jobs_list":   false,
+		"failed_job_retry":   false,
+		"failed_job_delete":  false,
+		"restart_workers":    false,
+		"native_job_requeue": false,
+		"native_job_purge":   false,
 	}
 	if fmt.Sprint(answer.Operations) != fmt.Sprint(wantOperations) {
 		t.Errorf("operations = %v, want %v", answer.Operations, wantOperations)
@@ -1362,6 +1368,12 @@ func TestCapabilitiesRefreshPublishesTheSameDescriptorAsTheLaunchRead(t *testing
 		t.Error("operations is empty, so the document says nothing about what the deployment can do")
 	}
 	for operation, offered := range launch.Operations {
+		if strings.HasPrefix(operation, "native_job_") {
+			if launch.OperationReasons[operation] != "the service runs no native job pipeline" {
+				t.Errorf("operation_reasons[%q] = %q, want the missing native pipeline", operation, launch.OperationReasons[operation])
+			}
+			continue
+		}
 		if !offered {
 			t.Errorf("operations[%q] = false, want every operation on a readable descriptor (reasons %v)",
 				operation, launch.OperationReasons)

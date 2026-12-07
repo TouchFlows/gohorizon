@@ -55,6 +55,14 @@ type Provider interface {
 	// ForgetFailedJob asks the application to delete one failed job through its own
 	// `queue:forget` command (docs/adr/0012).
 	ForgetFailedJob(ctx context.Context, id string) error
+	// NativePipelines names the native job pipelines this service runs. The native dead-letter
+	// actions are offered when there is at least one (docs/adr/0017).
+	NativePipelines() []string
+	// RequeueDeadJob moves one dead-lettered entry of a native pipeline back to its job stream and
+	// returns the new entry's id (docs/adr/0017).
+	RequeueDeadJob(ctx context.Context, pipeline, id string) (requeued, sourceID string, err error)
+	// PurgeDeadJob removes one dead-lettered entry of a native pipeline (docs/adr/0017).
+	PurgeDeadJob(ctx context.Context, pipeline, id string) error
 }
 
 // defaultHistoryWindows is the range the metrics endpoint answers when no `from` is
@@ -146,6 +154,16 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 					requireCSRF(store, audit.ActionFailedJobDelete, auditor),
 					requireCapability(provider, "failed_job_delete", audit.ActionFailedJobDelete, store, auditor),
 				).Delete("/failed/{job}", deleteFailedJob(provider, store, log, auditor))
+				r.With(
+					requireRole(store, auth.RoleOperator, audit.ActionNativeJobRequeue, auditor),
+					requireCSRF(store, audit.ActionNativeJobRequeue, auditor),
+					requireCapability(provider, "native_job_requeue", audit.ActionNativeJobRequeue, store, auditor),
+				).Post("/native/{pipeline}/dead/{job}/requeue", requeueDeadJob(provider, store, log, auditor))
+				r.With(
+					requireRole(store, auth.RoleOperator, audit.ActionNativeJobPurge, auditor),
+					requireCSRF(store, audit.ActionNativeJobPurge, auditor),
+					requireCapability(provider, "native_job_purge", audit.ActionNativeJobPurge, store, auditor),
+				).Delete("/native/{pipeline}/dead/{job}", purgeDeadJob(provider, store, log, auditor))
 				// Re-reading the descriptor is what someone asks for right after repairing a
 				// deployment. It answers with the document a GET would, and it is deliberately not
 				// gated on the descriptor: the deployment presented as read-only is exactly the one
@@ -378,7 +396,7 @@ func reportedRefusal(provider Provider, operation string) string {
 	}
 	// The same derivation the descriptor publishes, so a caller refused here reads exactly what
 	// the dashboard would have said about the missing screen.
-	operations, reasons := capabilityOperations(caps, true, "")
+	operations, reasons := capabilityOperations(caps, true, "", len(provider.NativePipelines()) > 0)
 	if operations[operation] {
 		return ""
 	}
@@ -402,7 +420,7 @@ func requireCapability(provider Provider, operation, action string, store *auth.
 			}
 			// The same derivation the descriptor publishes, so a caller refused here is told
 			// exactly what the dashboard would have said about the missing control.
-			operations, reasons := capabilityOperations(caps, available, unavailable)
+			operations, reasons := capabilityOperations(caps, available, unavailable, len(provider.NativePipelines()) > 0)
 			if operations[operation] {
 				next.ServeHTTP(w, r)
 				return

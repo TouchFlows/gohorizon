@@ -1965,7 +1965,9 @@ test.describe('the dashboard against the real binary', () => {
     expect(capabilities.available).toBe(false)
     expect(capabilities.error).toContain(nocapsReason)
     // Every control is withheld, restart included: the deployment is read-only until the
-    // package is repaired, so no screen offers an action beside the unexplained failure.
+    // package is repaired, so no screen offers an action beside the unexplained failure. The
+    // native operations are withheld too, but for their own reason: this deployment runs no
+    // native pipeline (docs/adr/0017).
     expect(capabilities.operations).toEqual({
       inspect_queues: false,
       telemetry: false,
@@ -1973,6 +1975,8 @@ test.describe('the dashboard against the real binary', () => {
       failed_job_retry: false,
       failed_job_delete: false,
       restart_workers: false,
+      native_job_requeue: false,
+      native_job_purge: false,
     })
 
     // The reason is the service's own wording, and it is what both screens must carry, in front

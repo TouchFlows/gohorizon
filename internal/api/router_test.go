@@ -42,6 +42,16 @@ type stubProvider struct {
 	jobQuery metrics.JobQuery
 	jobID    string
 
+	// Native dead-letter actions: the pipelines the service runs, what requeue answered, and what
+	// the two actions were asked for.
+	nativePipelines []string
+	requeueNew      string
+	requeueSource   string
+	requeueErr      error
+	purgeErr        error
+	requeued        []string
+	purged          []string
+
 	// The workers a handler asked to restart, and what the restart answered.
 	restarted  []string
 	restartErr error
@@ -581,4 +591,16 @@ func TestHealthStillReportsLockDegradation(t *testing.T) {
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 for a degraded report", recorder.Code)
 	}
+}
+
+func (s *stubProvider) NativePipelines() []string { return s.nativePipelines }
+
+func (s *stubProvider) RequeueDeadJob(_ context.Context, pipeline, id string) (string, string, error) {
+	s.requeued = append(s.requeued, pipeline+"/"+id)
+	return s.requeueNew, s.requeueSource, s.requeueErr
+}
+
+func (s *stubProvider) PurgeDeadJob(_ context.Context, pipeline, id string) error {
+	s.purged = append(s.purged, pipeline+"/"+id)
+	return s.purgeErr
 }

@@ -2895,3 +2895,15 @@ func TestJobPipelinesBoundTheBacklogReadsOfAWholeReport(t *testing.T) {
 		}
 	}
 }
+
+func (f *fixtureJobsStream) DeadJobPayload(context.Context, string, string) (string, string, bool, error) {
+	return "", "", false, nil
+}
+
+func (f *fixtureJobsStream) RequeueDeadJob(context.Context, string, string, string) (string, bool, error) {
+	return "", false, nil
+}
+
+func (f *fixtureJobsStream) PurgeDeadJob(context.Context, string, string) (bool, error) {
+	return false, nil
+}

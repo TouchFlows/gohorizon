@@ -380,3 +380,97 @@ func (c *Client) DeadLetterBacklog(ctx context.Context, pipeline string) (int, e
 	}
 	return int(count), nil
 }
+
+// requeueScript moves one dead-lettered entry back to the job stream and removes it from the
+// dead-letter stream, in one step. The payload the caller validated must still be the stored one: an
+// entry that changed, or is gone, is refused rather than requeued in its place. The count is seeded
+// before the entry is removed, like the dead-letter script's.
+var requeueScript = goredis.NewScript(`
+local found = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[1])
+if #found == 0 then
+	return ''
+end
+local stored = nil
+local fields = found[1][2]
+for i = 1, #fields, 2 do
+	if fields[i] == 'payload' then
+		stored = fields[i + 1]
+	end
+end
+if stored ~= ARGV[2] then
+	return ''
+end
+` + deadLetterCountLua("KEYS[1]", "KEYS[3]") + `
+local requeued = redis.call('XADD', KEYS[2], '*', 'payload', ARGV[2])
+redis.call('XDEL', KEYS[1], ARGV[1])
+return requeued
+`)
+
+// purgeScript removes one dead-lettered entry and nothing else. The count is seeded before the
+// entry is removed, so a purge on a deployment that predates the count still leaves the total.
+var purgeScript = goredis.NewScript(`
+` + deadLetterCountLua("KEYS[1]", "KEYS[2]") + `
+return redis.call('XDEL', KEYS[1], ARGV[1])
+`)
+
+// DeadJobPayload reads one dead-lettered entry as it is stored: its payload, and the id it had on
+// the job stream (source_id). found is false when the entry is not in the stream.
+func (c *Client) DeadJobPayload(ctx context.Context, pipeline, id string) (payload, sourceID string, found bool, err error) {
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return "", "", false, err
+	}
+	entries, err := c.rdb.XRange(ctx, dead, id, id).Result()
+	if err != nil {
+		return "", "", false, fmt.Errorf("read dead job %s from %s: %w", id, dead, err)
+	}
+	if len(entries) == 0 {
+		return "", "", false, nil
+	}
+	payload, _ = entries[0].Values["payload"].(string)
+	sourceID, _ = entries[0].Values["source_id"].(string)
+	return payload, sourceID, true, nil
+}
+
+// RequeueDeadJob moves one dead-lettered entry back onto the job stream, with the payload it was
+// validated against, and returns the new entry's id. It reports false when the entry is gone or
+// its payload changed since it was read.
+func (c *Client) RequeueDeadJob(ctx context.Context, pipeline, id, payload string) (string, bool, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return "", false, err
+	}
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return "", false, err
+	}
+	lettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return "", false, err
+	}
+	requeued, err := requeueScript.Run(ctx, c.rdb, []string{dead, stream, lettered}, id, payload).Text()
+	if err != nil {
+		return "", false, fmt.Errorf("requeue dead job %s from %s: %w", id, dead, err)
+	}
+	if requeued == "" {
+		return "", false, nil
+	}
+	return requeued, true, nil
+}
+
+// PurgeDeadJob removes one dead-lettered entry and reports whether it was there.
+func (c *Client) PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, error) {
+	dead, err := c.keys.JobsDead(pipeline)
+	if err != nil {
+		return false, err
+	}
+	lettered, err := c.keys.JobsDeadLettered(pipeline)
+	if err != nil {
+		return false, err
+	}
+	removed, err := purgeScript.Run(ctx, c.rdb, []string{dead, lettered}, id).Int()
+	if err != nil {
+		return false, fmt.Errorf("purge dead job %s from %s: %w", id, dead, err)
+	}
+	return removed == 1, nil
+}
