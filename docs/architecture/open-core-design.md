@@ -580,4 +580,4 @@ Engineering verification (no decision needed; do before the relevant phase):
 
 1. Whether an instance reports a stable identifier (§3.1, item 3). **Verified:** it did not; now `instance_id` in the health report (PR #44).
 2. The lost-reply dead-letter case (§10.7) is covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice` (PR #18).
-3. Operator actions for native dead letters (§10.7).
+3. Operator actions for native dead letters (§10.7). **Verified and built:** requeue and purge through the API (PR #41; a changed entry answers 409, PR #46, ADR 0017), and the dashboard's Dead letters screen (PR #47).
