@@ -9,6 +9,7 @@ use GoHorizon\Laravel\Jobs\JobPublisher;
 use GoHorizon\Laravel\Redis\Keys;
 use Illuminate\Contracts\Redis\Factory;
 use InvalidArgumentException;
+use RuntimeException;
 use Orchestra\Testbench\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -155,6 +156,70 @@ final class JobPublisherTest extends TestCase
         }
 
         self::assertSame([], $redis->commands, 'a refused job must not reach Redis');
+    }
+
+    #[DataProvider('validPayloadFixtures')]
+    public function test_it_publishes_every_valid_payload_fixture_the_go_runner_accepts(array $payload): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        $publisher->publish('provider-ingestion', 'provider.fetch-and-store', 'provider-a:record:12345', $payload);
+
+        self::assertCount(1, $redis->commands);
+        $envelope = json_decode($redis->commands[0][4], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($payload, $envelope['payload']);
+    }
+
+    #[DataProvider('invalidPayloadFixtures')]
+    public function test_it_refuses_every_invalid_payload_fixture_the_go_runner_refuses(array $payload): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        try {
+            $publisher->publish('provider-ingestion', 'provider.fetch-and-store', 'provider-a:record:12345', $payload);
+            self::fail('the publisher accepted a payload the schema refuses');
+        } catch (InvalidArgumentException) {
+        }
+
+        self::assertSame([], $redis->commands, 'a refused payload must not reach Redis');
+    }
+
+    /**
+     * The same fixtures the Go runner's tests read (pkg/jobs/schemas): one set of examples, two suites.
+     *
+     * @return array<string, array{0: array<string, mixed>}>
+     */
+    public static function validPayloadFixtures(): array
+    {
+        return self::payloadFixtures('valid');
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>}>
+     */
+    public static function invalidPayloadFixtures(): array
+    {
+        return self::payloadFixtures('invalid');
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>}>
+     */
+    private static function payloadFixtures(string $kind): array
+    {
+        $files = glob(dirname(__DIR__, 3).'/pkg/jobs/schemas/provider.fetch-and-store/fixtures/'.$kind.'/*.json') ?: [];
+        if ($files === []) {
+            throw new RuntimeException("no $kind payload fixtures found");
+        }
+
+        $fixtures = [];
+        foreach ($files as $file) {
+            $fixtures[basename($file)] = [json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR)];
+        }
+
+        return $fixtures;
     }
 }
 
