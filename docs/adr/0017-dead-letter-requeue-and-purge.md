@@ -1,7 +1,7 @@
 # ADR 0017 — Operator requeue and purge of dead-lettered native jobs
 
-**Status:** proposed. Not accepted. The product owner must decide who may act, and whether a purge
-is allowed at all, before the code is written. Implements step 3 of
+**Status:** proposed. Not accepted. The product owner must decide whether a purge is allowed at all,
+and the open items in "Approvals needed", before the code is written. Implements step 3 of
 `docs/architecture/dead-letter-retention.md` §6, option B (§3).
 
 ## Context
@@ -17,8 +17,11 @@ deleting an entry from the dead-letter stream no longer lowers the count or read
 That makes an operator action on the stream safe for Prometheus.
 
 The operator actions that already exist are the failed-job retry and delete (ADR 0012). They are
-audited through `internal/audit` and guarded by `requireRole` (ADR 0010), so a requeue and a purge
-should follow the same path.
+audited through `internal/audit`, guarded by `requireRole`, `requireCSRF` and `requireCapability`
+(ADR 0010, ADR 0014), so a requeue and a purge should follow the same path.
+
+Payloads come from more than one producer, so the stored envelope is the only thing this ADR trusts.
+Nothing in the dead-letter stream is rewritten by GoHorizon.
 
 ## Decision (proposed)
 
@@ -26,25 +29,35 @@ should follow the same path.
    `DELETE /api/v1/native/{pipeline}/dead/{id}`. No bulk form and no pattern form in this ADR: a bulk
    requeue of many dead jobs is a separate decision, because each handler's idempotency decides whether
    a replay is safe.
-2. **Requeue is one script.** It reads the dead entry, adds the same payload to the job stream as a new
-   entry, and deletes the dead entry, in one `EVAL`. The new entry's delivery count starts at zero, so
-   its attempts start again. A second requeue of the same id finds nothing and does nothing.
+2. **Requeue is one script.** It reads the dead entry, adds a new entry to the job stream with only
+   the `payload` field, and deletes the dead entry, in one `EVAL`. The new entry's delivery count starts
+   at zero, so its attempts start again. A second requeue of the same id finds nothing and does nothing.
    The lifetime count is not changed: it records dead-lettering, not what happened after.
-3. **Purge is one script.** It deletes the dead entry by id and changes nothing else. It is the only
+3. **Requeue writes the stored envelope unchanged, and only after it decodes.** Before the script runs,
+   the handler decodes `payload` with `pkg/jobs.Decode`, the same check the runner makes. An entry that
+   does not decode, or names another protocol version, is refused with the decode error and left where
+   it is; the operator purges it or the producer is fixed. The payload is never edited, re-encoded or
+   merged with the dead entry's other fields. `source_id`, `attempts` and `reason` stay on the dead
+   entry until it is removed, and are written to the audit line (decision 5).
+4. **Purge is one script.** It deletes the dead entry by id and changes nothing else. It is the only
    way to shrink the dead-letter stream without trimming it.
-4. **Both scripts seed the durable count first.** On a deployment that predates the
-   `dead_lettered` key, the count is seeded from the stream's length before any entry is deleted.
-   Without this, a purge or requeue before the first read would delete entries the seed would have
-   counted, and the total would fall.
-5. **The actor is recorded, and the payload is not.** Each action writes one `audit` line
-   (ADR 0010) with the actor, pipeline, entry id and `source_id`, and for a requeue the new entry id.
-   The payload holds customer data (runbook), so it is not written to the log.
-6. **Roles.** Requeue needs `operator`. Purge needs `administrator`, because it is the only action
-   that loses work. Both are `requireRole` on the route, as the failed-job actions are. This is a
-   proposal: the product owner decides the minimum role for each.
-7. **Audit actions** are `native-job-requeue` and `native-job-purge`, added to `internal/audit`.
-8. **Failure is reported, not guessed.** A missing id answers not-found. A requeue whose add succeeds
-   and whose delete does not is impossible inside one script; if the script errors, nothing changed.
+5. **Both scripts seed the durable count first.** Both call the existing `deadLetterCountLua(stream,
+   count)` in `internal/redis/jobs.go`, with the dead stream as the stream and the `dead_lettered` key as
+   the count, before any entry is deleted. On a deployment that predates that key, a purge or requeue
+   before the first read would otherwise delete entries the seed would have counted, and the total would
+   fall. The test plan includes seed-then-purge on a stream with no count key.
+6. **The actor is recorded, and the payload is not.** Each action writes one `audit` line (ADR 0010)
+   with the actor, pipeline, the dead entry id, its `source_id`, and for a requeue the new entry id. The
+   payload holds customer data (runbook), so it is not written to the log.
+7. **Roles and guards.** Requeue and purge both need `operator`, the same role as the failed-job retry
+   and delete (ADR 0012). Each route has `requireRole`, `requireCSRF` and `requireCapability`, as those
+   routes do. This makes purge no stricter than the existing delete of a failed job, which also removes
+   work. The product owner may still set purge higher; that is the decision in "Approvals needed".
+8. **Capabilities and audit actions.** The capability names are `native_job_requeue` and
+   `native_job_purge`, advertised in the capability descriptor (ADR 0014) so the dashboard shows the
+   controls only where the service can act. The audit actions are `native-job-requeue` and
+   `native-job-purge`, added to `internal/audit`.
+9. **Both steps run in one script,** so either both happen or neither does. A script error changes nothing.
 
 ## Consequences
 
@@ -53,16 +66,16 @@ should follow the same path.
 - A requeued job runs again under its handler. Its handler's unique key decides whether repeated work is a
   no-op (runbook). The platform does not guarantee that, and the requeue must not claim it does.
 - A requeued job that fails the same way is dead-lettered again after `max_attempts`, with a new entry.
-- Purge makes work disappear on purpose. That is the reason it needs the highest role and a record.
+- Purge makes work disappear on purpose. It is recorded like the failed-job delete (ADR 0012).
 - `handled` and `discarded` are not changed by either action.
 
 ## Approvals needed
 
 | Change | Why it needs approval |
 |---|---|
-| Who may requeue and who may purge (decision 6) | Product decision on operator authority. |
 | Whether purge exists at all | Purge loses work. If the product owner says no, only requeue ships. |
-| Two new public routes and two audit actions | Public API and audit vocabulary (ADR 0012, 0010). |
+| Minimum role for requeue and for purge (decision 7) | Product decision on operator authority. This draft proposes `operator` for both. |
+| Two new public routes, two capability names and two audit actions | Public API, capability descriptor (ADR 0014) and audit vocabulary (ADR 0010). |
 | UI or CLI for the actions | Left open by retention §3; needs a decision before code. |
 
 ## Open questions

@@ -4,8 +4,8 @@ Status: step 1 is implemented (PR #9): the durable dead-letter total (§2), the 
 its warning, and the read-status alert. Step 2 is implemented: the ack script deletes an entry
 with its acknowledgement, and the product owner accepted that handled payloads are not kept. A
 dead-lettered entry's payload is still kept in the dead-letter stream. Legacy acknowledged entries
-already in a stream are not removed. Step 3 in §6 is not implemented and needs its own ADR before
-any code changes. The thresholds in the shipped
+already in a stream are not removed. Step 3 in §6 is not implemented; its proposal is
+[ADR 0017](../adr/0017-dead-letter-requeue-and-purge.md) (proposed, not accepted). The thresholds in the shipped
 rules are placeholders until load testing. It builds on [ADR 0015](../adr/0015-job-execution-plane.md) (native
 jobs) and [ADR 0016](../adr/0016-attempt-limit-and-public-contract.md) (dead-lettering).
 
