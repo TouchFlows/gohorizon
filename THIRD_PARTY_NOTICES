@@ -33,9 +33,11 @@ github.com/mitchellh/copystructure                   v1.2.0                     
 github.com/mitchellh/reflectwalk                     v1.0.2                               MIT
 github.com/redis/go-redis/v9                         v9.24.0                              BSD-2-Clause
 github.com/remyoudompheng/bigfft                     v0.0.0-20230129092748-24d4a6f8daec   BSD-3-Clause
+github.com/santhosh-tekuri/jsonschema/v6                v6.0.3                               Apache-2.0
 go.uber.org/atomic                                   v1.12.0                              MIT
 go.yaml.in/yaml/v3                                   v3.0.5                               MIT  (elected MIT by the product owner)
 golang.org/x/sys                                     v0.50.0                              BSD-3-Clause
+golang.org/x/text                                     v0.14.0                              BSD-3-Clause
 modernc.org/libc                                     v1.80.1                              BSD-3-Clause
 modernc.org/mathutil                                 v1.7.1                               BSD-3-Clause
 modernc.org/memory                                   v1.12.1                              BSD-3-Clause

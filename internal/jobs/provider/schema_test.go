@@ -30,27 +30,7 @@ func (s *recordingSink) Store(_ context.Context, record Record) error {
 
 func loadPayloadSchema(t *testing.T) *jsonschema.Schema {
 	t.Helper()
-	file, err := os.Open(filepath.Join(schemaDir, "v1.json"))
-	if err != nil {
-		t.Fatalf("open the payload schema: %v", err)
-	}
-	defer func() { _ = file.Close() }()
-
-	doc, err := jsonschema.UnmarshalJSON(file)
-	if err != nil {
-		t.Fatalf("parse the payload schema: %v", err)
-	}
-	compiler := jsonschema.NewCompiler()
-	// format is an annotation unless asserted, and the timestamp format is part of the contract.
-	compiler.AssertFormat()
-	if err := compiler.AddResource("provider.fetch-and-store.v1.json", doc); err != nil {
-		t.Fatalf("add the payload schema: %v", err)
-	}
-	schema, err := compiler.Compile("provider.fetch-and-store.v1.json")
-	if err != nil {
-		t.Fatalf("compile the payload schema: %v", err)
-	}
-	return schema
+	return providerPayloadSchema
 }
 
 func fixtures(t *testing.T, kind string) map[string][]byte {
@@ -99,6 +79,9 @@ func TestEveryValidFixtureIsAcceptedByTheSchemaAndTheHandler(t *testing.T) {
 			if err := schema.Validate(instance); err != nil {
 				t.Fatalf("schema refused a valid fixture: %v", err)
 			}
+			if err := (FetchAndStore{}).ValidatePayload(raw); err != nil {
+				t.Fatalf("ValidatePayload refused a valid fixture: %v", err)
+			}
 			sink, err := handle(raw)
 			if err != nil {
 				t.Fatalf("handler refused a valid fixture: %v", err)
@@ -123,6 +106,9 @@ func TestEveryInvalidFixtureIsRefusedByTheSchemaAndTheHandler(t *testing.T) {
 			if err := schema.Validate(instance); err == nil {
 				t.Fatal("schema accepted an invalid fixture")
 			}
+			if err := (FetchAndStore{}).ValidatePayload(raw); err == nil {
+				t.Fatal("ValidatePayload accepted an invalid fixture")
+			}
 			sink, err := handle(raw)
 			if err == nil {
 				t.Fatal("handler accepted an invalid fixture")
@@ -134,11 +120,11 @@ func TestEveryInvalidFixtureIsRefusedByTheSchemaAndTheHandler(t *testing.T) {
 	}
 }
 
-// TestTheSchemaCountsCharactersWhereTheHandlerCountsBytes documents a known limit of JSON Schema:
-// maxLength counts characters, and the handler's bound counts bytes. 101 two-byte characters are 101
-// characters, which the schema allows, and 202 bytes, which the handler refuses. The runner's check
-// stays authoritative, so the schema cannot be the only guard for a byte bound.
-func TestTheSchemaCountsCharactersWhereTheHandlerCountsBytes(t *testing.T) {
+// TestTheByteBoundIsEnforcedBeforeTheHandlerRuns: JSON Schema counts characters and the handler's
+// bound counts bytes. 101 two-byte characters are 101 characters, which the schema allows, and 202
+// bytes, which the handler refuses. ValidatePayload carries the handler's byte check, so the runner
+// discards the payload before the handler runs, rather than retrying it.
+func TestTheByteBoundIsEnforcedBeforeTheHandlerRuns(t *testing.T) {
 	schema := loadPayloadSchema(t)
 	source := strings.Repeat("é", 101)
 	raw := []byte(`{"source":"` + source + `","record_id":"12345","data":{}}`)
@@ -149,6 +135,9 @@ func TestTheSchemaCountsCharactersWhereTheHandlerCountsBytes(t *testing.T) {
 	}
 	if err := schema.Validate(instance); err != nil {
 		t.Fatalf("schema refused 101 characters, which its maxLength of 200 allows: %v", err)
+	}
+	if err := (FetchAndStore{}).ValidatePayload(raw); err == nil {
+		t.Fatal("ValidatePayload accepted a source of 202 bytes, past the 200-byte bound")
 	}
 	if _, err := handle(raw); err == nil {
 		t.Fatal("handler accepted a source of 202 bytes, past its 200-byte bound")

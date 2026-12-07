@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -341,9 +342,17 @@ func (r *Runner) claimPending(ctx context.Context, wg *sync.WaitGroup, slots cha
 	r.dispatch(ctx, wg, slots, messages)
 }
 
+// payloadValidator is implemented by a handler that can refuse its payload before it runs. A
+// refusal is permanent: the same payload fails the same way on every delivery, so it is discarded
+// rather than retried (docs/architecture/open-core-design.md §10.10).
+type payloadValidator interface {
+	ValidatePayload(payload json.RawMessage) error
+}
+
 // handle validates, routes and executes one delivery. It acknowledges exactly when the entry
 // cannot be retried into a different answer — a malformed envelope, an envelope meant for
-// another pipeline, or a handler nobody registered — and when a handler returned nil.
+// another pipeline, a handler nobody registered, or a payload its handler refuses — and when a
+// handler returned nil.
 func (r *Runner) handle(message redis.StreamMessage) {
 	payload, ok := message.Fields["payload"]
 	if !ok {
@@ -364,6 +373,12 @@ func (r *Runner) handle(message redis.StreamMessage) {
 	if !ok {
 		r.discard(message.ID, fmt.Sprintf("no handler is registered for %q", envelope.Handler))
 		return
+	}
+	if validator, ok := handler.(payloadValidator); ok {
+		if err := validator.ValidatePayload(envelope.Payload); err != nil {
+			r.discard(message.ID, "payload refused: "+err.Error())
+			return
+		}
 	}
 
 	attemptCtx, cancel := context.WithTimeout(context.Background(), time.Duration(envelope.Timeout(r.spec.TimeoutSeconds))*time.Second)
