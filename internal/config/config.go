@@ -181,6 +181,10 @@ type Pipeline struct {
 	// Concurrency bounds how many handlers of this pipeline run at once. Zero takes
 	// jobs.DefaultConcurrency.
 	Concurrency int `yaml:"concurrency"`
+	// ClaimIdleSeconds is how long an entry may stay pending before this pipeline takes it back for a
+	// redelivery. Zero takes jobs.DefaultClaimIdle (five minutes). A shorter value redelivers a crashed
+	// delivery sooner, and a shorter value than a handler's run time redelivers work still in progress.
+	ClaimIdleSeconds int `yaml:"claim_idle_seconds"`
 }
 
 type Supervisor struct {

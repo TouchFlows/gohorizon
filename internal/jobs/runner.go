@@ -195,6 +195,10 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 // them with the name the configuration uses.
 func (r *Runner) Pipeline() string { return r.spec.Pipeline }
 
+// ClaimIdle is how long an entry may stay pending before this runner takes it back, after the
+// configured value or DefaultClaimIdle.
+func (r *Runner) ClaimIdle() time.Duration { return r.spec.ClaimIdle }
+
 // DeadLetterBacklog reads how many entries wait in this pipeline's dead-letter stream now. It is
 // read from Redis on each call, not kept in memory: an operator who trims the stream must be seen
 // by the next read.

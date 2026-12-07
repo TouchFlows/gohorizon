@@ -343,7 +343,8 @@ func TestParseReadsNativePipelines(t *testing.T) {
 			"      - name: provider-ingestion\n"+
 			"        handlers: [provider.fetch-and-store]\n"+
 			"        table: provider_records\n"+
-			"        concurrency: 4\n", 1)
+			"        concurrency: 4\n"+
+			"        claim_idle_seconds: 90\n", 1)
 	cfg, err := Parse([]byte(src))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -353,6 +354,9 @@ func TestParseReadsNativePipelines(t *testing.T) {
 	}
 
 	pipelines := cfg.Application().Pipelines
+	if pipelines[0].ClaimIdleSeconds != 90 {
+		t.Errorf("claim_idle_seconds = %d, want the configured 90", pipelines[0].ClaimIdleSeconds)
+	}
 	if len(pipelines) != 1 {
 		t.Fatalf("pipelines = %+v, want one", pipelines)
 	}
@@ -397,6 +401,7 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 		{"a pool past the ceiling", "      - name: ingest\n        handlers: [a]\n        table: records\n        concurrency: 65\n", "between 0 and 64"},
 		{"the same pipeline twice", "      - name: ingest\n        handlers: [a]\n        table: records\n      - name: ingest\n        handlers: [b]\n        table: other\n", "listed twice"},
 		{"no table", "      - name: ingest\n        handlers: [a]\n", "table"},
+		{"a claim window past a day", "      - name: ingest\n        handlers: [a]\n        table: records\n        claim_idle_seconds: 86401\n", "claim_idle_seconds"},
 		{"a table that is not an identifier", "      - name: ingest\n        handlers: [a]\n        table: \"records; DROP TABLE users\"\n", "bare table name"},
 	}
 

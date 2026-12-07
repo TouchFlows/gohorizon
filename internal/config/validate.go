@@ -331,6 +331,12 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		if pipeline.Concurrency < 0 || pipeline.Concurrency > 64 {
 			errs.add("%s.concurrency: must be between 0 and 64, got %d", pipelineLabel, pipeline.Concurrency)
 		}
+
+		// A day is the ceiling: a claim window longer than that would leave a crashed delivery pending
+		// past any operator's attention.
+		if pipeline.ClaimIdleSeconds < 0 || pipeline.ClaimIdleSeconds > 86400 {
+			errs.add("%s.claim_idle_seconds: must be between 0 and 86400, got %d", pipelineLabel, pipeline.ClaimIdleSeconds)
+		}
 	}
 }
 

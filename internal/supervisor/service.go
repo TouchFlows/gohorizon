@@ -470,6 +470,7 @@ func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]
 			Consumer:    consumer,
 			Handlers:    routed,
 			Concurrency: pipeline.Concurrency,
+			ClaimIdle:   time.Duration(pipeline.ClaimIdleSeconds) * time.Second,
 			Logger:      log,
 		})
 		if err != nil {
