@@ -349,6 +349,12 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 func requireCSRF(store *auth.Store, action string, auditor *audit.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// A machine token travels in a header that a browser does not send on its own, so no
+			// cross-site form can ride on it and the double-submit check has nothing to protect.
+			if identity, ok := store.Current(r); ok && identity.Machine {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if store.VerifyCSRF(r) {
 				next.ServeHTTP(w, r)
 				return
