@@ -8,6 +8,7 @@ describe('parseRoute', () => {
     expect(parseRoute('#/workers')).toBe('workers')
     expect(parseRoute('#/jobs')).toBe('jobs')
     expect(parseRoute('#/failed')).toBe('failed')
+    expect(parseRoute('#/dead')).toBe('dead')
     expect(parseRoute('#/metrics')).toBe('metrics')
   })
 
@@ -25,7 +26,7 @@ describe('parseRoute', () => {
 
 describe('routeHref', () => {
   it('round-trips through parseRoute', () => {
-    for (const route of ['overview', 'queues', 'workers', 'jobs', 'failed', 'metrics'] as const) {
+    for (const route of ['overview', 'queues', 'workers', 'jobs', 'failed', 'dead', 'metrics'] as const) {
       expect(parseRoute(routeHref(route))).toBe(route)
     }
     expect(routeHref('overview')).toBe('#/')
@@ -39,6 +40,7 @@ describe('routeLabel', () => {
     expect(routeLabel('workers')).toBe('Workers')
     expect(routeLabel('jobs')).toBe('Jobs')
     expect(routeLabel('failed')).toBe('Failed')
+    expect(routeLabel('dead')).toBe('Dead letters')
     expect(routeLabel('metrics')).toBe('Metrics')
   })
 })

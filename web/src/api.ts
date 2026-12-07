@@ -106,6 +106,9 @@ export interface CapabilityOperations {
   failed_job_retry: boolean
   failed_job_delete: boolean
   restart_workers: boolean
+  // Absent from a descriptor written before the native dead-letter operations existed.
+  native_job_requeue?: boolean
+  native_job_purge?: boolean
 }
 
 // One queue connection as the descriptor reports it. retry_after is null when the driver has
@@ -602,6 +605,76 @@ function readCSRFToken(): string {
     }
   }
   return ''
+}
+
+// DeadJob is one dead-lettered entry of a native pipeline, as the listing names it. It carries no
+// payload and no failure reason: the operator chooses the entry by its id.
+export interface DeadJob {
+  id: string
+  source_id: string
+  attempts: number
+}
+
+export interface DeadJobPage {
+  pipeline: string
+  entries: DeadJob[]
+}
+
+// DEAD_JOBS_LIMIT is how many of the newest dead entries the screen asks for; the service caps the
+// listing at 200.
+export const DEAD_JOBS_LIMIT = 50
+
+export async function fetchDeadJobs(pipeline: string, signal?: AbortSignal): Promise<DeadJobPage> {
+  const response = await fetch(
+    `/api/v1/native/${encodeURIComponent(pipeline)}/dead?limit=${DEAD_JOBS_LIMIT}`,
+    { signal, headers: { Accept: 'application/json' } },
+  )
+  if (response.status === 401) {
+    throw new Unauthorized()
+  }
+  if (response.status !== 200) {
+    throw new Error(await errorText(response))
+  }
+  const payload: unknown = await response.json()
+  if (!isDeadJobPage(payload)) {
+    throw new Error('the dead-letter listing did not return a page of dead jobs')
+  }
+  return payload
+}
+
+export function isDeadJobPage(value: unknown): value is DeadJobPage {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const page = value as Partial<DeadJobPage>
+  return (
+    typeof page.pipeline === 'string' &&
+    Array.isArray(page.entries) &&
+    page.entries.every(
+      (entry: unknown) =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        typeof (entry as DeadJob).id === 'string' &&
+        typeof (entry as DeadJob).source_id === 'string' &&
+        typeof (entry as DeadJob).attempts === 'number',
+    )
+  )
+}
+
+// requeueDeadJob moves one dead entry back onto its job stream (docs/adr/0017). The service answers
+// 202 with the new entry's id, which is what the notice names.
+export async function requeueDeadJob(pipeline: string, id: string): Promise<string> {
+  const answer = (await adminAction(
+    'POST',
+    `/api/v1/native/${encodeURIComponent(pipeline)}/dead/${encodeURIComponent(id)}/requeue`,
+  )) as { requeued?: unknown }
+  return typeof answer.requeued === 'string' ? answer.requeued : ''
+}
+
+// purgeDeadJob removes one dead entry and nothing else. The service answers 200 because the entry is
+// already gone when it does.
+export async function purgeDeadJob(pipeline: string, id: string): Promise<void> {
+  await adminAction('DELETE', `/api/v1/native/${encodeURIComponent(pipeline)}/dead/${encodeURIComponent(id)}`)
 }
 
 // AdminActionError is an administrative mutation the service refused or could not carry out,

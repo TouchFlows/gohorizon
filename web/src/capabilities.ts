@@ -40,6 +40,31 @@ export function failedJobControls(capabilities: Capabilities | null, canAct: boo
   }
 }
 
+export interface NativeDeadControls {
+  requeue: boolean
+  purge: boolean
+  reason: string
+}
+
+// nativeDeadControls gates the dead-letter screen's two actions. They act on this service's own
+// streams, so an application that cannot answer does not withhold them (docs/adr/0017); only the
+// session and the descriptor's own answer about the operations decide.
+export function nativeDeadControls(capabilities: Capabilities | null, canAct: boolean): NativeDeadControls {
+  if (!canAct) {
+    return { requeue: false, purge: false, reason: noUsers }
+  }
+  if (capabilities === null) {
+    return { requeue: true, purge: true, reason: '' }
+  }
+  const requeue = capabilities.operations.native_job_requeue === true
+  const purge = capabilities.operations.native_job_purge === true
+  if (requeue && purge) {
+    return { requeue, purge, reason: '' }
+  }
+  const missing: keyof CapabilityOperations = requeue ? 'native_job_purge' : 'native_job_requeue'
+  return { requeue, purge, reason: unsupported(capabilities, missing) }
+}
+
 // workerControls gates the restart button. Restarting is the supervisor's own action, so it
 // outlives an application that cannot answer; the descriptor still decides, so a deployment
 // that later supervises workers elsewhere needs no new screen. An offered restart also carries

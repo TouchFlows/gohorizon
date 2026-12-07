@@ -6,6 +6,7 @@ import {
   elapsedSince,
   failedJobControls,
   mayReread,
+  nativeDeadControls,
   readResult,
   workerControls,
 } from './capabilities'
@@ -351,5 +352,45 @@ describe('mayReread', () => {
     // no role at all.
     expect(mayReread('')).toBe(false)
     expect(mayReread(null)).toBe(false)
+  })
+})
+
+describe('nativeDeadControls', () => {
+  const native = {
+    native_job_requeue: true,
+    native_job_purge: true,
+  }
+
+  it('offers both actions when the service reports them', () => {
+    const caps = descriptor({ operations: { ...descriptor().operations, ...native } })
+    expect(nativeDeadControls(caps, true)).toEqual({ requeue: true, purge: true, reason: '' })
+  })
+
+  it('offers both while the descriptor has not answered, as the failed screen does', () => {
+    expect(nativeDeadControls(null, true)).toEqual({ requeue: true, purge: true, reason: '' })
+  })
+
+  it('offers neither without a session, and says why', () => {
+    const caps = descriptor({ operations: { ...descriptor().operations, ...native } })
+    const controls = nativeDeadControls(caps, false)
+    expect(controls.requeue).toBe(false)
+    expect(controls.purge).toBe(false)
+    expect(controls.reason).toContain('Read-only')
+  })
+
+  it('withholds an action the descriptor does not report, and names the reason it gives', () => {
+    const caps = descriptor({
+      operations: { ...descriptor().operations, ...native, native_job_purge: false },
+      operation_reasons: { native_job_purge: 'purge is disabled by configuration' },
+    })
+    const controls = nativeDeadControls(caps, true)
+    expect(controls).toEqual({ requeue: true, purge: false, reason: 'Read-only: purge is disabled by configuration' })
+  })
+
+  it('withholds both when an older descriptor does not name the operations at all', () => {
+    const controls = nativeDeadControls(descriptor(), true)
+    expect(controls.requeue).toBe(false)
+    expect(controls.purge).toBe(false)
+    expect(controls.reason).not.toBe('')
   })
 })
