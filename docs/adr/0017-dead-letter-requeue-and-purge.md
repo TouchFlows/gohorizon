@@ -1,7 +1,8 @@
 # ADR 0017 — Operator requeue and purge of dead-lettered native jobs
 
-**Status:** proposed. Not accepted. The product owner must decide whether a purge is allowed at all,
-and the open items in "Approvals needed", before the code is written. Implements step 3 of
+**Status:** proposed. The product owner has decided that purge exists and that both actions need
+`operator`. The ADR is accepted once the engineering review of this text is done, and before the code is
+written. Implements step 3 of
 `docs/architecture/dead-letter-retention.md` §6, option B (§3).
 
 ## Context
@@ -52,7 +53,7 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
 7. **Roles and guards.** Requeue and purge both need `operator`, the same role as the failed-job retry
    and delete (ADR 0012). Each route has `requireRole`, `requireCSRF` and `requireCapability`, as those
    routes do. This makes purge no stricter than the existing delete of a failed job, which also removes
-   work. The product owner may still set purge higher; that is the decision in "Approvals needed".
+   work. The product owner has decided both actions are `operator`.
 8. **Capabilities and audit actions.** The capability names are `native_job_requeue` and
    `native_job_purge`, advertised in the capability descriptor (ADR 0014) so the dashboard shows the
    controls only where the service can act. The audit actions are `native-job-requeue` and
@@ -73,8 +74,8 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
 
 | Change | Why it needs approval |
 |---|---|
-| Whether purge exists at all | Purge loses work. If the product owner says no, only requeue ships. |
-| Minimum role for requeue and for purge (decision 7) | Product decision on operator authority. This draft proposes `operator` for both. |
+| Purge exists | **Decided by the product owner: yes.** |
+| Minimum role for requeue and for purge (decision 7) | **Decided by the product owner: `operator` for both.** |
 | Two new public routes, two capability names and two audit actions | Public API, capability descriptor (ADR 0014) and audit vocabulary (ADR 0010). |
 | UI or CLI for the actions | Left open by retention §3; needs a decision before code. |
 
