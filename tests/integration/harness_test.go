@@ -32,10 +32,17 @@ import (
 	"github.com/gohorizon/gohorizon/internal/process"
 )
 
+// testRun names this run's application and queue. Every run shares one Redis database with any other
+// run on the machine, so a fixed name lets one run's cleanup delete another run's lock and streams.
+var testRun = fmt.Sprintf("gohorizon-e2e-%d-%d", os.Getpid(), time.Now().UnixNano())
+
+var (
+	testApplication = testRun
+	testQueue       = testRun
+)
+
 const (
-	testApplication = "gohorizon-e2e"
 	testEnvironment = "e2e"
-	testQueue       = "gohorizon-e2e"
 	testConnection  = "redis"
 	testRedisDB     = 15
 	testRedisAddr   = "127.0.0.1:6379"
