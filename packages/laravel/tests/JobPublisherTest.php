@@ -121,6 +121,7 @@ final class JobPublisherTest extends TestCase
             'payload without a record id' => [['payload' => ['source' => 'provider-a', 'data' => []]], 'record_id'],
             'payload without data' => [['payload' => ['source' => 'provider-a', 'record_id' => '1']], 'requires data'],
             'payload whose observed_at is not RFC 3339' => [['payload' => ['source' => 'provider-a', 'record_id' => '1', 'observed_at' => 'yesterday', 'data' => []]], 'RFC 3339'],
+            'payload that is not valid UTF-8' => [['payload' => ['source' => "provider-\xB1", 'record_id' => '12345', 'data' => []]], 'cannot be encoded'],
             'payload past the bound' => [['payload' => [
                 'source' => 'provider-a',
                 'record_id' => '12345',

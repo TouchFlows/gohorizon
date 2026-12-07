@@ -9,6 +9,7 @@ use Illuminate\Contracts\Redis\Factory;
 use Illuminate\Redis\Connections\PredisConnection;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use JsonException;
 use Opis\JsonSchema\Errors\ValidationError;
 use Opis\JsonSchema\Validator;
 use Throwable;
@@ -206,8 +207,14 @@ final class JobPublisher
             }
         }
 
+        try {
+            $instance = json_decode(json_encode($payload, JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new InvalidArgumentException('GoHorizon job payload cannot be encoded: '.$e->getMessage(), 0, $e);
+        }
+
         $result = self::payloadValidator()->validate(
-            json_decode(json_encode($payload, JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR),
+            $instance,
             json_decode(file_get_contents(self::ProviderPayloadSchema), flags: JSON_THROW_ON_ERROR),
         );
 
