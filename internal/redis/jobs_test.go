@@ -760,3 +760,88 @@ func mustCount(t *testing.T, client *Client, pipeline, when string) int {
 	}
 	return n
 }
+
+// TestAckedEntriesLeaveTheStream is the retention step: an entry leaves the job stream in the same
+// step as its acknowledgement, whichever way it was acknowledged. The unacknowledged entry stays,
+// a repeat acknowledgement counts nothing new, and the dead-letter copy keeps its payload.
+func TestAckedEntriesLeaveTheStream(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	keys, err := NewKeys("jobstest"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	const pipeline = "provider-ingestion"
+	stream, dead, lettered := mustDeadKeys(t, keys, pipeline)
+	group, err := keys.JobsGroup(pipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	handled, err := keys.JobsHandled(pipeline)
+	if err != nil {
+		t.Fatalf("JobsHandled: %v", err)
+	}
+	discarded, err := keys.JobsDiscarded(pipeline)
+	if err != nil {
+		t.Fatalf("JobsDiscarded: %v", err)
+	}
+
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded).Err()
+		_ = client.Close()
+	}()
+
+	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	ids := map[string]string{}
+	for _, name := range []string{"handled", "discarded", "dead", "pending"} {
+		id, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": name}}).Result()
+		if err != nil {
+			t.Fatalf("XAdd %s: %v", name, err)
+		}
+		ids[name] = id
+	}
+	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+
+	if n, err := client.AckJobs(ctx, pipeline, group, ids["handled"]); err != nil || n != 1 {
+		t.Fatalf("AckJobs = %d, %v; want 1", n, err)
+	}
+	if n, err := client.DiscardJobs(ctx, pipeline, group, ids["discarded"]); err != nil || n != 1 {
+		t.Fatalf("DiscardJobs = %d, %v; want 1", n, err)
+	}
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, ids["dead"], 1, "dead", "dead"); err != nil || !moved {
+		t.Fatalf("DeadLetterJob = %v, %v; want moved", moved, err)
+	}
+
+	if got := client.rdb.XLen(ctx, stream).Val(); got != 1 {
+		t.Errorf("job stream holds %d entries, want only the pending one", got)
+	}
+	if got := pendingCount(t, client, stream, group); got != 1 {
+		t.Errorf("pending = %d, want the unacknowledged entry", got)
+	}
+	if got := client.rdb.XLen(ctx, dead).Val(); got != 1 {
+		t.Errorf("dead-letter stream holds %d entries, want the one copy", got)
+	}
+	copied, err := client.rdb.XRange(ctx, dead, "-", "+").Result()
+	if err != nil || len(copied) != 1 || copied[0].Values["payload"] != "dead" {
+		t.Errorf("dead-letter copy = %v, %v; want the payload kept", copied, err)
+	}
+
+	if n, err := client.AckJobs(ctx, pipeline, group, ids["handled"]); err != nil || n != 1 {
+		t.Errorf("repeat AckJobs = %d, %v; want the recorded 1", n, err)
+	}
+	if got := client.rdb.XLen(ctx, stream).Val(); got != 1 {
+		t.Errorf("job stream holds %d entries after a repeat ack, want 1", got)
+	}
+}

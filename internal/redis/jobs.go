@@ -97,6 +97,7 @@ end
 for i = 2, #ARGV do
 	local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[i])
 	if acked > 0 then
+		redis.call('XDEL', KEYS[1], ARGV[i])
 		redis.call('INCR', KEYS[2])
 	end
 end
@@ -304,6 +305,7 @@ end
 redis.call('XADD', KEYS[2], '*', 'payload', ARGV[5], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4])
 redis.call('INCR', KEYS[3])
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+redis.call('XDEL', KEYS[1], ARGV[2])
 return 1
 `)
 
