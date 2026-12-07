@@ -37,6 +37,11 @@ type fakeStream struct {
 	// letteredErr is a store that cannot read it.
 	lettered    int
 	letteredErr error
+	// dead holds the dead-letter entries the native-job actions read, by id. requeued and purged
+	// record what those actions removed.
+	dead     map[string]deadEntry
+	requeued []string
+	purged   []string
 }
 
 type deadLetterCall struct {
@@ -144,6 +149,36 @@ func (f *fakeStream) DeadLetterBacklog(context.Context, string) (int, error) {
 		return 0, f.letteredErr
 	}
 	return f.lettered, nil
+}
+
+func (f *fakeStream) DeadJobPayload(_ context.Context, _, id string) (string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, ok := f.dead[id]
+	return entry.payload, entry.sourceID, ok, nil
+}
+
+func (f *fakeStream) RequeueDeadJob(_ context.Context, _, id, payload string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, ok := f.dead[id]
+	if !ok || entry.payload != payload {
+		return "", false, nil
+	}
+	delete(f.dead, id)
+	f.requeued = append(f.requeued, id)
+	return "requeued-" + id, true, nil
+}
+
+func (f *fakeStream) PurgeDeadJob(_ context.Context, _, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.dead[id]
+	delete(f.dead, id)
+	if ok {
+		f.purged = append(f.purged, id)
+	}
+	return ok, nil
 }
 
 func (f *fakeStream) deadLettered() []deadLetterCall {
@@ -756,5 +791,98 @@ func TestRunnerStartsWithoutADeadLetterCountWhenTheStoreCannotRead(t *testing.T)
 	}
 	if got := runner.Stats().Failed; got != 1 {
 		t.Errorf("Failed = %d, want the handler still run once", got)
+	}
+}
+
+type deadEntry struct{ payload, sourceID string }
+
+// deadRunner is a runner whose dead-letter stream holds one stored entry, under the id 9-0, with a
+// handler registered for the envelope it stores.
+func deadRunner(t *testing.T, stored string) (*Runner, *fakeStream) {
+	t.Helper()
+	streams := &fakeStream{dead: map[string]deadEntry{"9-0": {payload: stored, sourceID: "4-0"}}}
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
+	}
+	return runnerFor(t, streams, handlers), streams
+}
+
+func TestRequeueDeadJobMovesTheStoredEnvelopeBackAndReportsItsSource(t *testing.T) {
+	stored, err := json.Marshal(validEnvelope())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	runner, streams := deadRunner(t, string(stored))
+
+	requeued, source, err := runner.RequeueDeadJob(context.Background(), "9-0")
+	if err != nil {
+		t.Fatalf("RequeueDeadJob: %v", err)
+	}
+	if requeued != "requeued-9-0" || source != "4-0" {
+		t.Errorf("RequeueDeadJob = %q, source %q; want the new entry and the source 4-0", requeued, source)
+	}
+	if len(streams.requeued) != 1 || len(streams.dead) != 0 {
+		t.Errorf("requeued %v, left %v; want the one entry moved", streams.requeued, streams.dead)
+	}
+}
+
+func TestRequeueDeadJobRefusesWhatTheRunnerWouldDiscard(t *testing.T) {
+	foreign := validEnvelope()
+	foreign.Application = "other-app"
+	foreignJSON, err := json.Marshal(foreign)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	unregistered := validEnvelope()
+	unregistered.Handler = "provider.unknown"
+	unregisteredJSON, err := json.Marshal(unregistered)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	cases := map[string]string{
+		"a payload that does not decode": "not an envelope",
+		"another application's envelope": string(foreignJSON),
+		"a handler this build lacks":     string(unregisteredJSON),
+	}
+	for name, stored := range cases {
+		t.Run(name, func(t *testing.T) {
+			runner, streams := deadRunner(t, stored)
+			_, _, err := runner.RequeueDeadJob(context.Background(), "9-0")
+			if !errors.Is(err, ErrDeadJobRefused) {
+				t.Fatalf("RequeueDeadJob = %v; want ErrDeadJobRefused", err)
+			}
+			if len(streams.requeued) != 0 || len(streams.dead) != 1 {
+				t.Errorf("requeued %v, left %v; a refused entry must stay where it is", streams.requeued, streams.dead)
+			}
+		})
+	}
+}
+
+func TestRequeueDeadJobReportsAnEntryThatIsGone(t *testing.T) {
+	stored, err := json.Marshal(validEnvelope())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	runner, _ := deadRunner(t, string(stored))
+	if _, _, err := runner.RequeueDeadJob(context.Background(), "missing"); !errors.Is(err, ErrDeadJobNotFound) {
+		t.Errorf("RequeueDeadJob(missing) = %v; want ErrDeadJobNotFound", err)
+	}
+}
+
+func TestPurgeDeadJobRemovesOnlyTheNamedEntry(t *testing.T) {
+	stored, err := json.Marshal(validEnvelope())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	runner, streams := deadRunner(t, string(stored))
+	if err := runner.PurgeDeadJob(context.Background(), "9-0"); err != nil {
+		t.Fatalf("PurgeDeadJob: %v", err)
+	}
+	if len(streams.purged) != 1 || len(streams.dead) != 0 {
+		t.Errorf("purged %v, left %v; want the one entry removed", streams.purged, streams.dead)
+	}
+	if err := runner.PurgeDeadJob(context.Background(), "9-0"); !errors.Is(err, ErrDeadJobNotFound) {
+		t.Errorf("a second PurgeDeadJob = %v; want ErrDeadJobNotFound", err)
 	}
 }

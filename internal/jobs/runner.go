@@ -72,6 +72,15 @@ type Stream interface {
 	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
 	// DeadLetterBacklog is how many entries are in this pipeline's dead-letter stream now.
 	DeadLetterBacklog(ctx context.Context, pipeline string) (int, error)
+	// DeadJobPayload reads one dead-lettered entry as stored: its payload, and the id it had on the
+	// job stream. found is false when the entry is not in the stream.
+	DeadJobPayload(ctx context.Context, pipeline, id string) (payload, sourceID string, found bool, err error)
+	// RequeueDeadJob moves one dead-lettered entry back to the job stream with the payload it was
+	// validated against, returning the new entry's id; moved is false when the entry is gone or
+	// its payload changed (docs/adr/0017).
+	RequeueDeadJob(ctx context.Context, pipeline, id, payload string) (requeued string, moved bool, err error)
+	// PurgeDeadJob removes one dead-lettered entry, reporting whether it was there (docs/adr/0017).
+	PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -191,6 +200,77 @@ func (r *Runner) Pipeline() string { return r.spec.Pipeline }
 // by the next read.
 func (r *Runner) DeadLetterBacklog(ctx context.Context) (int, error) {
 	return r.streams.DeadLetterBacklog(ctx, r.spec.Pipeline)
+}
+
+// ErrDeadJobNotFound means the dead-letter stream holds no such entry, or its payload changed after
+// it was read.
+var ErrDeadJobNotFound = errors.New("dead job not found")
+
+// ErrDeadJobRefused means the entry is there but this runner would not run it, so requeueing it
+// would only dead-letter or discard it again. The wrapped error says why.
+var ErrDeadJobRefused = errors.New("dead job refused")
+
+// ErrNoNativePipeline means this service runs no native job pipeline by that name.
+var ErrNoNativePipeline = errors.New("no native pipeline by that name")
+
+// RequeueDeadJob moves one dead-lettered entry back onto the job stream as a new entry. It returns
+// the new entry's id and the id the entry had on the job stream, which the audit record names. The
+// payload is decoded and checked the way the runner checks a delivery first, and is requeued exactly
+// as stored (docs/adr/0017).
+func (r *Runner) RequeueDeadJob(ctx context.Context, id string) (requeued, sourceID string, err error) {
+	payload, sourceID, found, err := r.streams.DeadJobPayload(ctx, r.spec.Pipeline, id)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		return "", "", ErrDeadJobNotFound
+	}
+	if err := r.refuseUnrunnable(payload); err != nil {
+		return "", "", err
+	}
+	requeued, moved, err := r.streams.RequeueDeadJob(ctx, r.spec.Pipeline, id, payload)
+	if err != nil {
+		return "", "", err
+	}
+	if !moved {
+		return "", "", ErrDeadJobNotFound
+	}
+	return requeued, sourceID, nil
+}
+
+// PurgeDeadJob removes one dead-lettered entry, and nothing else (docs/adr/0017).
+func (r *Runner) PurgeDeadJob(ctx context.Context, id string) error {
+	removed, err := r.streams.PurgeDeadJob(ctx, r.spec.Pipeline, id)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return ErrDeadJobNotFound
+	}
+	return nil
+}
+
+// refuseUnrunnable applies the checks handle applies to a delivery, so a requeue is refused for
+// what the runner would discard: a payload that does not decode, another pipeline's envelope, a
+// handler this build does not register, or a payload its handler refuses.
+func (r *Runner) refuseUnrunnable(payload string) error {
+	envelope, err := jobs.Decode([]byte(payload))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDeadJobRefused, err)
+	}
+	if envelope.Application != r.spec.Application || envelope.Pipeline != r.spec.Pipeline {
+		return fmt.Errorf("%w: envelope belongs to %s/%s", ErrDeadJobRefused, envelope.Application, envelope.Pipeline)
+	}
+	handler, ok := r.spec.Handlers[envelope.Handler]
+	if !ok {
+		return fmt.Errorf("%w: no handler is registered for %q", ErrDeadJobRefused, envelope.Handler)
+	}
+	if validator, ok := handler.(payloadValidator); ok {
+		if err := validator.ValidatePayload(envelope.Payload); err != nil {
+			return fmt.Errorf("%w: payload refused: %v", ErrDeadJobRefused, err)
+		}
+	}
+	return nil
 }
 
 // Stats returns a snapshot.

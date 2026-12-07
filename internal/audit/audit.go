@@ -30,6 +30,10 @@ const (
 	ActionWorkerRestart   = "worker-restart"
 	ActionFailedJobRetry  = "failed-job-retry"
 	ActionFailedJobDelete = "failed-job-delete"
+	// ActionNativeJobRequeue and ActionNativeJobPurge are an operator acting on one dead-lettered
+	// entry of a native pipeline (docs/adr/0017). The payload is not in the record.
+	ActionNativeJobRequeue = "native-job-requeue"
+	ActionNativeJobPurge   = "native-job-purge"
 	// ActionCapabilityChange is the deployment changing what it says about itself: becoming
 	// read-only, coming back, or a package upgrade under a readable descriptor. It has no
 	// user, because the service noticed rather than an operator doing anything (docs/adr/0014).

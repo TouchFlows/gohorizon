@@ -185,6 +185,14 @@ func TestCapabilitiesClipsTheReasonItRepublishes(t *testing.T) {
 		t.Fatal("no operation reasons, want every withheld operation to say why")
 	}
 	for operation, reason := range answer.OperationReasons {
+		// The native operations are GoHorizon's own and are withheld for the missing pipeline, not
+		// for the application's failed read (docs/adr/0017).
+		if strings.HasPrefix(operation, "native_job_") {
+			if reason != "the service runs no native job pipeline" {
+				t.Errorf("operation_reasons[%q] = %q, want the missing native pipeline", operation, reason)
+			}
+			continue
+		}
 		if reason != answer.Error {
 			t.Errorf("operation_reasons[%q] = %q, want the clipped reason the document publishes", operation, reason)
 		}
