@@ -9,6 +9,9 @@ use Illuminate\Contracts\Redis\Factory;
 use Illuminate\Redis\Connections\PredisConnection;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use JsonException;
+use Opis\JsonSchema\Errors\ValidationError;
+use Opis\JsonSchema\Validator;
 use Throwable;
 
 /**
@@ -35,6 +38,10 @@ final class JobPublisher
 
     /** Equals jobs.MaxIdempotencyKeyLength in internal/jobs/envelope.go. */
     public const MaxKeyBytes = 200;
+
+    private const ProviderPayloadSchema = __DIR__.'/schemas/provider.fetch-and-store.v1.json';
+
+    private const Rfc3339Pattern = '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/';
 
     public function __construct(
         private readonly Factory $redis,
@@ -181,45 +188,81 @@ final class JobPublisher
     }
 
     /**
-     * The handler's documented payload shape (internal/jobs/provider/handler.go Payload):
-     * source and record_id are the identifiers it indexes on, observed_at is RFC 3339 when
-     * present, and data is the record itself. A payload the handler cannot decode is
-     * refused here rather than delivered and retried until it exhausts its attempts.
+     * The handler's payload shape is the schema the Go runner's tests also read (the copy under
+     * src/Jobs/schemas). The byte bound on source and record_id stays here, because JSON Schema counts
+     * characters and the runner bounds bytes.
      *
      * @param  array<string, mixed>  $payload
      */
     private function assertPayloadShape(array $payload): void
     {
         foreach (['source', 'record_id'] as $field) {
-            $value = $payload[$field] ?? null;
-            if (! is_string($value) || $value === '') {
-                throw new InvalidArgumentException(sprintf(
-                    'GoHorizon job payload requires %s as a non-empty string',
-                    $field,
-                ));
-            }
-            if (strlen($value) > self::MaxKeyBytes) {
+            if (is_string($payload[$field] ?? null) && strlen($payload[$field]) > self::MaxKeyBytes) {
                 throw new InvalidArgumentException(sprintf(
                     'GoHorizon job payload %s is %d bytes, longer than the %d the handler indexes',
                     $field,
-                    strlen($value),
+                    strlen($payload[$field]),
                     self::MaxKeyBytes,
                 ));
             }
         }
 
-        if (! array_key_exists('data', $payload)) {
-            throw new InvalidArgumentException('GoHorizon job payload requires data');
+        try {
+            $instance = json_decode(json_encode($payload, JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new InvalidArgumentException('GoHorizon job payload cannot be encoded: '.$e->getMessage(), 0, $e);
         }
 
-        if (array_key_exists('observed_at', $payload)
-            && (! is_string($payload['observed_at'])
-                || preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/', $payload['observed_at']) !== 1)
-        ) {
-            throw new InvalidArgumentException(
-                'GoHorizon job payload observed_at must be an RFC 3339 string (for example 2026-12-01T10:00:00Z)'
-            );
+        $result = self::payloadValidator()->validate(
+            $instance,
+            json_decode(file_get_contents(self::ProviderPayloadSchema), flags: JSON_THROW_ON_ERROR),
+        );
+
+        if (! $result->isValid()) {
+            throw new InvalidArgumentException(self::payloadShapeMessage($result->error()));
         }
+    }
+
+    private static function payloadValidator(): Validator
+    {
+        $validator = new Validator;
+        // JSON Schema's date-time makes the offset optional; RFC 3339 requires it, and the Go runner
+        // refuses a value without one, so the publisher refuses it here too.
+        $validator->parser()->getFormatResolver()->registerCallable(
+            'string',
+            'date-time',
+            static fn (string $value): bool => preg_match(self::Rfc3339Pattern, $value) === 1,
+        );
+
+        return $validator;
+    }
+
+    /**
+     * Keeps the refusal wording the publisher has always used, so a producer's log line does not change
+     * when the check moves from hand-written code to the schema.
+     */
+    private static function payloadShapeMessage(ValidationError $error): string
+    {
+        while ($error->subErrors() !== []) {
+            $error = $error->subErrors()[0];
+        }
+
+        $field = $error->data()->path()[0] ?? null;
+
+        if ($error->keyword() === 'required') {
+            $missing = $error->args()['missing'];
+
+            return in_array('data', $missing, true)
+                ? 'GoHorizon job payload requires data'
+                : sprintf('GoHorizon job payload requires %s as a non-empty string', $missing[0]);
+        }
+
+        return match (true) {
+            $field === null => 'GoHorizon job payload must be a JSON object: the handler decodes named fields, and a list cannot be decoded',
+            $field === 'observed_at' => 'GoHorizon job payload observed_at must be an RFC 3339 string (for example 2026-12-01T10:00:00Z)',
+            $field === 'source', $field === 'record_id' => sprintf('GoHorizon job payload requires %s as a non-empty string', $field),
+            default => 'GoHorizon job payload does not match its schema: '.$error->message(),
+        };
     }
 
     private static function assertKeyLength(string $value, string $label): void
