@@ -477,7 +477,7 @@ func (r *Runner) handle(message redis.StreamMessage) {
 	if err != nil {
 		return
 	}
-	r.count(func(s *Stats) { s.Handled = handled })
+	r.recordHandled(handled)
 }
 
 // discard acknowledges an entry a redelivery cannot help and counts it, in one script: the
@@ -537,6 +537,17 @@ func (r *Runner) ack(id string) (int, error) {
 
 func (r *Runner) warn(message string, err error) {
 	r.log.Warn(message, "error", err)
+}
+
+// recordHandled takes the store's running total of handled deliveries. Deliveries finish on
+// concurrent workers, and their totals can reach here out of order, so the count only moves up: a
+// smaller total arriving late must not undo a larger one.
+func (r *Runner) recordHandled(total int) {
+	r.count(func(s *Stats) {
+		if total > s.Handled {
+			s.Handled = total
+		}
+	})
 }
 
 func (r *Runner) count(change func(*Stats)) {

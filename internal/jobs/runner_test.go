@@ -886,3 +886,21 @@ func TestPurgeDeadJobRemovesOnlyTheNamedEntry(t *testing.T) {
 		t.Errorf("a second PurgeDeadJob = %v; want ErrDeadJobNotFound", err)
 	}
 }
+
+// TestRecordHandledNeverMovesBack pins the ordering the concurrent workers can produce: a total
+// that arrives after a larger one must not lower the handled count.
+func TestRecordHandledNeverMovesBack(t *testing.T) {
+	handlers := map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
+	}
+	runner := runnerFor(t, &fakeStream{}, handlers)
+	runner.recordHandled(6)
+	runner.recordHandled(5)
+	if got := runner.Stats().Handled; got != 6 {
+		t.Fatalf("Handled = %d after a late total of 5, want 6", got)
+	}
+	runner.recordHandled(7)
+	if got := runner.Stats().Handled; got != 7 {
+		t.Errorf("Handled = %d after 7, want 7", got)
+	}
+}
