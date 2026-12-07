@@ -66,3 +66,23 @@ func TestDeadLetterBacklogIsAbsentWhenUnread(t *testing.T) {
 		t.Errorf("payload = %s, want %s", read, want)
 	}
 }
+
+// TestTheInstanceIdentifierIsPublishedWhenKnown: a manager tells installs apart by this field, so it
+// appears when the install has one and is left out rather than published empty when it does not.
+func TestTheInstanceIdentifierIsPublishedWhenKnown(t *testing.T) {
+	known, err := json.Marshal(Report{InstanceID: "0b6f4c2e-7a1d-4e8b-9c3f-2d5a6b7c8d9e"})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(known), `"instance_id":"0b6f4c2e-7a1d-4e8b-9c3f-2d5a6b7c8d9e"`) {
+		t.Errorf("payload = %s, want the instance identifier", known)
+	}
+
+	unknown, err := json.Marshal(Report{})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(unknown), "instance_id") {
+		t.Errorf("payload = %s, want no instance_id when none is known", unknown)
+	}
+}
