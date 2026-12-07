@@ -39,7 +39,13 @@ final class JobPublisher
     /** Equals jobs.MaxIdempotencyKeyLength in internal/jobs/envelope.go. */
     public const MaxKeyBytes = 200;
 
-    private const ProviderPayloadSchema = __DIR__.'/schemas/provider.fetch-and-store.v1.json';
+    /**
+     * The payload schema of each handler that has one, as the copy under src/Jobs/schemas. A handler
+     * missing from this map is not checked for shape; its payload need only be a JSON object.
+     */
+    private const PayloadSchemas = [
+        'provider.fetch-and-store' => __DIR__.'/schemas/provider.fetch-and-store.v1.json',
+    ];
 
     private const Rfc3339Pattern = '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/';
 
@@ -131,7 +137,7 @@ final class JobPublisher
                 'GoHorizon job payload must be a JSON object: the handler decodes named fields, and a list cannot be decoded'
             );
         }
-        $this->assertPayloadShape($payload);
+        $this->assertPayloadShape($handler, $payload);
 
         $jobID = (string) Str::ulid();
 
@@ -194,8 +200,13 @@ final class JobPublisher
      *
      * @param  array<string, mixed>  $payload
      */
-    private function assertPayloadShape(array $payload): void
+    private function assertPayloadShape(string $handler, array $payload): void
     {
+        $schemaPath = self::PayloadSchemas[$handler] ?? null;
+        if ($schemaPath === null) {
+            return;
+        }
+
         foreach (['source', 'record_id'] as $field) {
             if (is_string($payload[$field] ?? null) && strlen($payload[$field]) > self::MaxKeyBytes) {
                 throw new InvalidArgumentException(sprintf(
@@ -215,7 +226,7 @@ final class JobPublisher
 
         $result = self::payloadValidator()->validate(
             $instance,
-            json_decode(file_get_contents(self::ProviderPayloadSchema), flags: JSON_THROW_ON_ERROR),
+            json_decode(file_get_contents($schemaPath), flags: JSON_THROW_ON_ERROR),
         );
 
         if (! $result->isValid()) {
