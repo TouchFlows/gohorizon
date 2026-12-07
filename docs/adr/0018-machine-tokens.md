@@ -35,7 +35,9 @@ read and operator permissions, revocation without a restart, a rotation overlap,
 8. **Rotation overlap.** Rotating mints a replacement with the same name, permission and instance, and the old
    token keeps working for `--overlap`, which defaults to 24 hours and is limited to 0 through 7 days. Zero
    revokes the old token at once. A revoked or expired token cannot be rotated.
-9. **Ownership.** Each token records the operating-system account that ran the command as its creator, and
+9. **Operator actions need a person.** A machine token's operator action is refused until the delegated user
+   assertion is approved and built (§3.1). Read actions are unaffected.
+10. **Ownership.** Each token records the operating-system account that ran the command as its creator, and
    the time it was created. The audit line for a request names the token by its name and id.
 
 ## Consequences and open points
@@ -43,13 +45,14 @@ read and operator permissions, revocation without a restart, a rotation overlap,
 - **Capability refresh stays administrator-only.** The contract lists it among operator actions, but the router
   has always required the administrator role for `POST /api/v1/capabilities/refresh` (docs/adr/0014). An operator
   token cannot refresh the descriptor. Changing that is a decision for the product owner.
-- **Responsibility is partial.** The contract says an action Enterprise initiates for a person records that
-  person, and an action with no responsible human is refused. The delegated user assertion that would supply the
-  person is proposed in §3.1 and not built. Until it is approved, a token action records the token and the
-  creator. Whether that satisfies "no responsible human is refused" is for the product owner to decide.
+- **Operator actions by machine token are refused.** The contract says an action with no responsible human is
+  refused. A token acts for no person until the delegated user assertion (§3.1, proposed) is approved, so a token
+  may read but an operator action made with it is refused with the reason, and the refusal is audited. Removing
+  this gate is part of the assertion's implementation.
 - **CLI changes are not audited.** `gohorizon token` runs on the host and writes no audit line. Only requests
   authenticated by a token are recorded.
 - **No failed-attempt limit on tokens.** A 256-bit secret is not guessable, so the sign-in limiter is not applied
   to bearer attempts. A deployment that exposes the port should still keep it behind its proxy.
+- **The token database is owner-only** (mode 0600), because it holds secret hashes.
 - **Tokens need users configured.** Token authentication is mounted with the administrative routes, which exist
   only when `server.auth.users` is configured (docs/adr/0011).

@@ -70,9 +70,10 @@ func TestAReadTokenIsRefusedAnOperatorAction(t *testing.T) {
 	}
 }
 
-// TestAnOperatorTokenPassesTheRoleAndCSRFGates: a machine token needs no CSRF header, because no
-// browser sends it on its own. The request then reaches the capability gate, not a CSRF refusal.
-func TestAnOperatorTokenPassesTheRoleAndCSRFGates(t *testing.T) {
+// TestAnOperatorTokenIsRefusedOperatorActionsUntilAHumanIsAsserted: an operator token may hold the
+// permission, but it acts for no person, so an operator action is refused with the reason, and the
+// refusal is recorded. Nothing about the token's own check is what refuses it.
+func TestAnOperatorTokenIsRefusedOperatorActionsUntilAHumanIsAsserted(t *testing.T) {
 	handler, tokens := tokenRouter(t)
 	_, secret, err := tokens.Create(context.Background(), "ci", auth.PermissionOperator, "mark")
 	if err != nil {
@@ -80,9 +81,8 @@ func TestAnOperatorTokenPassesTheRoleAndCSRFGates(t *testing.T) {
 	}
 
 	recorder := postRetry(handler, map[string]string{"Authorization": "Bearer " + secret})
-	body := recorder.Body.String()
-	if strings.Contains(body, "CSRF") || strings.Contains(body, "role required") || recorder.Code == http.StatusUnauthorized {
-		t.Fatalf("an operator token was refused by a role or CSRF gate: %d %s", recorder.Code, body)
+	if recorder.Code != http.StatusForbidden || !strings.Contains(recorder.Body.String(), "no responsible human is asserted") {
+		t.Fatalf("an operator token answered %d %s; want 403 with the responsible-human reason", recorder.Code, recorder.Body.String())
 	}
 }
 

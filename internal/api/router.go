@@ -335,6 +335,23 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 				writeError(w, http.StatusForbidden, minimum+" role required")
 				return
 			}
+			// A machine token acts for no person. Until the delegated user assertion is approved, the
+			// audit trail has no responsible human to record for it, so it may read but not act
+			// (docs/architecture/open-core-design.md §3.1, docs/adr/0018).
+			if identity.Machine && auth.Rank(minimum) > auth.Rank(auth.RoleViewer) {
+				const reason = "a machine token cannot take operator actions: no responsible human is asserted"
+				auditor.Record(r, audit.Event{
+					Action:  action,
+					Outcome: audit.OutcomeRefused,
+					User:    identity.Name,
+					Role:    identity.Role,
+					Address: store.ClientAddress(r),
+					Detail:  reason,
+				})
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusForbidden, reason)
+				return
+			}
 			next.ServeHTTP(w, r)
 		})
 	}

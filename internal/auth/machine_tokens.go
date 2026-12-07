@@ -94,6 +94,15 @@ func OpenMachineTokens(storagePath, instanceID string) (*MachineTokens, error) {
 		return nil, fmt.Errorf("create machine token directory %s: %w", dir, err)
 	}
 	path := filepath.Join(dir, machineTokensFile)
+	// The file holds secret hashes and no reader needs it, so it is created owner-only before SQLite
+	// opens it; the write-ahead files it spawns take the same mode.
+	created, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create machine token database %s: %w", path, err)
+	}
+	if err := created.Close(); err != nil {
+		return nil, fmt.Errorf("create machine token database %s: %w", path, err)
+	}
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open machine token database %s: %w", path, err)

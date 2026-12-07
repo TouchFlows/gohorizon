@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,21 @@ func openTokensAt(t *testing.T, storage, instance string, now *time.Time) *Machi
 	store.now = func() time.Time { return *now }
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// TestTheTokenDatabaseIsOwnerOnly: it holds secret hashes, so no other account on the host may read it.
+func TestTheTokenDatabaseIsOwnerOnly(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	storage := filepath.Join(t.TempDir(), "gohorizon.db")
+	openTokensAt(t, storage, testInstance, &now)
+
+	info, err := os.Stat(filepath.Join(filepath.Dir(storage), machineTokensFile))
+	if err != nil {
+		t.Fatalf("stat token database: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("token database mode is %o, want 600", mode)
+	}
 }
 
 func TestAMintedTokenAuthenticatesAndIsStoredOnlyAsAHash(t *testing.T) {
