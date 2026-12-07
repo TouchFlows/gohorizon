@@ -185,9 +185,9 @@ come first:
    now keeps a random version-4 UUID beside its storage database and publishes it as `instance_id` in the health
    report (PR #44). The capability descriptor (ADR 0014) is the application's own answer, so it does not carry it.
 
-**Machine token contract (specified, not implemented).** The security properties below are the required
-contract. Implementing them is a separate phase that needs its own approval. This section does not design a
-full identity system.
+**Machine token contract (implemented, docs/adr/0018).** The security properties below are the required
+contract. Everything here is implemented except the delegated user assertion marked as proposed below. This section
+does not design a full identity system.
 
 - **Scope.** A token is bound to one Community instance. Community refuses a token presented to any other
   instance.

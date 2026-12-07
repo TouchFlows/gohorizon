@@ -29,8 +29,12 @@ exception is an unexpected server failure, which answers `500` with the plain te
 whose operation the application withholds answers `503` with the descriptor's reason in `error`.
 
 **Authentication.** Today a signed-in browser session, created by `POST /api/v1/session`, is the only way in.
-Every mutating route also needs the `X-CSRF-Token` header (docs/adr/0009, docs/adr/0011). Machine clients that use
-tokens are designed but not implemented. Until they are, do not build automation that uses session cookies.
+Every mutating route also needs the `X-CSRF-Token` header (docs/adr/0009, docs/adr/0011), except a request that
+presents a machine token. A machine client sends `Authorization: Bearer <token>` instead of a session cookie. A
+read token is answered as a viewer and can read. An operator token is refused operator actions until a
+responsible human can be asserted, because a machine token acts for no person yet (docs/adr/0018). A request with a bearer header is judged by that token alone: a session cookie it also carries is
+ignored, and a refused token is refused rather than falling back to the cookie. Tokens are created, rotated and
+revoked on the host with `gohorizon token` (docs/adr/0018). Do not build automation on session cookies.
 
 **Roles.** Reads need any signed-in role. Restart, failed-job retry and failed-job delete need the `operator` role
 or above. Capability refresh needs the `administrator` role.

@@ -1,0 +1,106 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// tokenConfig writes a configuration whose storage sits in a fresh directory, which is where the
+// token database and the instance identifier are kept.
+func tokenConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gohorizon.yaml")
+	body := "storage:\n  path: " + filepath.Join(dir, "gohorizon.db") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// secretFrom reads the secret a create or rotate printed; it is the only place it is ever shown.
+func secretFrom(t *testing.T, output string) string {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		if value, ok := strings.CutPrefix(line, "secret: "); ok {
+			return value
+		}
+	}
+	t.Fatalf("no secret in output:\n%s", output)
+	return ""
+}
+
+func idFrom(t *testing.T, output string) string {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		if value, ok := strings.CutPrefix(line, "id: "); ok {
+			return value
+		}
+	}
+	t.Fatalf("no id in output:\n%s", output)
+	return ""
+}
+
+// TestTheTokenCommandsCreateListRotateAndRevoke drives the whole host-side lifecycle through the
+// command, and checks that the secret is printed by create and never by list.
+func TestTheTokenCommandsCreateListRotateAndRevoke(t *testing.T) {
+	config := tokenConfig(t)
+	var out, errOut bytes.Buffer
+
+	if code := runToken([]string{"create", "-config", config, "-name", "ci", "-permission", "operator"}, &out, &errOut); code != 0 {
+		t.Fatalf("create exited %d: %s", code, errOut.String())
+	}
+	created := out.String()
+	secret := secretFrom(t, created)
+	id := idFrom(t, created)
+	if !strings.HasPrefix(secret, "gho_") {
+		t.Fatalf("secret %q lacks the token prefix", secret)
+	}
+
+	out.Reset()
+	if code := runToken([]string{"list", "-config", config}, &out, &errOut); code != 0 {
+		t.Fatalf("list exited %d: %s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), secret) || !strings.Contains(out.String(), id) {
+		t.Fatalf("list shows the secret or hides the id:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := runToken([]string{"rotate", "-config", config, "-id", id}, &out, &errOut); code != 0 {
+		t.Fatalf("rotate exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "keeps working for 24h0m0s") {
+		t.Fatalf("rotate did not say how long the old token lasts:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := runToken([]string{"rotate", "-config", config, "-id", id, "-overlap", "0"}, &out, &errOut); code == 0 {
+		t.Fatal("rotating a token that is already in its overlap exited 0")
+	}
+
+	out.Reset()
+	if code := runToken([]string{"revoke", "-config", config, "-id", id}, &out, &errOut); code != 0 {
+		t.Fatalf("revoke exited %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	if code := runToken([]string{"revoke", "-config", config, "-id", id}, &out, &errOut); code == 0 {
+		t.Fatal("revoking a token twice exited 0")
+	}
+}
+
+func TestTheTokenCommandRefusesAConfigWithoutStorage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gohorizon.yaml")
+	if err := os.WriteFile(path, []byte("server: {}\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	if code := runToken([]string{"create", "-config", path, "-name", "ci", "-permission", "read"}, &out, &errOut); code == 0 {
+		t.Fatal("a token was minted for a configuration with no storage to bind it to")
+	}
+	if !strings.Contains(errOut.String(), "storage.path") {
+		t.Fatalf("the refusal does not name the missing setting: %q", errOut.String())
+	}
+}

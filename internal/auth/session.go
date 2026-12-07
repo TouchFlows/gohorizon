@@ -99,6 +99,9 @@ type Identity struct {
 	Name      string    `json:"user"`
 	Role      string    `json:"role"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// Machine is true when a machine token, not a session cookie, authenticated the request. Such a
+	// request carries no ambient credential, so the CSRF check does not apply to it.
+	Machine bool `json:"-"`
 }
 
 // Store verifies passwords and signs sessions. It holds no server state beyond the
@@ -113,6 +116,7 @@ type Store struct {
 	revoked map[string]time.Time // jti -> token expiry
 	limiter *limiter
 	trusted []netip.Prefix // peers whose X-Forwarded-For is believed
+	tokens  *MachineTokens // nil when machine tokens are not configured
 }
 
 // Options configures a Store. Users maps a name to its encoded password hash and role.
@@ -128,6 +132,9 @@ type Options struct {
 	// arrive from one of them is keyed on its own address, so a client cannot rotate the
 	// header to outrun the limiter.
 	TrustedProxies []netip.Prefix
+	// Tokens authenticates machine tokens presented as a bearer header. Nil refuses every bearer
+	// request, so a deployment without the store has no machine access at all.
+	Tokens *MachineTokens
 }
 
 func New(opts Options) (*Store, error) {
@@ -175,6 +182,7 @@ func New(opts Options) (*Store, error) {
 		revoked: map[string]time.Time{},
 		limiter: newLimiter(now),
 		trusted: append([]netip.Prefix(nil), opts.TrustedProxies...),
+		tokens:  opts.Tokens,
 	}, nil
 }
 
@@ -252,6 +260,11 @@ func (s *Store) End(w http.ResponseWriter, r *http.Request) {
 // Current returns the identity the request carries, if the cookie is present, correctly
 // signed, unexpired and not revoked.
 func (s *Store) Current(r *http.Request) (Identity, bool) {
+	// A bearer header decides the request on its own: a request that presents one is answered by
+	// the machine token or refused, and never falls back to a session cookie it also carries.
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		return s.machineIdentity(r, strings.TrimSpace(strings.TrimPrefix(header, "Bearer ")))
+	}
 	token, ok := s.token(r)
 	if !ok {
 		return Identity{}, false
@@ -276,6 +289,24 @@ func (s *Store) Current(r *http.Request) (Identity, bool) {
 		return Identity{}, false
 	}
 	return Identity{Name: claims.Subject, Role: user.Role, ExpiresAt: claims.expiry().UTC()}, true
+}
+
+// machineIdentity answers a bearer secret with the token it belongs to, as the identity its
+// permission is answered with. A refused secret answers nothing, like a session that is not there.
+func (s *Store) machineIdentity(r *http.Request, secret string) (Identity, bool) {
+	if s.tokens == nil || secret == "" {
+		return Identity{}, false
+	}
+	record, err := s.tokens.Authenticate(r.Context(), secret)
+	if err != nil {
+		return Identity{}, false
+	}
+	return Identity{
+		Name:      "token " + record.Name + " (" + record.ID + ")",
+		Role:      RoleFor(record.Permission),
+		ExpiresAt: record.ExpiresAt,
+		Machine:   true,
+	}, true
 }
 
 // claims is what the token says: who it is for and how long it lives. It deliberately says

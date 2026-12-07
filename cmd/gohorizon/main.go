@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +41,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	command := args[0]
+	if command == "token" {
+		return runToken(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "/etc/gohorizon/gohorizon.yaml", "path to gohorizon.yaml")
@@ -220,17 +224,146 @@ func newAuthStore(cfg *config.Config) (*auth.Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	tokens, err := openMachineTokens(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return auth.New(auth.Options{
-		Users: users,
-		Key:   []byte(key),
-		TTL:   time.Duration(cfg.Server.Auth.SessionHours) * time.Hour,
+		Users:  users,
+		Key:    []byte(key),
+		TTL:    time.Duration(cfg.Server.Auth.SessionHours) * time.Hour,
+		Tokens: tokens,
 		// The limiter counts the client a trusted proxy forwarded for; without these the
 		// whole deployment shares one count, because every request arrives from the proxy.
 		TrustedProxies: proxies,
 	})
 }
 
+// openMachineTokens opens the token store beside the storage database, bound to this install's
+// identifier. Without a storage path there is no identifier to bind to, so no token is accepted.
+func openMachineTokens(cfg *config.Config) (*auth.MachineTokens, error) {
+	if cfg.Storage.Path == "" {
+		return nil, nil
+	}
+	instanceID, err := supervisor.LoadInstanceID(cfg.Storage.Path)
+	if err != nil {
+		return nil, fmt.Errorf("instance identifier: %w", err)
+	}
+	return auth.OpenMachineTokens(cfg.Storage.Path, instanceID)
+}
+
+// runToken manages machine tokens from the host: create, rotate, revoke and list. It opens the same
+// token database the service reads, so a change takes effect at the next request, with no restart.
+func runToken(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("token "+action, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "/etc/gohorizon/gohorizon.yaml", "path to gohorizon.yaml")
+	name := fs.String("name", "", "create: a name for the token, so the audit trail reads as more than an id")
+	permission := fs.String("permission", auth.PermissionRead, "create: read, or operator (which implies read)")
+	id := fs.String("id", "", "rotate or revoke: the token's id, as list prints it")
+	overlap := fs.Duration("overlap", auth.DefaultRotationOverlap, "rotate: how long the old token keeps working, 0 to 168h")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if cfg.Storage.Path == "" {
+		fmt.Fprintln(stderr, "machine tokens are kept beside storage.path, which this configuration does not set")
+		return 1
+	}
+	tokens, err := openMachineTokens(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = tokens.Close() }()
+
+	ctx := context.Background()
+	actor := operatorName()
+	switch action {
+	case "create":
+		record, secret, err := tokens.Create(ctx, *name, *permission, actor)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		printSecret(stdout, record, secret)
+		return 0
+	case "rotate":
+		record, secret, err := tokens.Rotate(ctx, *id, *overlap, actor)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		printSecret(stdout, record, secret)
+		if *overlap == 0 {
+			fmt.Fprintf(stdout, "the previous token %s is revoked now\n", record.RotatedFrom)
+		} else {
+			fmt.Fprintf(stdout, "the previous token %s keeps working for %s\n", record.RotatedFrom, *overlap)
+		}
+		return 0
+	case "revoke":
+		if err := tokens.Revoke(ctx, *id); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "revoked %s\n", *id)
+		return 0
+	case "list":
+		listed, err := tokens.List(ctx)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "id\tname\tpermission\tcreated_by\tcreated_at\trotated_from\texpires_at\trevoked_at")
+		for _, record := range listed {
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", record.ID, record.Name, record.Permission,
+				record.CreatedBy, record.CreatedAt.Format(time.RFC3339), record.RotatedFrom,
+				timeOrDash(record.ExpiresAt), timeOrDash(record.RevokedAt))
+		}
+		return 0
+	default:
+		fmt.Fprintln(stderr, "usage: gohorizon token <create|rotate|revoke|list> [-config path] [flags]")
+		return 2
+	}
+}
+
+// printSecret shows a new token's secret exactly once; the store keeps only its hash.
+func printSecret(w io.Writer, record auth.TokenRecord, secret string) {
+	fmt.Fprintf(w, "id: %s\nname: %s\npermission: %s\nsecret: %s\n", record.ID, record.Name, record.Permission, secret)
+	fmt.Fprintln(w, "the secret is shown once and cannot be read back; store it now")
+}
+
+func timeOrDash(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Format(time.RFC3339)
+}
+
+// operatorName is the human who ran the command, recorded as the token's creator. The account the
+// command runs under is the only identity a host-side command has.
+func operatorName() string {
+	if current, err := user.Current(); err == nil && current.Username != "" {
+		return current.Username
+	}
+	if name := os.Getenv("USER"); name != "" {
+		return name
+	}
+	return "unknown"
+}
+
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: gohorizon <run|validate|passwd|version> [-config path]")
+	fmt.Fprintln(w, "       gohorizon token <create|rotate|revoke|list> [-config path] [-name n -permission read|operator] [-id id] [-overlap 24h]")
 	fmt.Fprintln(w, "       gohorizon passwd [-password value]   (hash a dashboard password; reads stdin when -password is omitted)")
 }

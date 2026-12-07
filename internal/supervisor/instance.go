@@ -88,3 +88,10 @@ func newInstanceUUID() (string, error) {
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
+
+// LoadInstanceID returns the identifier of the install whose storage database is at storagePath,
+// creating it on first use exactly as the service does at start, so a command that runs beside the
+// service reads the same identity.
+func LoadInstanceID(storagePath string) (string, error) {
+	return loadOrCreateInstanceID(filepath.Dir(storagePath))
+}

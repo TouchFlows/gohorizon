@@ -338,6 +338,23 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 				writeError(w, http.StatusForbidden, minimum+" role required")
 				return
 			}
+			// A machine token acts for no person. Until the delegated user assertion is approved, the
+			// audit trail has no responsible human to record for it, so it may read but not act
+			// (docs/architecture/open-core-design.md §3.1, docs/adr/0018).
+			if identity.Machine && auth.Rank(minimum) > auth.Rank(auth.RoleViewer) {
+				const reason = "a machine token cannot take operator actions: no responsible human is asserted"
+				auditor.Record(r, audit.Event{
+					Action:  action,
+					Outcome: audit.OutcomeRefused,
+					User:    identity.Name,
+					Role:    identity.Role,
+					Address: store.ClientAddress(r),
+					Detail:  reason,
+				})
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusForbidden, reason)
+				return
+			}
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -352,6 +369,12 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 func requireCSRF(store *auth.Store, action string, auditor *audit.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// A machine token travels in a header that a browser does not send on its own, so no
+			// cross-site form can ride on it and the double-submit check has nothing to protect.
+			if identity, ok := store.Current(r); ok && identity.Machine {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if store.VerifyCSRF(r) {
 				next.ServeHTTP(w, r)
 				return
