@@ -187,6 +187,18 @@ final class JobPublisherTest extends TestCase
         self::assertSame([], $redis->commands, 'a refused payload must not reach Redis');
     }
 
+    public function test_a_handler_without_a_schema_is_not_checked_against_the_provider_shape(): void
+    {
+        $redis = new RecordingRedis();
+        $publisher = new JobPublisher($redis, null, new Keys('production', 'production'));
+
+        $publisher->publish('reports', 'reports.build-summary', 'report:2026-12', ['month' => '2026-12']);
+
+        self::assertCount(1, $redis->commands);
+        $envelope = json_decode($redis->commands[0][4], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['month' => '2026-12'], $envelope['payload']);
+    }
+
     public function test_the_bundled_payload_schema_is_the_copy_the_go_runner_reads(): void
     {
         self::assertSame(
