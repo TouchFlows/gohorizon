@@ -2310,6 +2310,8 @@ type fixtureJobsStream struct {
 	mu      sync.Mutex
 	batches [][]redis.StreamMessage
 	acks    []string
+	// deadList is the dead-letter listing, newest first, as the stream orders it.
+	deadList []redis.DeadEntry
 	// handled and discarded are the records, per pipeline, that outlive a runner.
 	handled   map[string]int
 	discarded map[string]int
@@ -2391,13 +2393,19 @@ func (blockingBacklogStream) DeadLetterBacklog(ctx context.Context, _ string) (i
 }
 
 // DeadLetterBacklog answers that the dead-letter stream is empty.
+func (f *fixtureJobsStream) DeadJobs(_ context.Context, _, before string, count int64) ([]redis.DeadEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return deadPage(f.deadList, before, count), nil
+}
+
 func (f *fixtureJobsStream) DeadLetterBacklog(context.Context, string) (int, error) {
 	return 0, nil
 }
 
 // DeadLetterJob answers that no entry has used its attempts: the fixture's jobs are delivered
 // once, so a supervisor test never reaches the dead-letter path through this fake.
-func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string) (bool, error) {
+func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string, string) (bool, error) {
 	return false, nil
 }
 
@@ -2540,6 +2548,7 @@ func TestJobPipelineCountersReachTheReport(t *testing.T) {
 	// The fixture never exhausts an entry, so its dead-letter count is a lifetime zero: the counter
 	// is reported, and it reads zero rather than being left out of the row.
 	want := health.JobPipeline{
+		Application:  "production",
 		Pipeline:     "provider-ingestion",
 		Handled:      health.Lifetime(1),
 		Failed:       health.SinceStart(1),
@@ -2904,10 +2913,26 @@ func (f *fixtureJobsStream) RequeueDeadJob(context.Context, string, string, stri
 	return "", false, nil
 }
 
-func (f *fixtureJobsStream) DeadJobs(context.Context, string, int) ([]redis.DeadEntry, error) {
-	return nil, nil
-}
-
 func (f *fixtureJobsStream) PurgeDeadJob(context.Context, string, string) (bool, error) {
 	return false, nil
+}
+
+// deadPage answers a DeadJobs read from entries held newest first, the way the stream orders them: the
+// entries after before, up to count.
+func deadPage(entries []redis.DeadEntry, before string, count int64) []redis.DeadEntry {
+	start := 0
+	if before != "" {
+		start = len(entries)
+		for i, entry := range entries {
+			if entry.ID == before {
+				start = i + 1
+				break
+			}
+		}
+	}
+	end := start + int(count)
+	if end > len(entries) {
+		end = len(entries)
+	}
+	return entries[start:end]
 }

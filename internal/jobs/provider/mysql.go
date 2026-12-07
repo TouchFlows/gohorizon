@@ -33,7 +33,7 @@ func OpenMySQL(ctx context.Context, dsn, table string) (*MySQLSink, error) {
 		return nil, fmt.Errorf("table %q must be a bare table name (letters, digits, underscore)", table)
 	}
 	if dsn == "" {
-		return nil, errors.New("the application DSN is empty; applications[].database.dsn_env names an unset variable")
+		return nil, errors.New("the application DSN is empty; applications[].database names a dsn_env that is unset or a dsn_file that is empty")
 	}
 
 	cfg, err := mysql.ParseDSN(dsn)

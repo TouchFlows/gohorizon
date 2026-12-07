@@ -24,9 +24,9 @@ import (
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
+	"github.com/gohorizon/gohorizon/internal/jobs/talkwalker"
 	"github.com/gohorizon/gohorizon/internal/supervisor"
 	"github.com/gohorizon/gohorizon/internal/version"
-	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 func main() {
@@ -116,22 +116,42 @@ func runService(path string, stdout, stderr io.Writer) int {
 	// The native job handlers this build implements. A configured pipeline with no handler here
 	// refuses startup inside the service, so an empty map is the honest default when nothing is
 	// configured (docs/adr/0015 item 6).
-	handlers := map[string]jobs.Handler{}
-	closeSinks := func() error { return nil }
-	if app := cfg.Application(); app != nil && len(app.Pipelines) > 0 {
-		handlers, closeSinks, err = provider.NewHandlers(ctx, *app)
-		if err != nil {
-			log.Error("the native job runtime is not usable", "error", err)
-			return 1
+	// Each native application gets its own handlers, because a tenant's handlers write into that
+	// tenant's database and must not reach another application's pipelines.
+	var options []supervisor.Option
+	var closers []func() error
+	closeSinks := func() error {
+		var errs []error
+		for _, closer := range closers {
+			errs = append(errs, closer())
 		}
+		return errors.Join(errs...)
 	}
 	defer func() {
 		if err := closeSinks(); err != nil {
 			log.Warn("could not close the job database connections", "error", err)
 		}
 	}()
+	for _, app := range cfg.NativeApplications() {
+		providerHandlers, closeProvider, err := provider.NewHandlers(ctx, *app)
+		if err != nil {
+			log.Error("the native job runtime is not usable", "application", app.ID, "error", err)
+			return 1
+		}
+		closers = append(closers, closeProvider)
+		talkwalkerHandlers, closeTalkwalker, err := talkwalker.NewHandlers(ctx, *app)
+		if err != nil {
+			log.Error("the native job runtime is not usable", "application", app.ID, "error", err)
+			return 1
+		}
+		closers = append(closers, closeTalkwalker)
+		for name, handler := range talkwalkerHandlers {
+			providerHandlers[name] = handler
+		}
+		options = append(options, supervisor.WithApplicationHandlers(app.ID, providerHandlers))
+	}
 
-	service, err := supervisor.New(ctx, cfg, log, supervisor.WithHandlers(handlers))
+	service, err := supervisor.New(ctx, cfg, log, options...)
 	if err != nil {
 		log.Error("could not start", "error", err)
 		return 1

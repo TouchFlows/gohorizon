@@ -26,8 +26,12 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
 
 ## Decision (proposed)
 
-1. **Two actions, one entry at a time.** `POST /api/v1/native/{pipeline}/dead/{id}/requeue` and
-   `DELETE /api/v1/native/{pipeline}/dead/{id}`. No bulk form and no pattern form in this ADR: a bulk
+1. **Two actions, one entry at a time.** `POST /api/v1/native/{application}/{pipeline}/dead/{id}/requeue` and
+   `DELETE /api/v1/native/{application}/{pipeline}/dead/{id}`. The application segment names the
+   application that owns the pipeline, because a pipeline name is unique only inside one application.
+   The list is `GET /api/v1/native/{application}/{pipeline}/dead?limit=&before=`: one page of the stream,
+   newest first, with `next_before` as the cursor for the next page. It shows the source id, attempts,
+   reason and time of each entry, never its payload, and any signed-in role may read it. No bulk form and no pattern form in this ADR: a bulk
    requeue of many dead jobs is a separate decision, because each handler's idempotency decides whether
    a replay is safe.
 2. **Requeue is one script.** It reads the dead entry, adds a new entry to the job stream with only

@@ -228,6 +228,9 @@ func buildBinary(t *testing.T) string {
 type configInput struct {
 	listen, redisAddr, fixture, php string
 	redisDB                         int
+	// dsnFile, when set, is the secret file the service reads the application's DSN from; otherwise the
+	// config names the DSN's environment variable.
+	dsnFile string
 }
 
 // writeConfig writes the service's config: the harness application, its native pipeline writing the
@@ -257,7 +260,7 @@ applications:
     environment: %s
     redis_connection: redis
     database:
-      dsn_env: GOHORIZON_HARNESS_APP_DSN
+      %s
     pipelines:
       - name: %s
         handlers: [provider.fetch-and-store]
@@ -281,7 +284,7 @@ applications:
         shutdown_grace: 8
         restart_backoff: 1
 `, in.listen, filepath.Join(dir, "metrics.db"), in.redisAddr, in.redisDB,
-		Application, in.fixture, in.php, Environment,
+		Application, in.fixture, in.php, Environment, databaseSource(in.dsnFile),
 		Pipeline, harnessTable, harnessClaimIdleSeconds, harnessIdleQueue)
 
 	path := filepath.Join(dir, "gohorizon.yaml")
@@ -289,6 +292,14 @@ applications:
 		t.Fatalf("write config: %v", err)
 	}
 	return path
+}
+
+// databaseSource is the config line that names where the service reads the application's DSN.
+func databaseSource(dsnFile string) string {
+	if dsnFile != "" {
+		return fmt.Sprintf("dsn_file: %q", dsnFile)
+	}
+	return "dsn_env: GOHORIZON_HARNESS_APP_DSN"
 }
 
 // startService runs the built binary with the config, and returns the process so the test can stop

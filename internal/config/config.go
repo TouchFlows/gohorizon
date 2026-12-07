@@ -153,15 +153,39 @@ type Database struct {
 	// DSNEnv names the environment variable holding the MySQL DSN, so the password stays in the
 	// environment and never in this file.
 	DSNEnv string `yaml:"dsn_env"`
+	// DSNFile names a file holding the MySQL DSN, for a deployment that keeps secrets in files. The file
+	// is read when the job runtime starts, so a rotated DSN takes effect at the next start. It must be
+	// readable by the service user only.
+	DSNFile string `yaml:"dsn_file"`
 }
 
-// DSN resolves database.dsn_env at connection time. The value is never stored on the config or
-// logged.
-func (d Database) DSN() string {
-	if d.DSNEnv == "" {
-		return ""
+// DSN resolves the DSN the configuration names, at connection time. The value is never stored on the
+// config or logged. An empty result means neither source is set.
+func (d Database) DSN() (string, error) {
+	if d.DSNFile != "" {
+		return readDSNFile(d.DSNFile)
 	}
-	return os.Getenv(d.DSNEnv)
+	if d.DSNEnv != "" {
+		return os.Getenv(d.DSNEnv), nil
+	}
+	return "", nil
+}
+
+// readDSNFile reads a DSN from a file that no one but its owner can read. A DSN in a file that group or
+// others can read is a password those users can read too, so the file is refused rather than used.
+func readDSNFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("database.dsn_file: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("database.dsn_file %s is readable by its group or others (mode %04o); make it readable by its owner only (0600)", path, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("database.dsn_file: %w", err)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 // Pipeline is one native job pipeline: a stream this service reads, the handlers it may route
@@ -342,13 +366,28 @@ func (c *Config) normalize() {
 	}
 }
 
-// Application returns the single configured application. v1 supports exactly one;
-// callers must have validated the configuration first.
+// Application returns the application PHP supervision manages: the one that declares supervisors.
+// Validation allows exactly one, so callers must have validated the configuration first. It is nil
+// when no application declares supervisors.
 func (c *Config) Application() *Application {
-	if len(c.Applications) == 0 {
-		return nil
+	for i := range c.Applications {
+		if len(c.Applications[i].Supervisors) > 0 {
+			return &c.Applications[i]
+		}
 	}
-	return &c.Applications[0]
+	return nil
+}
+
+// NativeApplications returns every application that runs native pipelines, in configuration order. The
+// supervised application is among them when it declares pipelines too.
+func (c *Config) NativeApplications() []*Application {
+	var apps []*Application
+	for i := range c.Applications {
+		if len(c.Applications[i].Pipelines) > 0 {
+			apps = append(apps, &c.Applications[i])
+		}
+	}
+	return apps
 }
 
 func (s *Supervisor) ShutdownGraceDuration() time.Duration {

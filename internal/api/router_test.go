@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -45,17 +46,17 @@ type stubProvider struct {
 
 	// Native dead-letter actions: the pipelines the service runs, what requeue answered, and what
 	// the two actions were asked for.
-	nativePipelines []string
-	requeueNew      string
-	requeueSource   string
-	requeueErr      error
-	deadEntries     []jobs.DeadJob
-	deadErr         error
-	deadLimit       int
-	deadCalls       int
-	purgeErr        error
-	requeued        []string
-	purged          []string
+	nativePipelines []jobs.NativePipeline
+	// deadPage and deadErr answer ListDeadJobs; listed records each read.
+	deadPage      jobs.DeadJobsPage
+	deadErr       error
+	listed        []string
+	requeueNew    string
+	requeueSource string
+	requeueErr    error
+	purgeErr      error
+	requeued      []string
+	purged        []string
 
 	// The workers a handler asked to restart, and what the restart answered.
 	restarted  []string
@@ -598,20 +599,19 @@ func TestHealthStillReportsLockDegradation(t *testing.T) {
 	}
 }
 
-func (s *stubProvider) NativePipelines() []string { return s.nativePipelines }
+func (s *stubProvider) NativePipelines() []jobs.NativePipeline { return s.nativePipelines }
 
-func (s *stubProvider) DeadJobs(_ context.Context, _ string, limit int) ([]jobs.DeadJob, error) {
-	s.deadCalls++
-	s.deadLimit = limit
-	return s.deadEntries, s.deadErr
-}
-
-func (s *stubProvider) RequeueDeadJob(_ context.Context, pipeline, id string) (string, string, error) {
-	s.requeued = append(s.requeued, pipeline+"/"+id)
+func (s *stubProvider) RequeueDeadJob(_ context.Context, application, pipeline, id string) (string, string, error) {
+	s.requeued = append(s.requeued, application+"/"+pipeline+"/"+id)
 	return s.requeueNew, s.requeueSource, s.requeueErr
 }
 
-func (s *stubProvider) PurgeDeadJob(_ context.Context, pipeline, id string) error {
-	s.purged = append(s.purged, pipeline+"/"+id)
+func (s *stubProvider) PurgeDeadJob(_ context.Context, application, pipeline, id string) error {
+	s.purged = append(s.purged, application+"/"+pipeline+"/"+id)
 	return s.purgeErr
+}
+
+func (s *stubProvider) ListDeadJobs(_ context.Context, application, pipeline, before string, limit int) (jobs.DeadJobsPage, error) {
+	s.listed = append(s.listed, fmt.Sprintf("%s/%s/%q/%d", application, pipeline, before, limit))
+	return s.deadPage, s.deadErr
 }

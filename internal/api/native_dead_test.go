@@ -6,21 +6,27 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/jobs"
 )
 
 const (
-	testNativePipeline = "provider-ingestion"
-	testDeadEntry      = "9-0"
+	testNativeApplication = "tenant-admo"
+	testNativePipeline    = "provider-ingestion"
+	testDeadEntry         = "9-0"
 )
+
+// testNativePipelines is the one native pipeline the stub reports, in the application that owns it.
+var testNativePipelines = []jobs.NativePipeline{{Application: testNativeApplication, Pipeline: testNativePipeline}}
 
 // nativeRequest sends a requeue (POST) or purge (DELETE) of one dead entry, with the token and the
 // session the test signed in with.
-func nativeRequest(handler http.Handler, method, pipeline, id, token string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	path := "/api/v1/native/" + pipeline + "/dead/" + id
+func nativeRequest(handler http.Handler, method, application, pipeline, id, token string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	path := "/api/v1/native/" + application + "/" + pipeline + "/dead/" + id
 	if method == http.MethodPost {
 		path += "/requeue"
 	}
@@ -61,7 +67,7 @@ func TestNativeActionsNeedTheTokenAndAnOperatorRole(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			handler, provider, _ := adminRouter(t, tc.role)
-			provider.nativePipelines = []string{testNativePipeline}
+			provider.nativePipelines = testNativePipelines
 			provider.requeueNew, provider.requeueSource = "1-0", "4-0"
 			session, csrf := signInForAdmin(t, handler)
 			token := ""
@@ -70,7 +76,7 @@ func TestNativeActionsNeedTheTokenAndAnOperatorRole(t *testing.T) {
 				token = csrf.Value
 			}
 
-			recorder := nativeRequest(handler, tc.method, testNativePipeline, testDeadEntry, token, session, csrf)
+			recorder := nativeRequest(handler, tc.method, testNativeApplication, testNativePipeline, testDeadEntry, token, session, csrf)
 			if recorder.Code != tc.want {
 				t.Fatalf("status = %d, want %d (body %s)", recorder.Code, tc.want, recorder.Body)
 			}
@@ -88,11 +94,11 @@ func TestNativeActionsNeedTheTokenAndAnOperatorRole(t *testing.T) {
 
 func TestRequeueIsAuditedWithItsSourceAndNewEntryButNotThePayload(t *testing.T) {
 	handler, provider, records := adminRouter(t, auth.RoleOperator)
-	provider.nativePipelines = []string{testNativePipeline}
+	provider.nativePipelines = testNativePipelines
 	provider.requeueNew, provider.requeueSource = "1-0", "4-0"
 	session, csrf := signInForAdmin(t, handler)
 
-	recorder := nativeRequest(handler, http.MethodPost, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
+	recorder := nativeRequest(handler, http.MethodPost, testNativeApplication, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202 (body %s)", recorder.Code, recorder.Body)
 	}
@@ -100,7 +106,7 @@ func TestRequeueIsAuditedWithItsSourceAndNewEntryButNotThePayload(t *testing.T) 
 	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("decode answer: %v", err)
 	}
-	if answer["requeued"] != "1-0" || answer["job"] != testDeadEntry {
+	if answer["application"] != testNativeApplication || answer["requeued"] != "1-0" || answer["job"] != testDeadEntry {
 		t.Errorf("answer = %v, want the new entry and the dead entry", answer)
 	}
 
@@ -111,7 +117,7 @@ func TestRequeueIsAuditedWithItsSourceAndNewEntryButNotThePayload(t *testing.T) 
 	if allowed["user"] != "alice" || allowed["role"] != auth.RoleOperator || allowed["address"] != "192.0.2.10" {
 		t.Errorf("record = %v, want alice as operator from the client address", allowed)
 	}
-	want := "pipeline provider-ingestion, dead entry 9-0, source 4-0, new entry 1-0"
+	want := "application tenant-admo, pipeline provider-ingestion, dead entry 9-0, source 4-0, new entry 1-0"
 	if allowed["detail"] != want {
 		t.Errorf("detail = %v, want %q", allowed["detail"], want)
 	}
@@ -119,10 +125,10 @@ func TestRequeueIsAuditedWithItsSourceAndNewEntryButNotThePayload(t *testing.T) 
 
 func TestPurgeIsAudited(t *testing.T) {
 	handler, provider, records := adminRouter(t, auth.RoleOperator)
-	provider.nativePipelines = []string{testNativePipeline}
+	provider.nativePipelines = testNativePipelines
 	session, csrf := signInForAdmin(t, handler)
 
-	recorder := nativeRequest(handler, http.MethodDelete, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
+	recorder := nativeRequest(handler, http.MethodDelete, testNativeApplication, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body)
 	}
@@ -130,7 +136,7 @@ func TestPurgeIsAudited(t *testing.T) {
 	if allowed["action"] != "native-job-purge" || allowed["outcome"] != "allowed" {
 		t.Fatalf("record = %v, want an allowed native-job-purge", allowed)
 	}
-	if want := "pipeline provider-ingestion, dead entry 9-0"; allowed["detail"] != want {
+	if want := "application tenant-admo, pipeline provider-ingestion, dead entry 9-0"; allowed["detail"] != want {
 		t.Errorf("detail = %v, want %q", allowed["detail"], want)
 	}
 }
@@ -152,11 +158,11 @@ func TestNativeActionAnswersEachRefusalWithItsStatusAndRecord(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			handler, provider, records := adminRouter(t, auth.RoleOperator)
-			provider.nativePipelines = []string{testNativePipeline}
+			provider.nativePipelines = testNativePipelines
 			provider.requeueErr = tc.err
 			session, csrf := signInForAdmin(t, handler)
 
-			recorder := nativeRequest(handler, http.MethodPost, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
+			recorder := nativeRequest(handler, http.MethodPost, testNativeApplication, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
 			if recorder.Code != tc.status {
 				t.Fatalf("status = %d, want %d (body %s)", recorder.Code, tc.status, recorder.Body)
 			}
@@ -172,7 +178,7 @@ func TestNativeActionsAreRefusedWhenTheServiceRunsNoNativePipeline(t *testing.T)
 	handler, provider, records := adminRouter(t, auth.RoleOperator)
 	session, csrf := signInForAdmin(t, handler)
 
-	recorder := nativeRequest(handler, http.MethodPost, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
+	recorder := nativeRequest(handler, http.MethodPost, testNativeApplication, testNativePipeline, testDeadEntry, csrf.Value, session, csrf)
 	if recorder.Code == http.StatusAccepted {
 		t.Fatalf("status = 202 with no native pipeline configured; body %s", recorder.Body)
 	}
@@ -203,23 +209,39 @@ func TestDescriptorOffersNativeActionsOnlyWithANativePipeline(t *testing.T) {
 		return answer.Operations
 	}
 
-	with := read(&stubProvider{caps: descriptor(), nativePipelines: []string{testNativePipeline}})
-	if !with["native_job_requeue"] || !with["native_job_purge"] {
-		t.Errorf("operations with a native pipeline = %v, want both native operations offered", with)
+	with := read(&stubProvider{caps: descriptor(), nativePipelines: testNativePipelines})
+	if !with["native_job_requeue"] || !with["native_job_purge"] || !with["native_job_list"] {
+		t.Errorf("operations with a native pipeline = %v, want the native operations and the listing offered", with)
 	}
 	without := read(&stubProvider{caps: descriptor()})
-	if without["native_job_requeue"] || without["native_job_purge"] {
-		t.Errorf("operations with no native pipeline = %v, want both withheld", without)
+	if without["native_job_requeue"] || without["native_job_purge"] || without["native_job_list"] {
+		t.Errorf("operations with no native pipeline = %v, want the native operations and the listing withheld", without)
 	}
-	unreadable := read(&stubProvider{capsErr: errors.New("the application cannot answer"), nativePipelines: []string{testNativePipeline}})
+	unreadable := read(&stubProvider{capsErr: errors.New("the application cannot answer"), nativePipelines: testNativePipelines})
 	if !unreadable["native_job_requeue"] || !unreadable["native_job_purge"] {
 		t.Errorf("operations with an unreadable application = %v, want the native operations still offered", unreadable)
 	}
 }
 
-// nativeListing reads the dead-entry listing of one pipeline with the session the test signed in with.
-func nativeListing(handler http.Handler, pipeline, query string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/native/"+pipeline+"/dead"+query, nil)
+// TestNativeActionsActOnTheApplicationTheyName checks the path's application reaches the service, so a
+// pipeline name shared by two applications is never acted on in the wrong one.
+func TestNativeActionsActOnTheApplicationTheyName(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleOperator)
+	provider.nativePipelines = testNativePipelines
+	provider.requeueNew, provider.requeueSource = "1-0", "4-0"
+	session, csrf := signInForAdmin(t, handler)
+
+	if recorder := nativeRequest(handler, http.MethodPost, "tenant-other", testNativePipeline, testDeadEntry, csrf.Value, session, csrf); recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body %s)", recorder.Code, recorder.Body)
+	}
+	if want := []string{"tenant-other/" + testNativePipeline + "/" + testDeadEntry}; fmt.Sprint(provider.requeued) != fmt.Sprint(want) {
+		t.Errorf("requeued = %v, want %v", provider.requeued, want)
+	}
+}
+
+// nativeList sends a read of a native pipeline's dead-letter stream with the session the test signed in with.
+func nativeList(handler http.Handler, path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, path, nil)
 	request.RemoteAddr = "192.0.2.10:5555"
 	for _, cookie := range cookies {
 		request.AddCookie(cookie)
@@ -229,65 +251,130 @@ func nativeListing(handler http.Handler, pipeline, query string, cookies ...*htt
 	return recorder
 }
 
-// TestDeadJobListingAnswersEverySignedInRoleWithoutPayloads checks that a viewer may read the listing,
-// that each entry is named by its id, source and attempts, and that no other field leaves the service.
-func TestDeadJobListingAnswersEverySignedInRoleWithoutPayloads(t *testing.T) {
+// TestListDeadJobsAnswersOnePageWithoutPayloads checks the page a viewer reads: what failed and why, the
+// cursor to the next page, and no payload anywhere in the answer (docs/adr/0017).
+func TestListDeadJobsAnswersOnePageWithoutPayloads(t *testing.T) {
 	handler, provider, _ := adminRouter(t, auth.RoleViewer)
-	provider.nativePipelines = []string{testNativePipeline}
-	provider.deadEntries = []jobs.DeadJob{{ID: testDeadEntry, SourceID: "4-0", Attempts: 3}}
+	provider.nativePipelines = testNativePipelines
+	dead := time.UnixMilli(1789462200000).UTC()
+	provider.deadPage = jobs.DeadJobsPage{
+		Jobs:       []jobs.DeadJob{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 3, Category: "timeout", DeadAt: dead}},
+		NextBefore: "1789462200000-0",
+	}
 	session, _ := signInForAdmin(t, handler)
 
-	recorder := nativeListing(handler, testNativePipeline, "", session)
+	recorder := nativeList(handler, "/api/v1/native/tenant-admo/provider-ingestion/dead?limit=5&before=1789462300000-0", session)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body)
 	}
-	if provider.deadLimit != defaultNativeDeadLimit {
-		t.Errorf("limit = %d, want the default %d", provider.deadLimit, defaultNativeDeadLimit)
-	}
 	var answer struct {
-		Entries []map[string]any `json:"entries"`
+		Application string `json:"application"`
+		Pipeline    string `json:"pipeline"`
+		DeadJobs    []struct {
+			ID       string    `json:"id"`
+			SourceID string    `json:"source_id"`
+			Attempts int       `json:"attempts"`
+			Category string    `json:"category"`
+			DeadAt   time.Time `json:"dead_at"`
+		} `json:"dead_jobs"`
+		NextBefore string `json:"next_before"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(answer.Entries) != 1 || answer.Entries[0]["id"] != testDeadEntry || answer.Entries[0]["source_id"] != "4-0" {
-		t.Fatalf("entries = %v, want the dead entry with its source", answer.Entries)
+	if answer.Application != testNativeApplication || answer.Pipeline != testNativePipeline {
+		t.Errorf("answer names %s/%s, want %s/%s", answer.Application, answer.Pipeline, testNativeApplication, testNativePipeline)
 	}
-	for key := range answer.Entries[0] {
-		if key != "id" && key != "source_id" && key != "attempts" {
-			t.Errorf("entry carries %q; the listing names only id, source_id and attempts", key)
-		}
+	if len(answer.DeadJobs) != 1 || answer.DeadJobs[0].Category != "timeout" || answer.DeadJobs[0].SourceID != "4-0" || answer.DeadJobs[0].Attempts != 3 {
+		t.Fatalf("dead jobs = %+v, want the one entry with its source, attempts and category", answer.DeadJobs)
+	}
+	if !answer.DeadJobs[0].DeadAt.Equal(dead) || answer.NextBefore != "1789462200000-0" {
+		t.Errorf("answer = %+v, want the dead time and the cursor for the next page", answer)
+	}
+	if strings.Contains(recorder.Body.String(), "payload") {
+		t.Errorf("the list carries a payload field: %s", recorder.Body)
+	}
+	if want := `tenant-admo/provider-ingestion/"1789462300000-0"/5`; len(provider.listed) != 1 || provider.listed[0] != want {
+		t.Errorf("provider read = %v, want %q", provider.listed, want)
 	}
 }
 
-// TestDeadJobListingRefusesAnUnknownPipelineAndABadLimit checks that a bad request is answered before
-// the service reads the dead-letter stream, and that an unknown pipeline is a 404.
-func TestDeadJobListingRefusesAnUnknownPipelineAndABadLimit(t *testing.T) {
-	cases := []struct {
-		name, query string
-		err         error
-		status      int
-		calls       int
-	}{
-		{name: "an unknown pipeline", query: "", err: fmt.Errorf("%w: %q", jobs.ErrNoNativePipeline, "other"), status: http.StatusNotFound, calls: 1},
-		{name: "a limit of zero", query: "?limit=0", status: http.StatusBadRequest, calls: 0},
-		{name: "a limit over the maximum", query: "?limit=201", status: http.StatusBadRequest, calls: 0},
-		{name: "a limit that is not a number", query: "?limit=ten", status: http.StatusBadRequest, calls: 0},
+// Every role may read the list, so a viewer's session is enough.
+func TestListDeadJobsIsOpenToAViewer(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleViewer)
+	provider.nativePipelines = testNativePipelines
+	session, _ := signInForAdmin(t, handler)
+	if recorder := nativeList(handler, "/api/v1/native/"+testNativeApplication+"/"+testNativePipeline+"/dead", session); recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d for a viewer, want 200 (body %s)", recorder.Code, recorder.Body)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			handler, provider, _ := adminRouter(t, auth.RoleViewer)
-			provider.nativePipelines = []string{testNativePipeline}
-			provider.deadErr = tc.err
-			session, _ := signInForAdmin(t, handler)
+	if len(provider.listed) != 1 {
+		t.Errorf("provider read %d times, want once", len(provider.listed))
+	}
+}
 
-			recorder := nativeListing(handler, testNativePipeline, tc.query, session)
-			if recorder.Code != tc.status {
-				t.Fatalf("status = %d, want %d (body %s)", recorder.Code, tc.status, recorder.Body)
+// A malformed page request is refused before the service is asked.
+func TestListDeadJobsRefusesABadPageRequestBeforeReadingIt(t *testing.T) {
+	cases := []string{"limit=0", "limit=201", "limit=many", "before=abc", "before=1-2-3"}
+	for _, query := range cases {
+		t.Run(query, func(t *testing.T) {
+			handler, provider, _ := adminRouter(t, auth.RoleViewer)
+			provider.nativePipelines = testNativePipelines
+			session, _ := signInForAdmin(t, handler)
+			recorder := nativeList(handler, "/api/v1/native/"+testNativeApplication+"/"+testNativePipeline+"/dead?"+query, session)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body %s)", recorder.Code, recorder.Body)
 			}
-			if provider.deadCalls != tc.calls {
-				t.Errorf("the service was asked %d time(s), want %d", provider.deadCalls, tc.calls)
+			if len(provider.listed) != 0 {
+				t.Errorf("the service was asked %v, want no read", provider.listed)
 			}
 		})
+	}
+}
+
+// A pipeline the service does not run is a 404 that names it; a stream that cannot be read is a 503 that
+// does not echo the store's error.
+func TestListDeadJobsAnswersAnUnknownPipelineAndAnUnreadableStreamApart(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleViewer)
+	provider.nativePipelines = testNativePipelines
+	session, _ := signInForAdmin(t, handler)
+
+	provider.deadErr = fmt.Errorf("%w: application %q, pipeline %q", jobs.ErrNoNativePipeline, "tenant-other", testNativePipeline)
+	if recorder := nativeList(handler, "/api/v1/native/tenant-other/"+testNativePipeline+"/dead", session); recorder.Code != http.StatusNotFound {
+		t.Errorf("unknown pipeline status = %d, want 404 (body %s)", recorder.Code, recorder.Body)
+	}
+
+	provider.deadErr = errors.New("redis is down at 10.0.0.5:6379")
+	recorder := nativeList(handler, "/api/v1/native/"+testNativeApplication+"/"+testNativePipeline+"/dead", session)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Errorf("unreadable stream status = %d, want 503 (body %s)", recorder.Code, recorder.Body)
+	}
+	if strings.Contains(recorder.Body.String(), "10.0.0.5") {
+		t.Errorf("the answer echoes the store's error: %s", recorder.Body)
+	}
+}
+
+// The list is a signed-in read: without a session nothing is returned and the service is not asked.
+func TestListDeadJobsNeedsASession(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleViewer)
+	recorder := nativeList(handler, "/api/v1/native/"+testNativeApplication+"/"+testNativePipeline+"/dead")
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d without a session, want 401 (body %s)", recorder.Code, recorder.Body)
+	}
+	if len(provider.listed) != 0 {
+		t.Errorf("the service was asked without a session: %v", provider.listed)
+	}
+}
+
+// The listing is gated on its capability: with no native pipeline the operation is withheld, the answer
+// names why, and the service is not asked to read a stream it does not run.
+func TestListDeadJobsIsWithheldWithoutANativePipeline(t *testing.T) {
+	handler, provider, _ := adminRouter(t, auth.RoleViewer)
+	session, _ := signInForAdmin(t, handler)
+	recorder := nativeList(handler, "/api/v1/native/"+testNativeApplication+"/"+testNativePipeline+"/dead", session)
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "no native job pipeline") {
+		t.Fatalf("status = %d, want 503 naming the missing pipeline (body %s)", recorder.Code, recorder.Body)
+	}
+	if len(provider.listed) != 0 {
+		t.Errorf("the service was asked %v with no native pipeline", provider.listed)
 	}
 }

@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -41,17 +42,31 @@ func nativeService(t *testing.T, names ...string) *Service {
 // stream is touched (docs/adr/0017).
 func TestNativePipelinesNameTheRunnersAndNoOthers(t *testing.T) {
 	service := nativeService(t, "reports", "provider-ingestion")
-	names := service.NativePipelines()
-	if len(names) != 2 || names[0] != "reports" || names[1] != "provider-ingestion" {
-		t.Fatalf("NativePipelines = %v, want the two configured pipelines in order", names)
+	pipelines := service.NativePipelines()
+	want := []jobs.NativePipeline{{Application: "production", Pipeline: "reports"}, {Application: "production", Pipeline: "provider-ingestion"}}
+	if fmt.Sprint(pipelines) != fmt.Sprint(want) {
+		t.Fatalf("NativePipelines = %v, want the two configured pipelines in order: %v", pipelines, want)
 	}
 
-	_, _, err := service.RequeueDeadJob(context.Background(), "other", "9-0")
+	_, _, err := service.RequeueDeadJob(context.Background(), "production", "other", "9-0")
 	if !errors.Is(err, jobs.ErrNoNativePipeline) {
 		t.Errorf("RequeueDeadJob(unknown pipeline) = %v, want ErrNoNativePipeline", err)
 	}
-	if err := service.PurgeDeadJob(context.Background(), "other", "9-0"); !errors.Is(err, jobs.ErrNoNativePipeline) {
+	if err := service.PurgeDeadJob(context.Background(), "production", "other", "9-0"); !errors.Is(err, jobs.ErrNoNativePipeline) {
 		t.Errorf("PurgeDeadJob(unknown pipeline) = %v, want ErrNoNativePipeline", err)
+	}
+}
+
+// TestNativeActionsRefuseAPipelineNameInAnotherApplication checks that a pipeline is acted on only in
+// the application that owns it: the same name in a tenant with no such runner is refused before any
+// stream is touched.
+func TestNativeActionsRefuseAPipelineNameInAnotherApplication(t *testing.T) {
+	service := nativeService(t, "reports")
+	if _, _, err := service.RequeueDeadJob(context.Background(), "tenant-admo", "reports", "9-0"); !errors.Is(err, jobs.ErrNoNativePipeline) {
+		t.Errorf("RequeueDeadJob(other application) = %v, want ErrNoNativePipeline", err)
+	}
+	if err := service.PurgeDeadJob(context.Background(), "tenant-admo", "reports", "9-0"); !errors.Is(err, jobs.ErrNoNativePipeline) {
+		t.Errorf("PurgeDeadJob(other application) = %v, want ErrNoNativePipeline", err)
 	}
 }
 
@@ -85,5 +100,37 @@ func TestClaimIdleComesFromTheConfiguredPipeline(t *testing.T) {
 	}
 	if got := runners[1].ClaimIdle(); got != jobs.DefaultClaimIdle {
 		t.Errorf("defaulted claim idle = %v, want %v", got, jobs.DefaultClaimIdle)
+	}
+}
+
+// TestListDeadJobsIsScopedToItsApplication checks that the listing reads the named application's own
+// dead-letter stream, and that another application's pipeline of the same name is not offered.
+func TestListDeadJobsIsScopedToItsApplication(t *testing.T) {
+	logger := discardLogger()
+	app := config.Application{ID: "production", Environment: "production", Pipelines: []config.Pipeline{
+		{Name: "reports", Handlers: []string{"provider.fetch-and-store"}},
+	}}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	handlers := map[string]jobsapi.Handler{"provider.fetch-and-store": noopHandler}
+	store := &fixtureJobsStream{deadList: []redis.DeadEntry{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 3, Category: "timeout"}}}
+	runners, err := buildRunners(&app, keys, handlers, store, "owner-jobs", logger)
+	if err != nil {
+		t.Fatalf("buildRunners: %v", err)
+	}
+	service := &Service{pipelines: runners}
+
+	page, err := service.ListDeadJobs(context.Background(), "production", "reports", "", 10)
+	if err != nil {
+		t.Fatalf("ListDeadJobs: %v", err)
+	}
+	if len(page.Jobs) != 1 || page.Jobs[0].Category != "timeout" {
+		t.Fatalf("page = %+v, want the production entry", page.Jobs)
+	}
+
+	if _, err := service.ListDeadJobs(context.Background(), "tenant-admo", "reports", "", 10); !errors.Is(err, jobs.ErrNoNativePipeline) {
+		t.Errorf("ListDeadJobs(other application) = %v, want ErrNoNativePipeline", err)
 	}
 }

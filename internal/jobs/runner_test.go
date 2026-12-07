@@ -44,11 +44,13 @@ type fakeStream struct {
 	dead     map[string]deadEntry
 	requeued []string
 	purged   []string
+	// deadList is the dead-letter listing, newest first, as the stream orders it.
+	deadList []redis.DeadEntry
 }
 
 type deadLetterCall struct {
-	id, reason, payload string
-	maxAttempts         int
+	id, reason, category, payload string
+	maxAttempts                   int
 }
 
 func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
@@ -121,10 +123,10 @@ func (f *fakeStream) DiscardJobs(_ context.Context, _, _ string, id string) (int
 	return f.discarded, nil
 }
 
-func (f *fakeStream) DeadLetterJob(_ context.Context, _, _ string, id string, maxAttempts int, reason, payload string) (bool, error) {
+func (f *fakeStream) DeadLetterJob(_ context.Context, _, _ string, id string, maxAttempts int, reason, category, payload string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.deadLetters = append(f.deadLetters, deadLetterCall{id: id, maxAttempts: maxAttempts, reason: reason, payload: payload})
+	f.deadLetters = append(f.deadLetters, deadLetterCall{id: id, maxAttempts: maxAttempts, reason: reason, category: category, payload: payload})
 	if f.deadLetterErr != nil {
 		return false, f.deadLetterErr
 	}
@@ -151,6 +153,12 @@ func (f *fakeStream) DeadLetterBacklog(context.Context, string) (int, error) {
 		return 0, f.letteredErr
 	}
 	return f.lettered, nil
+}
+
+func (f *fakeStream) DeadJobs(_ context.Context, _, before string, count int64) ([]redis.DeadEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return deadPage(f.deadList, before, count), nil
 }
 
 func (f *fakeStream) DeadJobPayload(_ context.Context, _, id string) (string, string, bool, error) {
@@ -934,12 +942,22 @@ func TestRecordHandledNeverMovesBack(t *testing.T) {
 	}
 }
 
-func (f *fakeStream) DeadJobs(context.Context, string, int) ([]redis.DeadEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	listed := make([]redis.DeadEntry, 0, len(f.dead))
-	for id, entry := range f.dead {
-		listed = append(listed, redis.DeadEntry{ID: id, SourceID: entry.sourceID, Attempts: 1})
+// deadPage answers a DeadJobs read from entries held newest first, the way the stream orders them: the
+// entries after before, up to count.
+func deadPage(entries []redis.DeadEntry, before string, count int64) []redis.DeadEntry {
+	start := 0
+	if before != "" {
+		start = len(entries)
+		for i, entry := range entries {
+			if entry.ID == before {
+				start = i + 1
+				break
+			}
+		}
 	}
-	return listed, nil
+	end := start + int(count)
+	if end > len(entries) {
+		end = len(entries)
+	}
+	return entries[start:end]
 }

@@ -28,8 +28,8 @@ func prometheusReport() health.Report {
 			},
 		},
 		Jobs: []health.JobPipeline{
-			{Pipeline: "reports"}, // configured second, written first here to prove the order
-			{Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1), DeadLettered: health.Lifetime(4)},
+			{Application: "production", Pipeline: "reports"}, // configured second, written first here to prove the order
+			{Application: "production", Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1), DeadLettered: health.Lifetime(4)},
 		},
 		Supervisors: []health.Supervisor{{
 			ID:      "default",
@@ -51,17 +51,17 @@ func TestMetricsExpositionReportsJobDeliveriesPerPipeline(t *testing.T) {
 
 	for _, want := range []string{
 		"# TYPE gohorizon_jobs_handled_total counter\n" +
-			"gohorizon_jobs_handled_total{pipeline=\"provider-ingestion\"} 9\n" +
-			"gohorizon_jobs_handled_total{pipeline=\"reports\"} 0\n",
+			"gohorizon_jobs_handled_total{application=\"production\",pipeline=\"provider-ingestion\"} 9\n" +
+			"gohorizon_jobs_handled_total{application=\"production\",pipeline=\"reports\"} 0\n",
 		"# TYPE gohorizon_jobs_failed_total counter\n" +
-			"gohorizon_jobs_failed_total{pipeline=\"provider-ingestion\"} 2\n" +
-			"gohorizon_jobs_failed_total{pipeline=\"reports\"} 0\n",
+			"gohorizon_jobs_failed_total{application=\"production\",pipeline=\"provider-ingestion\"} 2\n" +
+			"gohorizon_jobs_failed_total{application=\"production\",pipeline=\"reports\"} 0\n",
 		"# TYPE gohorizon_jobs_discarded_total counter\n" +
-			"gohorizon_jobs_discarded_total{pipeline=\"provider-ingestion\"} 1\n" +
-			"gohorizon_jobs_discarded_total{pipeline=\"reports\"} 0\n",
+			"gohorizon_jobs_discarded_total{application=\"production\",pipeline=\"provider-ingestion\"} 1\n" +
+			"gohorizon_jobs_discarded_total{application=\"production\",pipeline=\"reports\"} 0\n",
 		"# TYPE gohorizon_jobs_dead_lettered_total counter\n" +
-			"gohorizon_jobs_dead_lettered_total{pipeline=\"provider-ingestion\"} 4\n" +
-			"gohorizon_jobs_dead_lettered_total{pipeline=\"reports\"} 0\n",
+			"gohorizon_jobs_dead_lettered_total{application=\"production\",pipeline=\"provider-ingestion\"} 4\n" +
+			"gohorizon_jobs_dead_lettered_total{application=\"production\",pipeline=\"reports\"} 0\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("exposition missing:\n%s", want)
@@ -479,11 +479,13 @@ func jobTotals(t *testing.T, body string) map[string]map[string]int {
 		if !ok {
 			t.Fatalf("sample %q has no labels or value", line)
 		}
-		pipeline, ok := strings.CutPrefix(labels, `pipeline="`)
+		pipeline, ok := labelValue(labels, "pipeline")
 		if !ok {
 			t.Fatalf("sample %q is not labelled by pipeline", line)
 		}
-		pipeline = strings.TrimSuffix(pipeline, `"`)
+		if _, ok := labelValue(labels, "application"); !ok {
+			t.Fatalf("sample %q is not labelled by application", line)
+		}
 		total, err := strconv.Atoi(value)
 		if err != nil {
 			t.Fatalf("sample %q has a non-numeric total: %v", line, err)
@@ -525,8 +527,8 @@ func TestMetricsExpositionBeforeAnySample(t *testing.T) {
 // written for an unread backlog would tell an alert that the stream is empty, so the read status
 // is written beside it: 1 for a read, 0 for a failed one.
 func TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead(t *testing.T) {
-	const sample = `gohorizon_jobs_dead_letter_backlog{pipeline="provider-ingestion"} 3`
-	const readOK = `gohorizon_jobs_dead_letter_backlog_read_ok{pipeline="provider-ingestion"}`
+	const sample = `gohorizon_jobs_dead_letter_backlog{application="production",pipeline="provider-ingestion"} 3`
+	const readOK = `gohorizon_jobs_dead_letter_backlog_read_ok{application="production",pipeline="provider-ingestion"}`
 
 	read := prometheusReport()
 	current := health.Current(3)
@@ -551,4 +553,14 @@ func TestDeadLetterBacklogIsAGaugeWrittenOnlyWhenItWasRead(t *testing.T) {
 	if !strings.Contains(body, readOK+" 0\n") {
 		t.Errorf("exposition lacks %q 0 for a read that failed", readOK)
 	}
+}
+
+// labelValue reads one label from a sample's label set, such as `application="production",pipeline="x"`.
+func labelValue(labels, name string) (string, bool) {
+	for _, pair := range strings.Split(labels, ",") {
+		if value, ok := strings.CutPrefix(pair, name+`="`); ok {
+			return strings.TrimSuffix(value, `"`), true
+		}
+	}
+	return "", false
 }

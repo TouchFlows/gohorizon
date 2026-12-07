@@ -56,16 +56,17 @@ type Provider interface {
 	// ForgetFailedJob asks the application to delete one failed job through its own
 	// `queue:forget` command (docs/adr/0012).
 	ForgetFailedJob(ctx context.Context, id string) error
-	// NativePipelines names the native job pipelines this service runs. The native dead-letter
-	// actions are offered when there is at least one (docs/adr/0017).
-	NativePipelines() []string
-	// RequeueDeadJob moves one dead-lettered entry of a native pipeline back to its job stream and
-	// returns the new entry's id (docs/adr/0017).
-	RequeueDeadJob(ctx context.Context, pipeline, id string) (requeued, sourceID string, err error)
-	// PurgeDeadJob removes one dead-lettered entry of a native pipeline (docs/adr/0017).
-	PurgeDeadJob(ctx context.Context, pipeline, id string) error
-	// DeadJobs lists the newest dead-lettered entries of a native pipeline, without payloads (docs/adr/0017).
-	DeadJobs(ctx context.Context, pipeline string, limit int) ([]jobs.DeadJob, error)
+	// NativePipelines names the native job pipelines this service runs, each with its application.
+	// The native dead-letter actions are offered when there is at least one (docs/adr/0017).
+	NativePipelines() []jobs.NativePipeline
+	// RequeueDeadJob moves one dead-lettered entry of a native pipeline in an application back to its
+	// job stream and returns the new entry's id (docs/adr/0017).
+	RequeueDeadJob(ctx context.Context, application, pipeline, id string) (requeued, sourceID string, err error)
+	// PurgeDeadJob removes one dead-lettered entry of a native pipeline in an application (docs/adr/0017).
+	PurgeDeadJob(ctx context.Context, application, pipeline, id string) error
+	// ListDeadJobs reads one page of a native pipeline's dead-letter stream in an application, newest
+	// first, after the entry before names when it is set (docs/adr/0017).
+	ListDeadJobs(ctx context.Context, application, pipeline, before string, limit int) (jobs.DeadJobsPage, error)
 }
 
 // defaultHistoryWindows is the range the metrics endpoint answers when no `from` is
@@ -157,17 +158,19 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 					requireCSRF(store, audit.ActionFailedJobDelete, auditor),
 					requireCapability(provider, "failed_job_delete", audit.ActionFailedJobDelete, store, auditor),
 				).Delete("/failed/{job}", deleteFailedJob(provider, store, log, auditor))
+				// Reading the dead-letter stream is open to every signed-in role: it shows what failed and why,
+				// never the payload the requeue would run again (docs/adr/0017).
+				r.With(requireReadCapability(provider, "native_job_list")).Get("/native/{application}/{pipeline}/dead", listDeadJobs(provider, log))
 				r.With(
 					requireRole(store, auth.RoleOperator, audit.ActionNativeJobRequeue, auditor),
 					requireCSRF(store, audit.ActionNativeJobRequeue, auditor),
 					requireCapability(provider, "native_job_requeue", audit.ActionNativeJobRequeue, store, auditor),
-				).Post("/native/{pipeline}/dead/{job}/requeue", requeueDeadJob(provider, store, log, auditor))
+				).Post("/native/{application}/{pipeline}/dead/{job}/requeue", requeueDeadJob(provider, store, log, auditor))
 				r.With(
 					requireRole(store, auth.RoleOperator, audit.ActionNativeJobPurge, auditor),
 					requireCSRF(store, audit.ActionNativeJobPurge, auditor),
 					requireCapability(provider, "native_job_purge", audit.ActionNativeJobPurge, store, auditor),
-				).Delete("/native/{pipeline}/dead/{job}", purgeDeadJob(provider, store, log, auditor))
-				r.Get("/native/{pipeline}/dead", nativeDeadJobs(provider, log))
+				).Delete("/native/{application}/{pipeline}/dead/{job}", purgeDeadJob(provider, store, log, auditor))
 				// Re-reading the descriptor is what someone asks for right after repairing a
 				// deployment. It answers with the document a GET would, and it is deliberately not
 				// gated on the descriptor: the deployment presented as read-only is exactly the one

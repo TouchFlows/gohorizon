@@ -303,7 +303,7 @@ if attempts < tonumber(ARGV[3]) then
 	return 0
 end
 ` + deadLetterCountLua("KEYS[2]", "KEYS[3]") + `
-redis.call('XADD', KEYS[2], '*', 'payload', ARGV[5], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4])
+redis.call('XADD', KEYS[2], '*', 'payload', ARGV[6], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4], 'category', ARGV[5])
 redis.call('INCR', KEYS[3])
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 redis.call('XDEL', KEYS[1], ARGV[2])
@@ -321,7 +321,7 @@ return tonumber(redis.call('GET', KEYS[2])) or 0
 // delivered maxAttempts times (docs/adr/0016). It reports whether the entry was dead-lettered: false
 // means the entry has attempts left, or is no longer pending, and it stays where it was. maxAttempts
 // must be positive; zero means no limit, and the caller must not ask for one.
-func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error) {
+func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error) {
 	if maxAttempts <= 0 {
 		return false, fmt.Errorf("dead-lettering needs a positive attempt limit, got %d", maxAttempts)
 	}
@@ -340,7 +340,7 @@ func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, 
 	if len(reason) > maxDeadLetterReasonBytes {
 		reason = reason[:maxDeadLetterReasonBytes]
 	}
-	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered}, group, id, maxAttempts, reason, payload).Int()
+	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered}, group, id, maxAttempts, reason, category, payload).Int()
 	if err != nil {
 		return false, fmt.Errorf("dead-letter job %s from %s: %w", id, stream, err)
 	}
@@ -488,29 +488,46 @@ func (c *Client) PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, e
 	return removed == 1, nil
 }
 
-// DeadEntry is one dead-lettered entry as listed: its id, the id it had on the job stream, how many
-// attempts it used and why it was dead-lettered. Its payload is not listed (docs/adr/0017).
+// DeadEntry is one dead-lettered entry as the listing shows it: its id, the id it had on the job stream,
+// how many attempts it used, and the category of the failure that parked it. Its payload is not listed,
+// and neither is its reason, which can carry the job's data (docs/adr/0017).
 type DeadEntry struct {
 	ID       string
 	SourceID string
 	Attempts int
+	Category string
 }
 
-// DeadJobs lists up to limit of the newest dead-lettered entries, newest first.
-func (c *Client) DeadJobs(ctx context.Context, pipeline string, limit int) ([]DeadEntry, error) {
+// DeadJobs reads up to count dead-lettered entries of one pipeline, newest first. When before is set,
+// the read starts after that entry, so a page continues where the last one stopped. A missing stream
+// lists nothing.
+func (c *Client) DeadJobs(ctx context.Context, pipeline, before string, count int64) ([]DeadEntry, error) {
 	dead, err := c.keys.JobsDead(pipeline)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := c.rdb.XRevRangeN(ctx, dead, "+", "-", int64(limit)).Result()
+	upper := "+"
+	if before != "" {
+		upper = "(" + before
+	}
+	entries, err := c.rdb.XRevRangeN(ctx, dead, upper, "-", count).Result()
 	if err != nil {
-		return nil, fmt.Errorf("list dead jobs in %s: %w", dead, err)
+		return nil, fmt.Errorf("read dead jobs on %s: %w", dead, err)
 	}
 	listed := make([]DeadEntry, 0, len(entries))
 	for _, entry := range entries {
-		source, _ := entry.Values["source_id"].(string)
-		attempts, _ := strconv.Atoi(fmt.Sprint(entry.Values["attempts"]))
-		listed = append(listed, DeadEntry{ID: entry.ID, SourceID: source, Attempts: attempts})
+		attempts, _ := entry.Values["attempts"].(string)
+		used, err := strconv.Atoi(attempts)
+		if err != nil {
+			return nil, fmt.Errorf("dead job %s on %s has unreadable attempts %q", entry.ID, dead, attempts)
+		}
+		sourceID, _ := entry.Values["source_id"].(string)
+		// An entry written before categories existed has none; the listing says so rather than guessing.
+		category, _ := entry.Values["category"].(string)
+		if category == "" {
+			category = "unrecorded"
+		}
+		listed = append(listed, DeadEntry{ID: entry.ID, SourceID: sourceID, Attempts: used, Category: category})
 	}
 	return listed, nil
 }

@@ -7,21 +7,21 @@ import (
 	"github.com/gohorizon/gohorizon/internal/jobs"
 )
 
-// NativePipelines names the native pipelines this service runs, in configuration order. It is empty
-// when the application configures none, which is when the dead-letter actions are not offered
-// (docs/adr/0017).
-func (s *Service) NativePipelines() []string {
-	names := make([]string, 0, len(s.pipelines))
+// NativePipelines names the native pipelines this service runs, in configuration order, each with the
+// application that owns it. It is empty when no application configures one, which is when the
+// dead-letter actions are not offered (docs/adr/0017).
+func (s *Service) NativePipelines() []jobs.NativePipeline {
+	pipelines := make([]jobs.NativePipeline, 0, len(s.pipelines))
 	for _, runner := range s.pipelines {
-		names = append(names, runner.Pipeline())
+		pipelines = append(pipelines, jobs.NativePipeline{Application: runner.Application(), Pipeline: runner.Pipeline()})
 	}
-	return names
+	return pipelines
 }
 
 // RequeueDeadJob moves one dead-lettered entry of a native pipeline back to its job stream. It
 // returns the new entry's id and the id the entry had on the job stream (docs/adr/0017).
-func (s *Service) RequeueDeadJob(ctx context.Context, pipeline, id string) (string, string, error) {
-	runner, err := s.nativeRunner(pipeline)
+func (s *Service) RequeueDeadJob(ctx context.Context, application, pipeline, id string) (string, string, error) {
+	runner, err := s.nativeRunner(application, pipeline)
 	if err != nil {
 		return "", "", err
 	}
@@ -29,31 +29,32 @@ func (s *Service) RequeueDeadJob(ctx context.Context, pipeline, id string) (stri
 }
 
 // PurgeDeadJob removes one dead-lettered entry of a native pipeline (docs/adr/0017).
-func (s *Service) PurgeDeadJob(ctx context.Context, pipeline, id string) error {
-	runner, err := s.nativeRunner(pipeline)
+func (s *Service) PurgeDeadJob(ctx context.Context, application, pipeline, id string) error {
+	runner, err := s.nativeRunner(application, pipeline)
 	if err != nil {
 		return err
 	}
 	return runner.PurgeDeadJob(ctx, id)
 }
 
-// DeadJobs lists the newest dead-lettered entries of a native pipeline, without their payloads
+// ListDeadJobs reads one page of a native pipeline's dead-letter stream in an application, newest first
 // (docs/adr/0017).
-func (s *Service) DeadJobs(ctx context.Context, pipeline string, limit int) ([]jobs.DeadJob, error) {
-	runner, err := s.nativeRunner(pipeline)
+func (s *Service) ListDeadJobs(ctx context.Context, application, pipeline, before string, limit int) (jobs.DeadJobsPage, error) {
+	runner, err := s.nativeRunner(application, pipeline)
 	if err != nil {
-		return nil, err
+		return jobs.DeadJobsPage{}, err
 	}
-	return runner.ListDeadJobs(ctx, limit)
+	return runner.ListDeadJobs(ctx, before, limit)
 }
 
-// nativeRunner finds the runner for a pipeline name, so an unknown name is refused before Redis is
-// touched.
-func (s *Service) nativeRunner(pipeline string) (*jobs.Runner, error) {
+// nativeRunner finds the runner of a pipeline in an application. Both names must match, so the same
+// pipeline name in another application is never acted on by mistake, and an unknown pair is refused
+// before Redis is touched.
+func (s *Service) nativeRunner(application, pipeline string) (*jobs.Runner, error) {
 	for _, runner := range s.pipelines {
-		if runner.Pipeline() == pipeline {
+		if runner.Application() == application && runner.Pipeline() == pipeline {
 			return runner, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: %q", jobs.ErrNoNativePipeline, pipeline)
+	return nil, fmt.Errorf("%w: application %q, pipeline %q", jobs.ErrNoNativePipeline, application, pipeline)
 }

@@ -288,28 +288,28 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricJobsHandled, "counter",
 		"Native jobs a handler completed and this runner acknowledged, per pipeline, since its record was created.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsHandled, pipeline.Handled.Total, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsHandled, pipeline.Handled.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsFailed, "counter",
 		"Native jobs whose handler failed and whose delivery stayed pending for a retry, per pipeline, since this process started.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsFailed, pipeline.Failed.Total, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsFailed, pipeline.Failed.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsDiscarded, "counter",
 		"Native jobs acknowledged without being handled because a redelivery could not fix them (a malformed envelope, another pipeline's job, an unregistered handler), per pipeline, since the record was created.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsDiscarded, pipeline.Discarded.Total, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsDiscarded, pipeline.Discarded.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsDeadLettered, "counter",
 		"Native jobs that used their max_attempts and were moved to the dead-letter stream, per pipeline, since the stream was created. They wait there for a person; they are not lost.")
 	for _, pipeline := range pipelines {
-		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 	writeFamily(&b, metricJobsDeadLetterBacklog, "gauge",
 		"Native jobs waiting in the dead-letter stream now, per pipeline. It falls when the stream is trimmed. No sample means Redis could not be read at the scrape.")
 	for _, pipeline := range pipelines {
 		if pipeline.DeadLetterBacklog != nil {
-			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "pipeline", pipeline.Pipeline)
+			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 		}
 	}
 	writeFamily(&b, metricJobsDeadLetterBacklogReadOK, "gauge",
@@ -319,7 +319,7 @@ func exposition(report health.Report, now time.Time) string {
 		if pipeline.DeadLetterBacklog != nil {
 			ok = 1
 		}
-		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "pipeline", pipeline.Pipeline)
+		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and
@@ -339,11 +339,16 @@ func exposition(report health.Report, now time.Time) string {
 	return b.String()
 }
 
-// sortedPipelines orders the pipelines by name, so two scrapes of the same state are the same
+// sortedPipelines orders the pipelines by application and name, so two scrapes of the same state are the same
 // bytes whatever order the configuration lists them in.
 func sortedPipelines(pipelines []health.JobPipeline) []health.JobPipeline {
 	ordered := slices.Clone(pipelines)
-	slices.SortFunc(ordered, func(a, b health.JobPipeline) int { return strings.Compare(a.Pipeline, b.Pipeline) })
+	slices.SortFunc(ordered, func(a, b health.JobPipeline) int {
+		if c := strings.Compare(a.Application, b.Application); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Pipeline, b.Pipeline)
+	})
 	return ordered
 }
 

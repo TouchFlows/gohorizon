@@ -383,8 +383,8 @@ func TestValidateRefusesAPipelineWithoutADSNVariable(t *testing.T) {
 		t.Fatalf("Parse: %v", err)
 	}
 	err = cfg.Validate()
-	if err == nil || !strings.Contains(err.Error(), "database.dsn_env") {
-		t.Fatalf("Validate = %v, want an error naming database.dsn_env", err)
+	if err == nil || !strings.Contains(err.Error(), "database: required when a pipeline is configured") {
+		t.Fatalf("Validate = %v, want an error naming the database source a pipeline needs", err)
 	}
 }
 

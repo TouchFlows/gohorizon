@@ -11,6 +11,7 @@
 # Local configuration and secrets
 .env
 *.local.yaml
+deployments/secrets/*.dsn
 
 # PHPUnit test cache
 packages/laravel/.phpunit.result.cache

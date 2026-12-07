@@ -7,6 +7,7 @@ import {
   failedJobControls,
   mayReread,
   nativeDeadControls,
+  nativeDeadListing,
   readResult,
   workerControls,
 } from './capabilities'
@@ -352,6 +353,31 @@ describe('mayReread', () => {
     // no role at all.
     expect(mayReread('')).toBe(false)
     expect(mayReread(null)).toBe(false)
+  })
+})
+
+describe('nativeDeadListing', () => {
+  it('offers the listing to a reader without a session, since reading is not an action', () => {
+    expect(nativeDeadListing(descriptor())).toEqual({ offered: true, reason: '' })
+  })
+
+  it('offers the listing while the descriptor has not answered', () => {
+    expect(nativeDeadListing(null)).toEqual({ offered: true, reason: '' })
+  })
+
+  it('offers the listing to a descriptor written before the operation was gated', () => {
+    expect(nativeDeadListing(descriptor())).toEqual({ offered: true, reason: '' })
+  })
+
+  it('withholds the listing when the service runs no native pipeline, and names the reason it gives', () => {
+    const caps = descriptor({
+      operations: { ...descriptor().operations, native_job_list: false },
+      operation_reasons: { native_job_list: 'the service runs no native job pipeline' },
+    })
+    expect(nativeDeadListing(caps)).toEqual({
+      offered: false,
+      reason: 'Read-only: the service runs no native job pipeline',
+    })
   })
 })
 

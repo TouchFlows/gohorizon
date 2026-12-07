@@ -111,6 +111,7 @@ var capabilityOperationNames = []string{
 	"failed_job_retry",
 	"failed_job_delete",
 	"restart_workers",
+	"native_job_list",
 	"native_job_requeue",
 	"native_job_purge",
 }
@@ -119,6 +120,7 @@ var capabilityOperationNames = []string{
 // by this service, not the application, so an unreadable application descriptor does not withhold
 // them (docs/adr/0017).
 var nativeOperationNames = map[string]bool{
+	"native_job_list":    true,
 	"native_job_requeue": true,
 	"native_job_purge":   true,
 }

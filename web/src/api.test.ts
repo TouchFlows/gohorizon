@@ -378,18 +378,31 @@ describe('failed list refusals', () => {
   })
 })
 
-const deadEntry = { id: '1733572800000-0', source_id: '1733572700000-0', attempts: 3 }
+const deadEntry = {
+  id: '1733572800000-0',
+  source_id: '1733572700000-0',
+  attempts: 3,
+  category: 'handler',
+  dead_at: '2026-12-07T10:00:00Z',
+}
+
+const deadPage = { application: 'tenant-admo', pipeline: 'provider', dead_jobs: [deadEntry], next_before: '' }
 
 describe('isDeadJobPage', () => {
-  it('accepts a listing of entries by id, source and attempts', () => {
-    expect(isDeadJobPage({ pipeline: 'provider', entries: [deadEntry] })).toBe(true)
-    expect(isDeadJobPage({ pipeline: 'provider', entries: [] })).toBe(true)
+  it('accepts a page of entries by id, source, attempts, category and dead time', () => {
+    expect(isDeadJobPage(deadPage)).toBe(true)
+    expect(isDeadJobPage({ ...deadPage, dead_jobs: [], next_before: '' })).toBe(true)
   })
 
-  it('refuses an entry without its id, source or attempts', () => {
-    expect(isDeadJobPage({ pipeline: 'provider', entries: [{ id: '1-0', attempts: 3 }] })).toBe(false)
-    expect(isDeadJobPage({ pipeline: 'provider', entries: [{ ...deadEntry, attempts: '3' }] })).toBe(false)
-    expect(isDeadJobPage({ pipeline: 'provider' })).toBe(false)
+  it('refuses an entry without its id, source, attempts, category or dead time', () => {
+    expect(isDeadJobPage({ ...deadPage, dead_jobs: [{ id: '1-0', attempts: 3 }] })).toBe(false)
+    expect(isDeadJobPage({ ...deadPage, dead_jobs: [{ ...deadEntry, attempts: '3' }] })).toBe(false)
+    expect(isDeadJobPage({ ...deadPage, dead_jobs: [{ ...deadEntry, category: undefined }] })).toBe(false)
+    expect(isDeadJobPage({ ...deadPage, dead_jobs: [{ ...deadEntry, dead_at: undefined }] })).toBe(false)
+  })
+
+  it('refuses a page that does not name its application', () => {
+    expect(isDeadJobPage({ pipeline: 'provider', dead_jobs: [], next_before: '' })).toBe(false)
   })
 })
 
@@ -407,40 +420,51 @@ describe('native dead-letter requests', () => {
     return fetchMock
   }
 
-  it('reads the newest fifty entries of the chosen pipeline', async () => {
-    const fetchMock = answer(200, { pipeline: 'provider', entries: [deadEntry] })
+  it('reads the newest fifty entries of the chosen pipeline in its application', async () => {
+    const fetchMock = answer(200, deadPage)
 
-    await expect(fetchDeadJobs('provider')).resolves.toEqual({ pipeline: 'provider', entries: [deadEntry] })
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/native/provider/dead?limit=50')
+    await expect(fetchDeadJobs('tenant-admo', 'provider', '')).resolves.toEqual(deadPage)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/native/tenant-admo/provider/dead?limit=50')
+  })
+
+  it('passes the cursor of the page before when reading older entries', async () => {
+    const fetchMock = answer(200, { ...deadPage, next_before: '' })
+
+    await fetchDeadJobs('tenant-admo', 'provider', '1733572800000-0')
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/v1/native/tenant-admo/provider/dead?limit=50&before=1733572800000-0',
+    )
   })
 
   it('names the refusal the service gives for a pipeline it does not run', async () => {
     answer(404, { error: 'the service runs no native pipeline named nope' })
 
-    await expect(fetchDeadJobs('nope')).rejects.toThrow('the service runs no native pipeline named nope')
+    await expect(fetchDeadJobs('tenant-admo', 'nope', '')).rejects.toThrow(
+      'the service runs no native pipeline named nope',
+    )
   })
 
   it('refuses a listing that is not a page of dead jobs', async () => {
-    answer(200, { pipeline: 'provider', entries: 'none' })
+    answer(200, { application: 'tenant-admo', pipeline: 'provider', dead_jobs: 'none' })
 
-    await expect(fetchDeadJobs('provider')).rejects.toThrow('did not return a page of dead jobs')
+    await expect(fetchDeadJobs('tenant-admo', 'provider', '')).rejects.toThrow('did not return a page of dead jobs')
   })
 
-  it('requeues one entry with a POST and answers with the new entry', async () => {
+  it('requeues one entry in its application with a POST and answers with the new entry', async () => {
     vi.stubGlobal('document', { cookie: 'gohorizon_csrf=token-2' })
     const fetchMock = answer(202, { pipeline: 'provider', job: deadEntry.id, requeued: '1733572900000-0' })
 
-    await expect(requeueDeadJob('provider', deadEntry.id)).resolves.toBe('1733572900000-0')
-    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/provider/dead/${deadEntry.id}/requeue`)
+    await expect(requeueDeadJob('tenant-admo', 'provider', deadEntry.id)).resolves.toBe('1733572900000-0')
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/tenant-admo/provider/dead/${deadEntry.id}/requeue`)
     expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
   })
 
-  it('purges one entry with a DELETE', async () => {
+  it('purges one entry in its application with a DELETE', async () => {
     vi.stubGlobal('document', { cookie: 'gohorizon_csrf=token-2' })
     const fetchMock = answer(200, { pipeline: 'provider', job: deadEntry.id })
 
-    await expect(purgeDeadJob('provider', deadEntry.id)).resolves.toBeUndefined()
-    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/provider/dead/${deadEntry.id}`)
+    await expect(purgeDeadJob('tenant-admo', 'provider', deadEntry.id)).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/native/tenant-admo/provider/dead/${deadEntry.id}`)
     expect(fetchMock.mock.calls[0][1]?.method).toBe('DELETE')
   })
 
@@ -448,7 +472,7 @@ describe('native dead-letter requests', () => {
     vi.stubGlobal('document', { cookie: '' })
     answer(404, { error: 'the dead-letter stream no longer holds 1-0' })
 
-    const failure = await purgeDeadJob('provider', '1-0').catch((error: unknown) => error)
+    const failure = await purgeDeadJob('tenant-admo', 'provider', '1-0').catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(AdminActionError)
     expect((failure as AdminActionError).status).toBe(404)
   })
@@ -457,6 +481,6 @@ describe('native dead-letter requests', () => {
     vi.stubGlobal('document', { cookie: '' })
     answer(401, { error: 'sign in' })
 
-    await expect(requeueDeadJob('provider', deadEntry.id)).rejects.toBeInstanceOf(Unauthorized)
+    await expect(requeueDeadJob('tenant-admo', 'provider', deadEntry.id)).rejects.toBeInstanceOf(Unauthorized)
   })
 })
