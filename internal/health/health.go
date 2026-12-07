@@ -5,10 +5,13 @@ import "github.com/gohorizon/gohorizon/internal/adapter"
 // Report is the /api/v1/health payload and the single source of truth for whether
 // GoHorizon is doing its job.
 type Report struct {
-	Status        string `json:"status"`
-	Version       string `json:"version"`
-	Application   string `json:"application,omitempty"`
-	Environment   string `json:"environment,omitempty"`
+	Status      string `json:"status"`
+	Version     string `json:"version"`
+	Application string `json:"application,omitempty"`
+	Environment string `json:"environment,omitempty"`
+	// InstanceID identifies this install across restarts: a random UUID kept beside its storage. It is
+	// absent when the install has no storage path to keep it in.
+	InstanceID    string `json:"instance_id,omitempty"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	// StartedAt is when this process started, in unix seconds: the instant the uptime above is
 	// measured from. Uptime is a number that rises with every read, so it cannot say that the

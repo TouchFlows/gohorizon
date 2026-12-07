@@ -162,6 +162,7 @@ type Service struct {
 	fenceAfter time.Duration
 	started    time.Time
 	owner      string
+	instanceID string
 	// probed is the capabilities answer the endpoint publishes and probeErr says why it could
 	// not answer when it did not. They begin as the launch preflight's answer and are re-read on
 	// probeInterval, so a deployment repaired while the service runs is published as repaired
@@ -310,6 +311,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		launchRead = time.Now()
 	}
 
+	var instanceID string
+	if cfg.Storage.Path != "" {
+		instanceID, err = loadOrCreateInstanceID(filepath.Dir(cfg.Storage.Path))
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	s := &Service{
 		cfg:           cfg,
 		log:           log,
@@ -318,6 +327,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		renewLock:     client.RenewSupervisorLock,
 		started:       time.Now(),
 		owner:         fmt.Sprintf("%s-%d", version.Version, time.Now().UnixNano()),
+		instanceID:    instanceID,
 		inspector:     probe,
 		failer:        probe,
 		probe:         probe,
@@ -1448,6 +1458,7 @@ func (s *Service) Report() health.Report {
 	report := health.Report{
 		Status:        "ok",
 		Version:       version.Version,
+		InstanceID:    s.instanceID,
 		UptimeSeconds: int64(time.Since(s.started).Seconds()),
 		StartedAt:     unixSeconds(s.started),
 		Starts:        starts,
