@@ -584,7 +584,7 @@
         },
         {
             "name": "gohorizon/laravel",
-            "version": "dev-feat/payload-schema-d3",
+            "version": "dev-main",
             "dist": {
                 "type": "path",
                 "url": "../../../packages/laravel",
