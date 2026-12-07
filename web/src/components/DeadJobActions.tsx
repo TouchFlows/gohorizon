@@ -17,6 +17,7 @@ interface Notice {
 // Either answer can leave the stream without the entry: a requeue moves it and a purge removes it,
 // and a 404 says it was already gone. onStoreChanged is how the screen learns to re-read its list.
 export default function DeadJobActions({
+  application,
   pipeline,
   entry,
   onStoreChanged,
@@ -24,6 +25,7 @@ export default function DeadJobActions({
   canPurge = true,
   reason = '',
 }: {
+  application: string
   pipeline: string
   entry: DeadJob
   onStoreChanged: () => void
@@ -43,13 +45,13 @@ export default function DeadJobActions({
     setNotice(null)
     try {
       if (verb === 'requeue') {
-        const requeued = await requeueDeadJob(pipeline, entry.id)
+        const requeued = await requeueDeadJob(application, pipeline, entry.id)
         setNotice({
           failed: false,
           text: requeued === '' ? 'Requeued.' : `Requeued as ${requeued}.`,
         })
       } else {
-        await purgeDeadJob(pipeline, entry.id)
+        await purgeDeadJob(application, pipeline, entry.id)
         setNotice({ failed: false, text: 'Purged.' })
       }
       setSettled(true)

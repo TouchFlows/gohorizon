@@ -458,7 +458,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Fatalf("ReadJobsGroup = %v, %v; want the one entry", read, err)
 	}
 
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "first attempt failed", payload)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "first attempt failed", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob with an attempt left: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 	if _, err := client.ClaimJobsGroup(ctx, pipeline, group, "runner-b", time.Millisecond, 10); err != nil {
 		t.Fatalf("ClaimJobsGroup: %v", err)
 	}
-	moved, err = client.DeadLetterJob(ctx, pipeline, group, added, 2, "second attempt failed", payload)
+	moved, err = client.DeadLetterJob(ctx, pipeline, group, added, 2, "second attempt failed", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob after the limit: %v", err)
 	}
@@ -500,7 +500,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Errorf("dead-letter entry = %v, want the payload, the source id, attempts 2 and the reason", fields)
 	}
 
-	again, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "again", payload)
+	again, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "again", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob on a dead-lettered entry: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Errorf("dead-letter stream holds %d entries after a repeat, want 1", n)
 	}
 
-	if _, err := client.DeadLetterJob(ctx, pipeline, group, added, 0, "no limit", payload); err == nil {
+	if _, err := client.DeadLetterJob(ctx, pipeline, group, added, 0, "no limit", "handler", payload); err == nil {
 		t.Error("DeadLetterJob accepted a zero limit; a zero limit means no dead-lettering and must not reach the store")
 	}
 }
@@ -566,10 +566,10 @@ func TestDeadLetterRetryAfterALostReplyCopiesNothingTwice(t *testing.T) {
 	}
 
 	// The script commits the move; the reply is then treated as lost, so the caller retries.
-	if moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", payload); err != nil || !moved {
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", "handler", payload); err != nil || !moved {
 		t.Fatalf("first DeadLetterJob = %v, %v; want the entry moved", moved, err)
 	}
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", payload)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", "handler", payload)
 	if err != nil {
 		t.Fatalf("retry after a lost reply: %v", err)
 	}
@@ -746,7 +746,7 @@ func deadLetterOne(t *testing.T, client *Client, pipeline, group, name string) {
 	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-"+name, ">", 10, -1); err != nil {
 		t.Fatalf("ReadJobsGroup: %v", err)
 	}
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, name, name)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, name, "handler", name)
 	if err != nil || !moved {
 		t.Fatalf("DeadLetterJob(%s) = %v, %v; want moved", name, moved, err)
 	}
@@ -821,7 +821,7 @@ func TestAckedEntriesLeaveTheStream(t *testing.T) {
 	if n, err := client.DiscardJobs(ctx, pipeline, group, ids["discarded"]); err != nil || n != 1 {
 		t.Fatalf("DiscardJobs = %d, %v; want 1", n, err)
 	}
-	if moved, err := client.DeadLetterJob(ctx, pipeline, group, ids["dead"], 1, "dead", "dead"); err != nil || !moved {
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, ids["dead"], 1, "dead", "handler", "dead"); err != nil || !moved {
 		t.Fatalf("DeadLetterJob = %v, %v; want moved", moved, err)
 	}
 
@@ -1012,7 +1012,7 @@ func TestDeadJobsListsNewestFirstAndTheLimit(t *testing.T) {
 	if err != nil || len(oldestFirst) != 2 {
 		t.Fatalf("dead-letter stream holds %d entries (err %v), want two", len(oldestFirst), err)
 	}
-	listed, err := client.DeadJobs(ctx, pipeline, 10)
+	listed, err := client.DeadJobs(ctx, pipeline, "", 10)
 	if err != nil {
 		t.Fatalf("DeadJobs: %v", err)
 	}
@@ -1023,8 +1023,11 @@ func TestDeadJobsListsNewestFirstAndTheLimit(t *testing.T) {
 		if entry.SourceID == "" {
 			t.Errorf("entry %s names no source", entry.ID)
 		}
+		if entry.Category != "handler" {
+			t.Errorf("entry %s category = %q, want the category it was dead-lettered with", entry.ID, entry.Category)
+		}
 	}
-	newest, err := client.DeadJobs(ctx, pipeline, 1)
+	newest, err := client.DeadJobs(ctx, pipeline, "", 1)
 	if err != nil || len(newest) != 1 || newest[0].ID != oldestFirst[1].ID {
 		t.Fatalf("DeadJobs with limit 1 = %v (err %v), want only the newest", newest, err)
 	}

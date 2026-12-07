@@ -81,6 +81,8 @@ func SinceStart(total int) JobCount {
 // DeadLetterBacklog is what is in the dead-letter stream now, not a total: it falls when an operator
 // trims the stream. It is absent when Redis could not be read at this report.
 type JobPipeline struct {
+	// Application is the application that owns the pipeline. Pipeline names are unique only inside one.
+	Application       string    `json:"application"`
 	Pipeline          string    `json:"pipeline"`
 	Handled           JobCount  `json:"handled"`
 	Failed            JobCount  `json:"failed"`

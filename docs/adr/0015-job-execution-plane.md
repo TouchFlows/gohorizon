@@ -18,7 +18,7 @@ one changes what the first increment is.
 
 1. **GoHorizon may hold MariaDB credentials — scoped to one schema, one user.** The native
    runtime writes through `applications[].database` (`dsn_env`, so the password is never in the
-   YAML), with a dedicated user that has no DDL rights: the application's migrations still own
+   YAML, or `dsn_file`, a file only the service user can read, for deployments that keep secrets in files), with a dedicated user that has no DDL rights: the application's migrations still own
    the schema, and a pipeline names the table its handler may write. Rejected: routing every
    write through an application HTTP endpoint. It adds a hop and a second failure domain to
    each batch, and the endpoint would still write the row, so the ledger question below would

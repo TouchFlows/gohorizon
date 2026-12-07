@@ -590,6 +590,7 @@ func TestCapabilitiesEndpointMatchesTheApplicationsPayload(t *testing.T) {
 		"failed_job_retry":   true,
 		"failed_job_delete":  true,
 		"restart_workers":    true,
+		"native_job_list":    false,
 		"native_job_requeue": false,
 		"native_job_purge":   false,
 	}
@@ -640,6 +641,7 @@ func TestCapabilitiesReportTheApplicationsRefusal(t *testing.T) {
 		"failed_job_retry":   false,
 		"failed_job_delete":  false,
 		"restart_workers":    false,
+		"native_job_list":    false,
 		"native_job_requeue": false,
 		"native_job_purge":   false,
 	}
@@ -983,6 +985,7 @@ func TestCapabilitiesReportASchemaThisServiceDoesNotUnderstand(t *testing.T) {
 		"failed_job_retry":   false,
 		"failed_job_delete":  false,
 		"restart_workers":    false,
+		"native_job_list":    false,
 		"native_job_requeue": false,
 		"native_job_purge":   false,
 	}

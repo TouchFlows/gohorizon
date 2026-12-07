@@ -222,7 +222,7 @@ groups:
       # A missing sample is a failed read, which GoHorizonJobsDeadLetterBacklogUnreadable reports, so
       # this rule does not fire on it.
       - alert: GoHorizonJobsDeadLetterBacklog
-        expr: max by (pipeline) (gohorizon_jobs_dead_letter_backlog) > 100
+        expr: max by (application, pipeline) (gohorizon_jobs_dead_letter_backlog) > 100
         for: 1h
         labels:
           severity: warning
@@ -234,7 +234,7 @@ groups:
       # absent and says nothing about the stream. Separate from the backlog warning, so an outage is not
       # reported as an empty stream, and so it is not mistaken for a queue that is being worked.
       - alert: GoHorizonJobsDeadLetterBacklogUnreadable
-        expr: min by (pipeline) (gohorizon_jobs_dead_letter_backlog_read_ok) == 0
+        expr: min by (application, pipeline) (gohorizon_jobs_dead_letter_backlog_read_ok) == 0
         for: 15m
         labels:
           severity: warning

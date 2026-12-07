@@ -175,7 +175,11 @@ func NewHandlers(ctx context.Context, app config.Application) (map[string]jobs.H
 	for name, table := range tableOf {
 		sink, ok := sinks[table]
 		if !ok {
-			openedSink, err := OpenMySQL(ctx, app.Database.DSN(), table)
+			dsn, err := app.Database.DSN()
+			if err != nil {
+				return nil, closeAll, err
+			}
+			openedSink, err := OpenMySQL(ctx, dsn, table)
 			if err != nil {
 				return nil, closeAll, err
 			}

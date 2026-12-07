@@ -178,16 +178,16 @@ func sessionCookieFrom(t *testing.T, cookies []*http.Cookie) *http.Cookie {
 	return nil
 }
 
-func (idleProvider) NativePipelines() []string { return nil }
+func (idleProvider) NativePipelines() []jobs.NativePipeline { return nil }
 
-func (idleProvider) RequeueDeadJob(context.Context, string, string) (string, string, error) {
+func (idleProvider) RequeueDeadJob(context.Context, string, string, string) (string, string, error) {
 	return "", "", errors.New("this test computes nothing")
 }
 
-func (idleProvider) DeadJobs(context.Context, string, int) ([]jobs.DeadJob, error) {
-	return nil, nil
+func (idleProvider) PurgeDeadJob(context.Context, string, string, string) error {
+	return errors.New("this test computes nothing")
 }
 
-func (idleProvider) PurgeDeadJob(context.Context, string, string) error {
-	return errors.New("this test computes nothing")
+func (idleProvider) ListDeadJobs(context.Context, string, string, string, int) (jobs.DeadJobsPage, error) {
+	return jobs.DeadJobsPage{}, errors.New("this test computes nothing")
 }

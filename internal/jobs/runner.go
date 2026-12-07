@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,7 +68,7 @@ type Stream interface {
 	DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error)
 	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream and
 	// acknowledges it, in one step, reporting whether it did (docs/adr/0016).
-	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, payload string) (bool, error)
+	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
 	// DeadLetteredJobs is how many entries this pipeline has dead-lettered in total, from the
 	// durable count that survives a restart and a trim; zero means it never has.
 	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
@@ -81,8 +83,9 @@ type Stream interface {
 	RequeueDeadJob(ctx context.Context, pipeline, id, payload string) (requeued string, moved bool, err error)
 	// PurgeDeadJob removes one dead-lettered entry, reporting whether it was there (docs/adr/0017).
 	PurgeDeadJob(ctx context.Context, pipeline, id string) (bool, error)
-	// DeadJobs lists the newest dead-lettered entries of this pipeline, without their payloads.
-	DeadJobs(ctx context.Context, pipeline string, limit int) ([]redis.DeadEntry, error)
+	// DeadJobs reads up to count dead-lettered entries, newest first, after before when it is set
+	// (docs/adr/0017).
+	DeadJobs(ctx context.Context, pipeline, before string, count int64) ([]redis.DeadEntry, error)
 }
 
 // Spec configures one pipeline's runner.
@@ -197,6 +200,10 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 // them with the name the configuration uses.
 func (r *Runner) Pipeline() string { return r.spec.Pipeline }
 
+// Application is the application this runner's pipeline belongs to, so counters can be labelled by
+// the tenant that owns them.
+func (r *Runner) Application() string { return r.spec.Application }
+
 // ClaimIdle is how long an entry may stay pending before this runner takes it back, after the
 // configured value or DefaultClaimIdle.
 func (r *Runner) ClaimIdle() time.Duration { return r.spec.ClaimIdle }
@@ -221,6 +228,13 @@ var ErrDeadJobRefused = errors.New("dead job refused")
 
 // ErrNoNativePipeline means this service runs no native job pipeline by that name.
 var ErrNoNativePipeline = errors.New("no native pipeline by that name")
+
+// NativePipeline names one native pipeline by the application that owns it. Pipeline names are only
+// unique inside an application, so the pair is the identity an operator acts on.
+type NativePipeline struct {
+	Application string
+	Pipeline    string
+}
 
 // RequeueDeadJob moves one dead-lettered entry back onto the job stream as a new entry. It returns
 // the new entry's id and the id the entry had on the job stream, which the audit record names. The
@@ -250,13 +264,69 @@ func (r *Runner) RequeueDeadJob(ctx context.Context, id string) (requeued, sourc
 	return requeued, sourceID, nil
 }
 
-// DeadJob is one dead-lettered entry as the native-job listing shows it.
-type DeadJob = redis.DeadEntry
+// DeadJob is one dead-lettered entry as the dead-letter list shows it (docs/adr/0017). Category names the
+// kind of failure that parked it (see FailureCategory). DeadAt is when the entry was dead-lettered, read
+// from its stream id, which the stream writes at that moment.
+type DeadJob struct {
+	ID       string
+	SourceID string
+	Attempts int
+	Category string
+	DeadAt   time.Time
+}
 
-// ListDeadJobs lists the newest dead-lettered entries of this pipeline, without their payloads, so an
-// operator can choose one to requeue or purge (docs/adr/0017).
-func (r *Runner) ListDeadJobs(ctx context.Context, limit int) ([]DeadJob, error) {
-	return r.streams.DeadJobs(ctx, r.spec.Pipeline, limit)
+// DeadJobsPage is one page of a pipeline's dead-letter stream, newest first. NextBefore is the cursor
+// for the page after it, empty on the last page.
+type DeadJobsPage struct {
+	Jobs       []DeadJob
+	NextBefore string
+}
+
+const (
+	// DefaultDeadJobsLimit is the page size when a caller names none.
+	DefaultDeadJobsLimit = 50
+	// MaxDeadJobsLimit bounds one page, which is read in one Redis call.
+	MaxDeadJobsLimit = 200
+)
+
+// ListDeadJobs reads one page of the dead-letter stream, newest first, after the entry before names
+// when it is set. It reads one entry more than the page holds, so a full page knows whether another
+// follows without a second read.
+func (r *Runner) ListDeadJobs(ctx context.Context, before string, limit int) (DeadJobsPage, error) {
+	if limit < 1 || limit > MaxDeadJobsLimit {
+		return DeadJobsPage{}, fmt.Errorf("dead-letter page size %d is outside 1 to %d", limit, MaxDeadJobsLimit)
+	}
+	entries, err := r.streams.DeadJobs(ctx, r.spec.Pipeline, before, int64(limit)+1)
+	if err != nil {
+		return DeadJobsPage{}, err
+	}
+	var page DeadJobsPage
+	if len(entries) > limit {
+		entries = entries[:limit]
+		page.NextBefore = entries[limit-1].ID
+	}
+	page.Jobs = make([]DeadJob, 0, len(entries))
+	for _, entry := range entries {
+		page.Jobs = append(page.Jobs, DeadJob{
+			ID:       entry.ID,
+			SourceID: entry.SourceID,
+			Attempts: entry.Attempts,
+			Category: entry.Category,
+			DeadAt:   deadAt(entry.ID),
+		})
+	}
+	return page, nil
+}
+
+// deadAt is the time a stream id was written: the id leads with its milliseconds. An id it cannot read
+// gives the zero time rather than failing a page that is otherwise good.
+func deadAt(id string) time.Time {
+	millis, _, _ := strings.Cut(id, "-")
+	ms, err := strconv.ParseInt(millis, 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
 }
 
 // PurgeDeadJob removes one dead-lettered entry, and nothing else (docs/adr/0017).
@@ -528,7 +598,7 @@ func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payloa
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, id, envelope.Limits.MaxAttempts, cause.Error(), payload)
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, id, envelope.Limits.MaxAttempts, cause.Error(), FailureCategory(cause), payload)
 	if err != nil {
 		r.warn("jobs runner could not check the attempt limit; the delivery stays pending", err)
 		return

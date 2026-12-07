@@ -7,6 +7,7 @@ function report(jobs: HealthReport['jobs']): Pick<HealthReport, 'jobs'> {
 }
 
 const provider = {
+  application: 'production',
   pipeline: 'provider-ingestion',
   handled: { total: 9, window: 'lifetime' },
   failed: { total: 2, window: 'process' },

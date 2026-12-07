@@ -111,12 +111,25 @@ func (c *Config) Validate() error {
 		errs.add("redis.password_env: required; secrets are read from the environment, never from this file")
 	}
 
-	switch len(c.Applications) {
-	case 0:
+	if len(c.Applications) == 0 {
 		errs.add("applications: at least one application is required")
-	case 1:
-	default:
-		errs.add("applications: v1 manages exactly one application, got %d (multi-application support is Milestone 5)", len(c.Applications))
+	}
+	supervised := 0
+	seenApps := map[string]bool{}
+	for i := range c.Applications {
+		app := &c.Applications[i]
+		if len(app.Supervisors) > 0 {
+			supervised++
+		}
+		// Each application's Redis namespace is its id and environment, so those must be unique together.
+		key := app.ID + "/" + app.Environment
+		if seenApps[key] {
+			errs.add("applications[%d]: %q in environment %q is listed twice; each application's namespace must be unique", i, app.ID, app.Environment)
+		}
+		seenApps[key] = true
+	}
+	if len(c.Applications) > 0 && supervised != 1 {
+		errs.add("applications: exactly one application must declare supervisors (PHP supervision manages one), got %d; the others run native pipelines only", supervised)
 	}
 
 	seenSupervisors := map[string]string{}
@@ -179,26 +192,29 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 	if !slugRE.MatchString(a.Environment) {
 		errs.add("%s.environment: %q must match %s", label, a.Environment, slugRE)
 	}
-	if a.Path == "" {
-		errs.add("%s.path: required", label)
-	} else if !filepath.IsAbs(a.Path) {
-		errs.add("%s.path: %q must be absolute", label, a.Path)
+	native := len(a.Pipelines) > 0
+	if len(a.Supervisors) == 0 && !native {
+		errs.add("%s: an application needs supervisors (PHP-managed) or pipelines (native)", label)
 	}
-	if !filepath.IsAbs(a.PHP) {
-		errs.add("%s.php: %q must be an absolute path to the PHP binary", label, a.PHP)
+	// A native-only application runs no PHP, so the PHP fields below do not apply to it.
+	if len(a.Supervisors) > 0 {
+		if a.Path == "" {
+			errs.add("%s.path: required", label)
+		} else if !filepath.IsAbs(a.Path) {
+			errs.add("%s.path: %q must be absolute", label, a.Path)
+		}
+		if !filepath.IsAbs(a.PHP) {
+			errs.add("%s.php: %q must be an absolute path to the PHP binary", label, a.PHP)
+		}
+		if a.Artisan == "" {
+			errs.add("%s.artisan: required", label)
+		} else if filepath.IsAbs(a.Artisan) || strings.Contains(a.Artisan, "..") || !artisanRE.MatchString(a.Artisan) {
+			errs.add("%s.artisan: %q must be a relative filename inside the application path", label, a.Artisan)
+		}
+		if a.RedisConnection == "" {
+			errs.add("%s.redis_connection: required (the queue connection name, e.g. redis)", label)
+		}
 	}
-	if a.Artisan == "" {
-		errs.add("%s.artisan: required", label)
-	} else if filepath.IsAbs(a.Artisan) || strings.Contains(a.Artisan, "..") || !artisanRE.MatchString(a.Artisan) {
-		errs.add("%s.artisan: %q must be a relative filename inside the application path", label, a.Artisan)
-	}
-	if a.RedisConnection == "" {
-		errs.add("%s.redis_connection: required (the queue connection name, e.g. redis)", label)
-	}
-	if len(a.Supervisors) == 0 {
-		errs.add("%s.supervisors: at least one supervisor is required", label)
-	}
-
 	for i := range a.Supervisors {
 		sup := &a.Supervisors[i]
 		supLabel := fmt.Sprintf("%s.supervisors[%s]", label, sup.ID)
@@ -289,8 +305,13 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 	}
 
-	if len(a.Pipelines) > 0 && a.Database.DSNEnv == "" {
-		errs.add("%s.database.dsn_env: required when a pipeline is configured; it names the environment variable holding the application DSN", label)
+	if len(a.Pipelines) > 0 {
+		switch {
+		case a.Database.DSNEnv == "" && a.Database.DSNFile == "":
+			errs.add("%s.database: required when a pipeline is configured; set dsn_env (the environment variable holding the application DSN) or dsn_file (a file holding it)", label)
+		case a.Database.DSNEnv != "" && a.Database.DSNFile != "":
+			errs.add("%s.database: set dsn_env or dsn_file, not both", label)
+		}
 	}
 
 	seenPipelines := map[string]bool{}

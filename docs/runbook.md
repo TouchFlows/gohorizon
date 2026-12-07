@@ -150,13 +150,18 @@ handler returned an error on every attempt. Nothing has been written for it, but
 the stream, so the work can still be recovered (docs/adr/0016).
 
 **Do:** read the stream first. It is `gohorizon:{application}:{environment}:jobs:{pipeline}:dead`, and
-each entry carries `source_id` (the entry id it had on the jobs stream), `attempts`, `reason` (the handler's
-last error, cut to 1024 bytes) and `payload` (the job's envelope as JSON, which can hold customer data, so
-read it only as far as the decision needs). `XRANGE <key> - + COUNT 20` lists the newest ones. Find out
-why the handler failed before anything else, because a requeued job that meets the same failure is
-dead-lettered again after the same number of attempts. An operator acts on one entry at a time through the
-API: `POST /api/v1/native/{pipeline}/dead/{job}/requeue` puts the stored payload back on the job stream, and
-`DELETE /api/v1/native/{pipeline}/dead/{job}` removes an entry that should never run. Both need the operator
+each entry carries `source_id` (the entry id it had on the jobs stream), `attempts`, `category` (what kind of
+failure parked it: `timeout`, `unavailable`, `handler`, or `unrecorded` for an entry written before categories),
+`reason` (the handler's last error, cut to 1024 bytes) and `payload` (the job's envelope as JSON, which can hold
+customer data, so read it only as far as the decision needs). `XRANGE <key> - + COUNT 20` lists the newest ones.
+The listing API and the dashboard show `category`, `attempts` and the dead-at time, never the reason or the
+payload; read the reason from the stream only when the category is not enough. Find out why the handler failed
+before anything else, because a requeued job that meets the same failure is dead-lettered again after the same
+number of attempts. The listing is `GET /api/v1/native/{application}/{pipeline}/dead?limit=50[&before=]`, and it
+needs the `native_job_list` capability, which the service withholds when it runs no native pipeline. An operator
+acts on one entry at a time through the API: `POST /api/v1/native/{application}/{pipeline}/dead/{job}/requeue`
+puts the stored payload back on the job stream, and `DELETE /api/v1/native/{application}/{pipeline}/dead/{job}`
+removes an entry that should never run. Both need the operator
 role, a CSRF token and the `native_job_requeue` or `native_job_purge` capability, and each writes an audit
 line. A requeue is refused when the stored payload does not decode, and the payload is never edited. Requeue
 only once a person has decided to: its attempts start again at zero, and the handler's unique key makes a

@@ -23,6 +23,8 @@ export interface JobCount {
 }
 
 export interface JobPipeline {
+  // The application that owns the pipeline. Pipeline names are unique only inside one application.
+  application: string
   pipeline: string
   handled: JobCount
   failed: JobCount
@@ -109,6 +111,9 @@ export interface CapabilityOperations {
   // Absent from a descriptor written before the native dead-letter operations existed.
   native_job_requeue?: boolean
   native_job_purge?: boolean
+  // Absent from a descriptor written before the dead-letter listing was gated on its own operation; the
+  // listing was open to every signed-in role then, so an absent answer keeps it offered.
+  native_job_list?: boolean
 }
 
 // One queue connection as the descriptor reports it. retry_after is null when the driver has
@@ -607,28 +612,51 @@ function readCSRFToken(): string {
   return ''
 }
 
-// DeadJob is one dead-lettered entry of a native pipeline, as the listing names it. It carries no
-// payload and no failure reason: the operator chooses the entry by its id.
+// DeadJob is one dead-lettered entry of a native pipeline, as the listing names it. It carries no payload
+// and no failure reason: the reason can carry the job's data. Category names the kind of failure that
+// parked it, and "unrecorded" is an entry written before categories existed.
 export interface DeadJob {
   id: string
   source_id: string
   attempts: number
+  category: string
+  // When the entry was dead-lettered, as an RFC 3339 instant.
+  dead_at: string
 }
 
+// DeadJobPage is one page of a pipeline's dead-letter stream, newest first. next_before is the cursor for
+// the page after it, empty on the last page.
 export interface DeadJobPage {
+  application: string
   pipeline: string
-  entries: DeadJob[]
+  dead_jobs: DeadJob[]
+  next_before: string
 }
 
-// DEAD_JOBS_LIMIT is how many of the newest dead entries the screen asks for; the service caps the
-// listing at 200.
+// DEAD_JOBS_LIMIT is how many of the newest dead entries a page asks for; the service caps a page at 200.
 export const DEAD_JOBS_LIMIT = 50
 
-export async function fetchDeadJobs(pipeline: string, signal?: AbortSignal): Promise<DeadJobPage> {
-  const response = await fetch(
-    `/api/v1/native/${encodeURIComponent(pipeline)}/dead?limit=${DEAD_JOBS_LIMIT}`,
-    { signal, headers: { Accept: 'application/json' } },
-  )
+// deadJobsPath is the listing of one native pipeline in one application (docs/adr/0017).
+function deadJobsPath(application: string, pipeline: string): string {
+  return `/api/v1/native/${encodeURIComponent(application)}/${encodeURIComponent(pipeline)}/dead`
+}
+
+// fetchDeadJobs reads one page of a pipeline's dead-letter stream. before is the next_before cursor of the
+// page already shown; without it the page is the newest entries.
+export async function fetchDeadJobs(
+  application: string,
+  pipeline: string,
+  before: string,
+  signal?: AbortSignal,
+): Promise<DeadJobPage> {
+  const query = new URLSearchParams({ limit: String(DEAD_JOBS_LIMIT) })
+  if (before !== '') {
+    query.set('before', before)
+  }
+  const response = await fetch(`${deadJobsPath(application, pipeline)}?${query.toString()}`, {
+    signal,
+    headers: { Accept: 'application/json' },
+  })
   if (response.status === 401) {
     throw new Unauthorized()
   }
@@ -648,33 +676,37 @@ export function isDeadJobPage(value: unknown): value is DeadJobPage {
   }
   const page = value as Partial<DeadJobPage>
   return (
+    typeof page.application === 'string' &&
     typeof page.pipeline === 'string' &&
-    Array.isArray(page.entries) &&
-    page.entries.every(
+    typeof page.next_before === 'string' &&
+    Array.isArray(page.dead_jobs) &&
+    page.dead_jobs.every(
       (entry: unknown) =>
         typeof entry === 'object' &&
         entry !== null &&
         typeof (entry as DeadJob).id === 'string' &&
         typeof (entry as DeadJob).source_id === 'string' &&
-        typeof (entry as DeadJob).attempts === 'number',
+        typeof (entry as DeadJob).attempts === 'number' &&
+        typeof (entry as DeadJob).category === 'string' &&
+        typeof (entry as DeadJob).dead_at === 'string',
     )
   )
 }
 
 // requeueDeadJob moves one dead entry back onto its job stream (docs/adr/0017). The service answers
 // 202 with the new entry's id, which is what the notice names.
-export async function requeueDeadJob(pipeline: string, id: string): Promise<string> {
+export async function requeueDeadJob(application: string, pipeline: string, id: string): Promise<string> {
   const answer = (await adminAction(
     'POST',
-    `/api/v1/native/${encodeURIComponent(pipeline)}/dead/${encodeURIComponent(id)}/requeue`,
+    `${deadJobsPath(application, pipeline)}/${encodeURIComponent(id)}/requeue`,
   )) as { requeued?: unknown }
   return typeof answer.requeued === 'string' ? answer.requeued : ''
 }
 
 // purgeDeadJob removes one dead entry and nothing else. The service answers 200 because the entry is
 // already gone when it does.
-export async function purgeDeadJob(pipeline: string, id: string): Promise<void> {
-  await adminAction('DELETE', `/api/v1/native/${encodeURIComponent(pipeline)}/dead/${encodeURIComponent(id)}`)
+export async function purgeDeadJob(application: string, pipeline: string, id: string): Promise<void> {
+  await adminAction('DELETE', `${deadJobsPath(application, pipeline)}/${encodeURIComponent(id)}`)
 }
 
 // AdminActionError is an administrative mutation the service refused or could not carry out,

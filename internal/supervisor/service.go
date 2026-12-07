@@ -131,6 +131,9 @@ type Service struct {
 	cfg    *config.Config
 	log    *slog.Logger
 	client *redis.Client
+	// nativeClients are the clients of the native applications other than the supervised one. Each is
+	// bound to one application's keys, so each application's runners need their own (docs/adr/0015).
+	nativeClients []nativeStore
 	// losses records an ownership loss where the next instance will read it. It is the client in
 	// production and an interface so a test can restart a service against the same record.
 	losses lockLossStore
@@ -240,7 +243,17 @@ type Option func(*options)
 // options is everything a caller can supply at construction. None of it outlives New: the
 // handler map is read once, when the runners are built, so it is not service state.
 type options struct {
-	handlers map[string]jobsapi.Handler
+	handlers    map[string]jobsapi.Handler
+	appHandlers map[string]map[string]jobsapi.Handler
+}
+
+// handlersFor is the handler map an application's pipelines route through: its own when one was
+// registered, otherwise the shared map.
+func (o options) handlersFor(application string) map[string]jobsapi.Handler {
+	if handlers, ok := o.appHandlers[application]; ok {
+		return handlers
+	}
+	return o.handlers
 }
 
 // WithHandlers registers the job handlers this build implements, by the name a pipeline
@@ -248,6 +261,17 @@ type options struct {
 // it cannot execute (docs/adr/0015).
 func WithHandlers(handlers map[string]jobsapi.Handler) Option {
 	return func(o *options) { o.handlers = handlers }
+}
+
+// WithApplicationHandlers registers the handlers for one application's pipelines. A tenant's handlers
+// write into that tenant's own database, so they are never shared with another application.
+func WithApplicationHandlers(application string, handlers map[string]jobsapi.Handler) Option {
+	return func(o *options) {
+		if o.appHandlers == nil {
+			o.appHandlers = map[string]map[string]jobsapi.Handler{}
+		}
+		o.appHandlers[application] = handlers
+	}
 }
 
 func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Option) (*Service, error) {
@@ -292,13 +316,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	if err != nil {
 		return nil, err
 	}
-	client, err := redis.Open(ctx, redis.Config{
+	redisConfig := redis.Config{
 		Address:  cfg.Redis.Address,
 		Username: cfg.Redis.Username,
 		Password: cfg.Redis.Password(),
 		DB:       cfg.Redis.DB,
 		TLS:      cfg.Redis.TLS,
-	}, keys)
+	}
+	client, err := redis.Open(ctx, redisConfig, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -387,23 +412,16 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	// The native job runtime (docs/adr/0015). The guard runs before a runner exists, so a
 	// Redis that cannot keep a published job refuses startup instead of accepting work it would
 	// lose; a configured pipeline with no handler here is the same kind of refusal.
-	if len(app.Pipelines) > 0 {
-		persistence, err := client.JobPersistence(ctx)
-		if err != nil {
-			client.Close()
-			return nil, fmt.Errorf("jobs runtime: %w", err)
-		}
-		if err := persistence.RequireForJobs(); err != nil {
-			client.Close()
-			return nil, err
-		}
-		runners, err := buildRunners(app, keys, settings.handlers, client, s.owner+"-jobs", log)
-		if err != nil {
-			client.Close()
-			return nil, err
-		}
-		s.pipelines = runners
+	open := func(ctx context.Context, keys redis.Keys) (nativeStore, error) {
+		return redis.Open(ctx, redisConfig, keys)
 	}
+	runners, opened, err := openNativeRuntimes(ctx, cfg.NativeApplications(), app, client, open, settings.handlersFor, s.owner+"-jobs", log)
+	s.nativeClients = opened
+	if err != nil {
+		s.closeClients()
+		return nil, err
+	}
+	s.pipelines = append(s.pipelines, runners...)
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
 	// database cannot be opened, history is disabled with a warning and the workers
@@ -451,6 +469,55 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	s.loadLockLoss(ctx)
 
 	return s, nil
+}
+
+// nativeStore is what one native application's runners and start-up guard read through. The Redis
+// client satisfies it; a test can supply a fake, so the start-up path runs without a server.
+type nativeStore interface {
+	jobs.Stream
+	JobPersistence(ctx context.Context) (redis.Persistence, error)
+	Close() error
+}
+
+// nativeOpener connects the store of one application other than the supervised one, on that
+// application's own keys (docs/adr/0015).
+type nativeOpener func(ctx context.Context, keys redis.Keys) (nativeStore, error)
+
+// openNativeRuntimes builds the runners of every native application. The supervised application
+// reads through primary, which is already open; every other application gets its own store from
+// open, so its pipelines read only its own keys. Each store is checked by the persistence guard before
+// a runner exists. It returns the stores it opened beyond primary, so the caller closes them even when
+// the start is refused.
+func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary *config.Application, primaryStore nativeStore, open nativeOpener, handlersFor func(string) map[string]jobsapi.Handler, consumer string, log *slog.Logger) ([]*jobs.Runner, []nativeStore, error) {
+	var runners []*jobs.Runner
+	var opened []nativeStore
+	for _, native := range apps {
+		keys, err := redis.NewKeys(native.ID, native.Environment)
+		if err != nil {
+			return nil, opened, err
+		}
+		store := primaryStore
+		if native != primary {
+			store, err = open(ctx, keys)
+			if err != nil {
+				return nil, opened, err
+			}
+			opened = append(opened, store)
+		}
+		persistence, err := store.JobPersistence(ctx)
+		if err != nil {
+			return nil, opened, fmt.Errorf("jobs runtime of %q: %w", native.ID, err)
+		}
+		if err := persistence.RequireForJobs(); err != nil {
+			return nil, opened, err
+		}
+		built, err := buildRunners(native, keys, handlersFor(native.ID), store, consumer, log)
+		if err != nil {
+			return nil, opened, err
+		}
+		runners = append(runners, built...)
+	}
+	return runners, opened, nil
 }
 
 // buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
@@ -849,8 +916,24 @@ func (s *Service) ForgetFailedJob(ctx context.Context, id string) error {
 	return nil
 }
 
+// closeClients closes the supervised application's client and every native application's client opened
+// so far. It is the cleanup for a failed start, so no connection outlives a refused configuration.
+func (s *Service) closeClients() {
+	if s.client != nil {
+		_ = s.client.Close()
+	}
+	for _, client := range s.nativeClients {
+		_ = client.Close()
+	}
+}
+
 func (s *Service) Close() error {
 	err := s.client.Close()
+	for _, client := range s.nativeClients {
+		if closeErr := client.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
 	if s.store != nil {
 		if storeErr := s.store.Close(); storeErr != nil && err == nil {
 			err = storeErr
@@ -1537,6 +1620,7 @@ func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
 	for _, runner := range runners {
 		stats := runner.Stats()
 		row := health.JobPipeline{
+			Application:  runner.Application(),
 			Pipeline:     runner.Pipeline(),
 			Handled:      health.Lifetime(stats.Handled),
 			Failed:       health.SinceStart(stats.Failed),

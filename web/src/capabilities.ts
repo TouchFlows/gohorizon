@@ -65,6 +65,23 @@ export function nativeDeadControls(capabilities: Capabilities | null, canAct: bo
   return { requeue, purge, reason: unsupported(capabilities, missing) }
 }
 
+// NativeListingControls says whether the dead-letter listing is offered, and why when it is not.
+export interface NativeListingControls {
+  offered: boolean
+  reason: string
+}
+
+// nativeDeadListing gates the listing of a native pipeline's dead entries on the descriptor's own answer. The
+// listing needs a signed-in session but no operator role, so a viewer sees it; the session is enforced by the
+// service, not here. An absent answer, from a descriptor written before the operation was gated, keeps the
+// listing offered as it always was (docs/adr/0017).
+export function nativeDeadListing(capabilities: Capabilities | null): NativeListingControls {
+  if (capabilities === null || capabilities.operations.native_job_list !== false) {
+    return { offered: true, reason: '' }
+  }
+  return { offered: false, reason: unsupported(capabilities, 'native_job_list') }
+}
+
 // workerControls gates the restart button. Restarting is the supervisor's own action, so it
 // outlives an application that cannot answer; the descriptor still decides, so a deployment
 // that later supervises workers elsewhere needs no new screen. An offered restart also carries
