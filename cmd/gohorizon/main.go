@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -267,6 +268,7 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 	permission := fs.String("permission", auth.PermissionRead, "create: read, or operator (which implies read)")
 	id := fs.String("id", "", "rotate or revoke: the token's id, as list prints it")
 	overlap := fs.Duration("overlap", auth.DefaultRotationOverlap, "rotate: how long the old token keeps working, 0 to 168h")
+	assertionKey := fs.String("assertion-key", "", "create: a PEM public key (openssl pkey -pubout) that verifies the user assertions this token presents")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -291,7 +293,19 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 	actor := operatorName()
 	switch action {
 	case "create":
-		record, secret, err := tokens.Create(ctx, *name, *permission, actor)
+		var key ed25519.PublicKey
+		if *assertionKey != "" {
+			pemBytes, err := os.ReadFile(*assertionKey)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			if key, err = auth.ParseAssertionKey(pemBytes); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		}
+		record, secret, err := tokens.CreateWithKey(ctx, *name, *permission, actor, key)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -324,11 +338,11 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		fmt.Fprintln(stdout, "id\tname\tpermission\tcreated_by\tcreated_at\trotated_from\texpires_at\trevoked_at")
+		fmt.Fprintln(stdout, "id\tname\tpermission\tcreated_by\tcreated_at\trotated_from\texpires_at\trevoked_at\tdelegation")
 		for _, record := range listed {
-			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", record.ID, record.Name, record.Permission,
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", record.ID, record.Name, record.Permission,
 				record.CreatedBy, record.CreatedAt.Format(time.RFC3339), record.RotatedFrom,
-				timeOrDash(record.ExpiresAt), timeOrDash(record.RevokedAt))
+				timeOrDash(record.ExpiresAt), timeOrDash(record.RevokedAt), delegationOf(record))
 		}
 		return 0
 	default:
@@ -341,6 +355,15 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 func printSecret(w io.Writer, record auth.TokenRecord, secret string) {
 	fmt.Fprintf(w, "id: %s\nname: %s\npermission: %s\nsecret: %s\n", record.ID, record.Name, record.Permission, secret)
 	fmt.Fprintln(w, "the secret is shown once and cannot be read back; store it now")
+}
+
+// delegationOf says whether a token can make delegated requests, so an operator can tell a token that
+// needs a key registered from one that is ready.
+func delegationOf(record auth.TokenRecord) string {
+	if len(record.AssertionKey) == 0 {
+		return "none"
+	}
+	return "key"
 }
 
 func timeOrDash(t time.Time) string {
@@ -364,6 +387,6 @@ func operatorName() string {
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: gohorizon <run|validate|passwd|version> [-config path]")
-	fmt.Fprintln(w, "       gohorizon token <create|rotate|revoke|list> [-config path] [-name n -permission read|operator] [-id id] [-overlap 24h]")
+	fmt.Fprintln(w, "       gohorizon token <create|rotate|revoke|list> [-config path] [-name n -permission read|operator] [-assertion-key key.pem] [-id id] [-overlap 24h]")
 	fmt.Fprintln(w, "       gohorizon passwd [-password value]   (hash a dashboard password; reads stdin when -password is omitted)")
 }

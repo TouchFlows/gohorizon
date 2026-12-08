@@ -102,6 +102,9 @@ type Identity struct {
 	// Machine is true when a machine token, not a session cookie, authenticated the request. Such a
 	// request carries no ambient credential, so the CSRF check does not apply to it.
 	Machine bool `json:"-"`
+	// Via names the machine token a delegated identity acts through, "" for a session or for a
+	// token acting for no person. Audit records it beside the asserted user.
+	Via string `json:"-"`
 }
 
 // Store verifies passwords and signs sessions. It holds no server state beyond the
@@ -293,6 +296,9 @@ func (s *Store) Current(r *http.Request) (Identity, bool) {
 
 // machineIdentity answers a bearer secret with the token it belongs to, as the identity its
 // permission is answered with. A refused secret answers nothing, like a session that is not there.
+// A valid assertion makes the identity the user it names, so the handler records who acted; an
+// assertion that does not verify leaves the token's own identity, and the operator-action gate
+// refuses with the reason. The assertion id is not consumed here: Operate does that once.
 func (s *Store) machineIdentity(r *http.Request, secret string) (Identity, bool) {
 	if s.tokens == nil || secret == "" {
 		return Identity{}, false
@@ -300,6 +306,11 @@ func (s *Store) machineIdentity(r *http.Request, secret string) (Identity, bool)
 	record, err := s.tokens.Authenticate(r.Context(), secret)
 	if err != nil {
 		return Identity{}, false
+	}
+	if header := r.Header.Get(AssertionHeader); header != "" {
+		if identity, _, err := s.delegate(record, header, s.now()); err == nil {
+			return identity, true
+		}
 	}
 	return Identity{
 		Name:      "token " + record.Name + " (" + record.ID + ")",

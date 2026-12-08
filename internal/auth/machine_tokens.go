@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -55,8 +56,31 @@ CREATE TABLE IF NOT EXISTS machine_tokens (
 	created_at  INTEGER NOT NULL,
 	rotated_from TEXT NOT NULL DEFAULT '',
 	expires_at  INTEGER NOT NULL DEFAULT 0,
-	revoked_at  INTEGER NOT NULL DEFAULT 0
+	revoked_at  INTEGER NOT NULL DEFAULT 0,
+	assertion_key BLOB NOT NULL DEFAULT x''
+);
+CREATE TABLE IF NOT EXISTS assertion_replays (
+	token_id     TEXT NOT NULL,
+	assertion_id TEXT NOT NULL,
+	expires_at   INTEGER NOT NULL,
+	PRIMARY KEY (token_id, assertion_id)
 );`
+
+// migrateMachineTokens adds the assertion key to a database created before delegation existed. A
+// token from that database has no key, so it cannot make delegated requests until one is set.
+func migrateMachineTokens(db *sql.DB) error {
+	var present int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('machine_tokens') WHERE name = 'assertion_key'`).Scan(&present); err != nil {
+		return fmt.Errorf("read machine token columns: %w", err)
+	}
+	if present > 0 {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE machine_tokens ADD COLUMN assertion_key BLOB NOT NULL DEFAULT x''`); err != nil {
+		return fmt.Errorf("add assertion key column: %w", err)
+	}
+	return nil
+}
 
 // MachineTokens is the store of machine tokens for one instance. Only the SHA-256 of a secret is
 // kept, so a copy of the database does not hand out a working token, and the secret itself is
@@ -78,6 +102,9 @@ type TokenRecord struct {
 	RotatedFrom string
 	ExpiresAt   time.Time
 	RevokedAt   time.Time
+	// AssertionKey verifies the delegated user assertions this token presents. Nil means the token
+	// cannot make delegated requests.
+	AssertionKey ed25519.PublicKey
 }
 
 // OpenMachineTokens opens (creating if needed) the token database beside storagePath. Tokens are
@@ -112,14 +139,25 @@ func OpenMachineTokens(storagePath, instanceID string) (*MachineTokens, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate machine token database %s: %w", path, err)
 	}
+	if err := migrateMachineTokens(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate machine token database %s: %w", path, err)
+	}
 	return &MachineTokens{db: db, instanceID: instanceID, now: time.Now}, nil
 }
 
 // Close releases the database.
 func (m *MachineTokens) Close() error { return m.db.Close() }
 
-// Create mints a token with a permission and returns it with its secret, which is not kept.
+// Create mints a token with a permission and returns it with its secret, which is not kept. The token
+// cannot make delegated requests; CreateWithKey registers the key that lets it.
 func (m *MachineTokens) Create(ctx context.Context, name, permission, createdBy string) (TokenRecord, string, error) {
+	return m.CreateWithKey(ctx, name, permission, createdBy, nil)
+}
+
+// CreateWithKey mints a token that also registers the public key its delegated user assertions are
+// verified with. A nil key mints a token without delegation.
+func (m *MachineTokens) CreateWithKey(ctx context.Context, name, permission, createdBy string, key ed25519.PublicKey) (TokenRecord, string, error) {
 	if err := validateName(name); err != nil {
 		return TokenRecord{}, "", err
 	}
@@ -129,11 +167,15 @@ func (m *MachineTokens) Create(ctx context.Context, name, permission, createdBy 
 	if strings.TrimSpace(createdBy) == "" {
 		return TokenRecord{}, "", errors.New("a token needs the human who creates it")
 	}
-	return m.insert(ctx, name, permission, createdBy, "")
+	if err := validateAssertionKey(key); err != nil {
+		return TokenRecord{}, "", err
+	}
+	return m.insert(ctx, name, permission, createdBy, "", key)
 }
 
 // Rotate mints a replacement for an active token and lets the old one work for overlap more. A zero
-// overlap revokes the old token at once. The replacement keeps the name, permission and instance.
+// overlap revokes the old token at once. The replacement keeps the name, permission, instance and
+// assertion key, so a rotated token keeps the delegation it had.
 func (m *MachineTokens) Rotate(ctx context.Context, id string, overlap time.Duration, createdBy string) (TokenRecord, string, error) {
 	if overlap < 0 || overlap > MaxOverlap {
 		return TokenRecord{}, "", fmt.Errorf("the overlap must be between 0 and %s", MaxOverlap)
@@ -171,7 +213,7 @@ func (m *MachineTokens) Rotate(ctx context.Context, id string, overlap time.Dura
 		return TokenRecord{}, "", fmt.Errorf("end the old token: %w", err)
 	}
 
-	record, secret, err := m.insertIn(ctx, tx, old.Name, old.Permission, createdBy, old.ID)
+	record, secret, err := m.insertIn(ctx, tx, old.Name, old.Permission, createdBy, old.ID, old.AssertionKey)
 	if err != nil {
 		return TokenRecord{}, "", err
 	}
@@ -241,18 +283,18 @@ func (m *MachineTokens) Authenticate(ctx context.Context, secret string) (TokenR
 // ErrTokenNotFound is returned when an id names no token.
 var ErrTokenNotFound = errors.New("no machine token has that id")
 
-const selectColumns = `SELECT id, name, permission, instance_id, created_by, created_at, rotated_from, expires_at, revoked_at FROM machine_tokens`
+const selectColumns = `SELECT id, name, permission, instance_id, created_by, created_at, rotated_from, expires_at, revoked_at, assertion_key FROM machine_tokens`
 
 // execer is the part of a transaction or a database that writes one row.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func (m *MachineTokens) insert(ctx context.Context, name, permission, createdBy, rotatedFrom string) (TokenRecord, string, error) {
-	return m.insertIn(ctx, m.db, name, permission, createdBy, rotatedFrom)
+func (m *MachineTokens) insert(ctx context.Context, name, permission, createdBy, rotatedFrom string, key ed25519.PublicKey) (TokenRecord, string, error) {
+	return m.insertIn(ctx, m.db, name, permission, createdBy, rotatedFrom, key)
 }
 
-func (m *MachineTokens) insertIn(ctx context.Context, db execer, name, permission, createdBy, rotatedFrom string) (TokenRecord, string, error) {
+func (m *MachineTokens) insertIn(ctx context.Context, db execer, name, permission, createdBy, rotatedFrom string, key ed25519.PublicKey) (TokenRecord, string, error) {
 	id, err := randomHex(16)
 	if err != nil {
 		return TokenRecord{}, "", err
@@ -262,21 +304,51 @@ func (m *MachineTokens) insertIn(ctx context.Context, db execer, name, permissio
 		return TokenRecord{}, "", err
 	}
 	created := m.now().Unix()
+	// An absent key is stored as an empty blob: the column is NOT NULL, and an empty key is what
+	// "cannot make delegated requests" reads as.
+	stored := []byte(key)
+	if stored == nil {
+		stored = []byte{}
+	}
 	if _, err := db.ExecContext(ctx,
-		`INSERT INTO machine_tokens (id, name, permission, instance_id, secret_hash, created_by, created_at, rotated_from)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, name, permission, m.instanceID, hashSecret(secret), createdBy, created, rotatedFrom); err != nil {
+		`INSERT INTO machine_tokens (id, name, permission, instance_id, secret_hash, created_by, created_at, rotated_from, assertion_key)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, name, permission, m.instanceID, hashSecret(secret), createdBy, created, rotatedFrom, stored); err != nil {
 		return TokenRecord{}, "", fmt.Errorf("store token: %w", err)
 	}
 	return TokenRecord{
-		ID:          id,
-		Name:        name,
-		Permission:  permission,
-		InstanceID:  m.instanceID,
-		CreatedBy:   createdBy,
-		CreatedAt:   time.Unix(created, 0).UTC(),
-		RotatedFrom: rotatedFrom,
+		ID:           id,
+		Name:         name,
+		Permission:   permission,
+		InstanceID:   m.instanceID,
+		CreatedBy:    createdBy,
+		CreatedAt:    time.Unix(created, 0).UTC(),
+		RotatedFrom:  rotatedFrom,
+		AssertionKey: key,
 	}, secret, nil
+}
+
+// RecordAssertion marks an assertion id as used by a token until the assertion expires, and refuses
+// an id it has already seen. The check and the mark are one insert, so two requests carrying the same
+// assertion cannot both pass. Marks that have expired are dropped first, so the table stays small.
+func (m *MachineTokens) RecordAssertion(ctx context.Context, tokenID, assertionID string, expires, now time.Time) error {
+	if _, err := m.db.ExecContext(ctx, `DELETE FROM assertion_replays WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return fmt.Errorf("prune assertion ids: %w", err)
+	}
+	result, err := m.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO assertion_replays (token_id, assertion_id, expires_at) VALUES (?, ?, ?)`,
+		tokenID, assertionID, expires.Unix())
+	if err != nil {
+		return fmt.Errorf("record assertion id: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("record assertion id: %w", err)
+	}
+	if changed == 0 {
+		return ErrAssertionReplayed
+	}
+	return nil
 }
 
 type scanner interface {
@@ -287,9 +359,10 @@ func scanToken(row scanner) (TokenRecord, error) {
 	var (
 		record                    TokenRecord
 		created, expires, revoked int64
+		key                       []byte
 	)
 	if err := row.Scan(&record.ID, &record.Name, &record.Permission, &record.InstanceID, &record.CreatedBy,
-		&created, &record.RotatedFrom, &expires, &revoked); err != nil {
+		&created, &record.RotatedFrom, &expires, &revoked, &key); err != nil {
 		return TokenRecord{}, err
 	}
 	record.CreatedAt = time.Unix(created, 0).UTC()
@@ -298,6 +371,9 @@ func scanToken(row scanner) (TokenRecord, error) {
 	}
 	if revoked != 0 {
 		record.RevokedAt = time.Unix(revoked, 0).UTC()
+	}
+	if len(key) > 0 {
+		record.AssertionKey = ed25519.PublicKey(key)
 	}
 	return record, nil
 }

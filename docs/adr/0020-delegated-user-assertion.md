@@ -1,9 +1,8 @@
 # ADR 0020 — Delegated user assertion for machine-token operator actions
 
-**Status:** accepted (decision only). The product owner decided that operator actions may be delegated
-(§11 item 9 of `docs/architecture/open-core-design.md`). The implementation is not built and needs its own
-approval. Until it is built, a machine token may read but an operator action made with it is refused
-(docs/adr/0018, decision 9).
+**Status:** accepted and implemented. The product owner decided that operator actions may be delegated
+(§11 item 9 of `docs/architecture/open-core-design.md`). Key rotation for assertion keys and user-list sync are
+not part of this implementation and remain open.
 **Relates to:** docs/adr/0010 (roles are configuration; audit), docs/adr/0011 (administrative routes),
 docs/adr/0018 (machine tokens).
 
@@ -69,5 +68,6 @@ Three things must be true before that changes:
 - **The 60-second skew is a default.** The product owner may choose a different figure.
 - **Delegation is decided.** The product owner decided that operator actions may be delegated, with the role
   cap above (§11 item 9).
-- **Nothing here is built.** Acceptance of this ADR is a decision only; the implementation needs its own
-  approval.
+- **Built, with two open points.** `gohorizon token create --assertion-key` registers the key; rotation carries
+  it over. The implementation follows decisions 1 to 8. A key rotation procedure for Enterprise is not built, and
+  neither is a sync of the user lists.

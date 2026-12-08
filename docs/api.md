@@ -31,8 +31,12 @@ whose operation the application withholds answers `503` with the descriptor's re
 **Authentication.** Today a signed-in browser session, created by `POST /api/v1/session`, is the only way in.
 Every mutating route also needs the `X-CSRF-Token` header (docs/adr/0009, docs/adr/0011), except a request that
 presents a machine token. A machine client sends `Authorization: Bearer <token>` instead of a session cookie. A
-read token is answered as a viewer and can read. An operator token is refused operator actions until a
-responsible human can be asserted, because a machine token acts for no person yet (docs/adr/0018). A request with a bearer header is judged by that token alone: a session cookie it also carries is
+read token is answered as a viewer and can read. An operator action needs the token to act for a person: the
+request also sends `X-GoHorizon-On-Behalf-Of: <assertion>`, an Ed25519-signed assertion naming a configured user
+(docs/adr/0020). The assertion is valid for five minutes at most, bound to one instance and one token, and good
+for one use. The action is then checked against the lower of that user's role and the token's permission, so a
+viewer named in an assertion is refused an operator action. A request without a valid assertion is refused.
+A request with a bearer header is judged by that token alone: a session cookie it also carries is
 ignored, and a refused token is refused rather than falling back to the cookie. Tokens are created, rotated and
 revoked on the host with `gohorizon token` (docs/adr/0018). Do not build automation on session cookies.
 
