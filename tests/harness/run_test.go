@@ -28,6 +28,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/redis"
 )
 
@@ -96,9 +97,10 @@ func TestNativePipelineConformance(t *testing.T) {
 	service := startService(t, binary, config, listen, redisAddr, redisDB)
 
 	base := "http://" + listen
-	waitForHealth(t, base)
+	cookies := signInHarness(t, base)
+	waitForHealth(t, base, cookies)
 
-	counts := func() pipelineCounts { return readCounts(t, base) }
+	counts := func() pipelineCounts { return readCounts(t, base, cookies) }
 	rowCount := func(key string) int { return countRows(t, ctx, app, key) }
 
 	t.Run("a valid envelope is handled and stored", func(t *testing.T) {
@@ -137,7 +139,7 @@ func TestNativePipelineConformance(t *testing.T) {
 
 	t.Run("a payload the sink cannot store is dead-lettered and writes nothing", func(t *testing.T) {
 		before := counts()
-		bad := Envelope("job-bad", "k-bad", map[string]any{"data": map[string]any{"n": 1}})
+		bad := Envelope("job-bad", "k-bad", SinkRefused("feed", "r-bad", "bad"))
 		bad = With(bad, map[string]any{"limits": map[string]any{"timeout_seconds": 0, "max_attempts": 2}})
 		publish(t, ctx, rdb, keys, bad)
 		waitFor(t, 60*time.Second, "the bad payload to be dead-lettered", func() bool {
@@ -233,6 +235,24 @@ type configInput struct {
 	dsnFile string
 }
 
+// The harness has one viewer account, so the listing route is mounted and a test can read it through a
+// session. The key only signs this run's sessions; it is a fixed value because nothing outside the test reads it.
+const (
+	HarnessOperator      = "harness-viewer"
+	HarnessSessionKeyEnv = "GOHORIZON_HARNESS_SESSION_KEY"
+	harnessPassword      = "harness-viewer-password"
+	harnessSessionKey    = "gohorizon-harness-session-key-0123456789abcdef"
+)
+
+func passwordHash(t *testing.T) string {
+	t.Helper()
+	hash, err := auth.HashPassword(harnessPassword)
+	if err != nil {
+		t.Fatalf("hash the harness password: %v", err)
+	}
+	return hash
+}
+
 // writeConfig writes the service's config: the harness application, its native pipeline writing the
 // harness table through the service's own DSN, and an idle PHP supervisor the launch requires.
 func writeConfig(t *testing.T, dir string, in configInput) string {
@@ -242,6 +262,13 @@ func writeConfig(t *testing.T, dir string, in configInput) string {
 server:
   listen: %q
   metrics: true
+  auth:
+    session_key_env: %s
+    session_hours: 1
+    users:
+      - name: %s
+        password_hash: %q
+        role: %s
 
 storage:
   driver: sqlite
@@ -250,6 +277,7 @@ storage:
 redis:
   address: %q
   db: %d
+  password_env: GOHORIZON_HARNESS_REDIS_PASSWORD
 
 applications:
   - id: %s
@@ -283,7 +311,8 @@ applications:
           memory: 128
         shutdown_grace: 8
         restart_backoff: 1
-`, in.listen, filepath.Join(dir, "metrics.db"), in.redisAddr, in.redisDB,
+`, in.listen, HarnessSessionKeyEnv, HarnessOperator, passwordHash(t), auth.RoleViewer,
+		filepath.Join(dir, "metrics.db"), in.redisAddr, in.redisDB,
 		Application, in.fixture, in.php, Environment, databaseSource(in.dsnFile),
 		Pipeline, harnessTable, harnessClaimIdleSeconds, harnessIdleQueue)
 
@@ -346,6 +375,7 @@ func stopService(t *testing.T, cmd *exec.Cmd) {
 func serviceEnv(redisAddr string, redisDB int) []string {
 	host, port, _ := net.SplitHostPort(redisAddr)
 	return []string{
+		HarnessSessionKeyEnv + "=" + harnessSessionKey,
 		"APP_NAME=" + Application,
 		"APP_ENV=" + Environment,
 		"APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
@@ -372,10 +402,10 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-func waitForHealth(t *testing.T, base string) {
+func waitForHealth(t *testing.T, base string, cookies []*http.Cookie) {
 	t.Helper()
 	waitFor(t, 60*time.Second, "gohorizon to answer its health report", func() bool {
-		resp, err := http.Get(base + "/api/v1/health")
+		resp, err := getWithCookies(base+"/api/v1/health", cookies)
 		if err != nil {
 			return false
 		}
@@ -385,9 +415,9 @@ func waitForHealth(t *testing.T, base string) {
 }
 
 // readCounts returns the harness pipeline's lifetime counters from the health report.
-func readCounts(t *testing.T, base string) pipelineCounts {
+func readCounts(t *testing.T, base string, cookies []*http.Cookie) pipelineCounts {
 	t.Helper()
-	resp, err := http.Get(base + "/api/v1/health")
+	resp, err := getWithCookies(base+"/api/v1/health", cookies)
 	if err != nil {
 		t.Fatalf("health: %v", err)
 	}

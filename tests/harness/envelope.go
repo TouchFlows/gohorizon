@@ -76,3 +76,13 @@ func Publish(ctx context.Context, rdb *goredis.Client, keys redis.Keys, pipeline
 	}
 	return id, nil
 }
+
+// SinkRefused is a payload the schema and the handler both accept and the database refuses: the
+// data holds a lone surrogate escape, which is valid JSON text, so it passes validation and stays
+// raw, but the application's JSON column rejects it. The marker rides in the same data so a test
+// can check that the listing never shows it.
+func SinkRefused(source, recordID, marker string) map[string]any {
+	quoted, _ := json.Marshal(marker)
+	data := json.RawMessage(fmt.Sprintf(`{"a":"\ud800","marker":%s}`, quoted))
+	return map[string]any{"source": source, "record_id": recordID, "data": data}
+}

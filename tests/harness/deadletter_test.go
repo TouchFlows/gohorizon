@@ -69,18 +69,26 @@ func TestDeadLetterListingOverHTTP(t *testing.T) {
 	t.Cleanup(func() { stopService(t, service) })
 
 	base := "http://" + listen
-	waitForHealth(t, base)
+	cookies := signInHarness(t, base)
+	waitForHealth(t, base, cookies)
 
 	// The marker sits in the payload. The listing must never show it, since a payload is customer data.
 	const marker = "customer-text-7f3"
-	bad := With(Envelope("job-dead-listed", "k-dead-listed", map[string]any{"data": map[string]any{"n": 1, "marker": marker}}),
+	bad := With(Envelope("job-dead-listed", "k-dead-listed", SinkRefused("feed", "r-dead-listed", marker)),
 		map[string]any{"limits": map[string]any{"timeout_seconds": 0, "max_attempts": 2}})
 	publish(t, ctx, rdb, keys, bad)
 	waitFor(t, 60*time.Second, "the bad payload to be dead-lettered", func() bool {
-		return readCounts(t, base).DeadLettered.Total == 1
+		return readCounts(t, base, cookies).DeadLettered.Total == 1
 	})
 
-	resp, err := http.Get(base + "/api/v1/native/" + Application + "/" + Pipeline + "/dead?limit=50")
+	request, err := http.NewRequest(http.MethodGet, base+"/api/v1/native/"+Application+"/"+Pipeline+"/dead?limit=50", nil)
+	if err != nil {
+		t.Fatalf("build the listing request: %v", err)
+	}
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	resp, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatalf("list dead entries: %v", err)
 	}
@@ -125,4 +133,41 @@ func TestDeadLetterListingOverHTTP(t *testing.T) {
 	if strings.TrimSpace(entry.DeadAt) == "" || strings.HasPrefix(entry.DeadAt, "0001-") {
 		t.Fatalf("dead_at = %q, want the time the entry was dead-lettered", entry.DeadAt)
 	}
+}
+
+// signInHarness signs in as the harness viewer and returns the session cookies. The service answers the
+// health report and the listing only to a session, so every read in the harness carries these. It retries
+// until the listener is up, since the sign-in is the first request that can prove it is.
+func signInHarness(t *testing.T, base string) []*http.Cookie {
+	t.Helper()
+	var cookies []*http.Cookie
+	waitFor(t, 60*time.Second, "the service to accept the harness sign-in", func() bool {
+		body, err := json.Marshal(map[string]string{"name": HarnessOperator, "password": harnessPassword})
+		if err != nil {
+			return false
+		}
+		resp, err := http.Post(base+"/api/v1/session", "application/json", bytes.NewReader(body))
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		cookies = resp.Cookies()
+		return true
+	})
+	return cookies
+}
+
+// getWithCookies reads one URL with the given session cookies.
+func getWithCookies(url string, cookies []*http.Cookie) (*http.Response, error) {
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	return http.DefaultClient.Do(request)
 }
