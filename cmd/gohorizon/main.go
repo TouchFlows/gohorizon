@@ -267,8 +267,8 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 	name := fs.String("name", "", "create: a name for the token, so the audit trail reads as more than an id")
 	permission := fs.String("permission", auth.PermissionRead, "create: read, or operator (which implies read)")
 	id := fs.String("id", "", "rotate or revoke: the token's id, as list prints it")
-	overlap := fs.Duration("overlap", auth.DefaultRotationOverlap, "rotate: how long the old token keeps working, 0 to 168h")
-	assertionKey := fs.String("assertion-key", "", "create: a PEM public key (openssl pkey -pubout) that verifies the user assertions this token presents")
+	overlap := fs.Duration("overlap", auth.DefaultRotationOverlap, "rotate or rekey: how long the old token or key keeps working, 0 to 168h")
+	assertionKey := fs.String("assertion-key", "", "create or rekey: a PEM public key (openssl pkey -pubout) that verifies the user assertions this token presents")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -295,12 +295,8 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 	case "create":
 		var key ed25519.PublicKey
 		if *assertionKey != "" {
-			pemBytes, err := os.ReadFile(*assertionKey)
-			if err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
-			}
-			if key, err = auth.ParseAssertionKey(pemBytes); err != nil {
+			var err error
+			if key, err = readAssertionKey(*assertionKey); err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1
 			}
@@ -325,6 +321,24 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "the previous token %s keeps working for %s\n", record.RotatedFrom, *overlap)
 		}
 		return 0
+	case "rekey":
+		key, err := readAssertionKey(*assertionKey)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		record, err := tokens.Rekey(ctx, *id, key, *overlap)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "rekeyed %s (%s)\n", record.ID, record.Name)
+		if *overlap == 0 {
+			fmt.Fprintln(stdout, "the previous assertion key is retired now")
+		} else {
+			fmt.Fprintf(stdout, "the previous assertion key keeps verifying for %s\n", *overlap)
+		}
+		return 0
 	case "revoke":
 		if err := tokens.Revoke(ctx, *id); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -346,7 +360,7 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	default:
-		fmt.Fprintln(stderr, "usage: gohorizon token <create|rotate|revoke|list> [-config path] [flags]")
+		fmt.Fprintln(stderr, "usage: gohorizon token <create|rotate|rekey|revoke|list> [-config path] [flags]")
 		return 2
 	}
 }
@@ -355,6 +369,15 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 func printSecret(w io.Writer, record auth.TokenRecord, secret string) {
 	fmt.Fprintf(w, "id: %s\nname: %s\npermission: %s\nsecret: %s\n", record.ID, record.Name, record.Permission, secret)
 	fmt.Fprintln(w, "the secret is shown once and cannot be read back; store it now")
+}
+
+// readAssertionKey reads the PEM public key a token's delegated assertions are verified with.
+func readAssertionKey(path string) (ed25519.PublicKey, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return auth.ParseAssertionKey(pemBytes)
 }
 
 // delegationOf says whether a token can make delegated requests, so an operator can tell a token that
@@ -387,6 +410,6 @@ func operatorName() string {
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: gohorizon <run|validate|passwd|version> [-config path]")
-	fmt.Fprintln(w, "       gohorizon token <create|rotate|revoke|list> [-config path] [-name n -permission read|operator] [-assertion-key key.pem] [-id id] [-overlap 24h]")
+	fmt.Fprintln(w, "       gohorizon token <create|rotate|rekey|revoke|list> [-config path] [-name n -permission read|operator] [-assertion-key key.pem] [-id id] [-overlap 24h]")
 	fmt.Fprintln(w, "       gohorizon passwd [-password value]   (hash a dashboard password; reads stdin when -password is omitted)")
 }

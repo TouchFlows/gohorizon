@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/base64"
@@ -94,8 +95,8 @@ func validateAssertionKey(key ed25519.PublicKey) error {
 // verifyAssertion checks everything about an assertion that needs no state: the signature under the
 // token's key, the token and instance it names, its lifetime, and its issue and expiry instants. It
 // does not look up the user and does not consume the assertion id, so it can run on every request.
-func verifyAssertion(rec TokenRecord, header string, now time.Time) (Assertion, error) {
-	if len(rec.AssertionKey) == 0 {
+func verifyAssertion(rec TokenRecord, keys []ed25519.PublicKey, header string, now time.Time) (Assertion, error) {
+	if len(keys) == 0 {
 		return Assertion{}, &AssertionError{Reason: "the token has no assertion key"}
 	}
 	parts := strings.Split(header, ".")
@@ -107,7 +108,7 @@ func verifyAssertion(rec TokenRecord, header string, now time.Time) (Assertion, 
 	if errPayload != nil || errSignature != nil {
 		return Assertion{}, &AssertionError{Reason: "the assertion is malformed"}
 	}
-	if !ed25519.Verify(rec.AssertionKey, payload, signature) {
+	if !signedByAny(keys, payload, signature) {
 		return Assertion{}, &AssertionError{Reason: "the signature does not verify"}
 	}
 	var a Assertion
@@ -139,8 +140,12 @@ func verifyAssertion(rec TokenRecord, header string, now time.Time) (Assertion, 
 // delegate is the identity a verified assertion names: the configured user, with the lower of their
 // role and the token's permission. A user this service does not configure is refused, not treated as
 // anonymous.
-func (s *Store) delegate(rec TokenRecord, header string, now time.Time) (Identity, Assertion, error) {
-	a, err := verifyAssertion(rec, header, now)
+func (s *Store) delegate(ctx context.Context, rec TokenRecord, header string, now time.Time) (Identity, Assertion, error) {
+	keys, err := s.tokens.VerificationKeys(ctx, rec)
+	if err != nil {
+		return Identity{}, Assertion{}, err
+	}
+	a, err := verifyAssertion(rec, keys, header, now)
 	if err != nil {
 		return Identity{}, Assertion{}, err
 	}
@@ -179,7 +184,7 @@ func (s *Store) Operate(r *http.Request) (Identity, error) {
 		return Identity{}, ErrNoAssertion
 	}
 	now := s.now()
-	identity, a, err := s.delegate(rec, header, now)
+	identity, a, err := s.delegate(r.Context(), rec, header, now)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -190,6 +195,16 @@ func (s *Store) Operate(r *http.Request) (Identity, error) {
 		return Identity{}, err
 	}
 	return identity, nil
+}
+
+// signedByAny reports whether one of the keys verifies the signature over the payload.
+func signedByAny(keys []ed25519.PublicKey, payload, signature []byte) bool {
+	for _, key := range keys {
+		if ed25519.Verify(key, payload, signature) {
+			return true
+		}
+	}
+	return false
 }
 
 // bearerSecret returns the token a bearer header carries, if it carries one.

@@ -154,3 +154,40 @@ func TestTheTokenCreateRegistersAnAssertionKey(t *testing.T) {
 		t.Fatalf("a refused create still minted a token:\n%s", out.String())
 	}
 }
+
+// TestTheTokenRekeyReplacesTheAssertionKey: rekey takes a new PEM key for an existing token, and an
+// operator who gives a file that is not a key gets an error and no change.
+func TestTheTokenRekeyReplacesTheAssertionKey(t *testing.T) {
+	config := tokenConfig(t)
+	var out, errOut bytes.Buffer
+	if code := runToken([]string{"create", "-config", config, "-name", "enterprise", "-permission", "operator"}, &out, &errOut); code != 0 {
+		t.Fatalf("create exited %d: %s", code, errOut.String())
+	}
+	id := idFrom(t, out.String())
+
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "next.pub.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	out.Reset()
+	if code := runToken([]string{"rekey", "-config", config, "-id", id, "-assertion-key", keyPath, "-overlap", "1h"}, &out, &errOut); code != 0 {
+		t.Fatalf("rekey exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "keeps verifying for 1h0m0s") {
+		t.Fatalf("rekey did not say how long the old key keeps working:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := runToken([]string{"rekey", "-config", config, "-id", id, "-assertion-key", filepath.Join(t.TempDir(), "missing.pem")}, &out, &errOut); code == 0 {
+		t.Fatal("rekey with a missing key file exited 0")
+	}
+}

@@ -61,13 +61,16 @@ Three things must be true before that changes:
 
 ## Consequences and open points
 
-- **Enterprise must hold a signing key and rotate it.** Rotation needs a way to register a second key for a
-  token and retire the first, without a restart. Not specified here; it needs its own decision.
-- **Users must exist in both systems.** An Enterprise user Community does not configure is refused. Keeping
-  the two lists in step is an operational duty, and the audit trail will show the refusals.
+- **Enterprise rotates its signing key without a restart.** `gohorizon token rekey -id <id> -assertion-key <pem>
+  -overlap <duration>` registers the new key. The old key keeps verifying for the overlap, as a rotated token
+  does, and a zero overlap retires it at once. Rotating the token itself copies the current key over.
+- **Users must exist in both systems.** An Enterprise user Community does not configure is refused. The duty is
+  to keep Enterprise's list of users who can act in step with `server.auth.users`, by hand, when a user joins,
+  leaves or changes role. The refusals are the drift signal: each one is audited as "the asserted user is not
+  configured", so a steady stream of them means the lists have drifted. No sync channel exists; Community never
+  tells a token holder which users it configures.
 - **The 60-second skew is a default.** The product owner may choose a different figure.
 - **Delegation is decided.** The product owner decided that operator actions may be delegated, with the role
   cap above (§11 item 9).
-- **Built, with two open points.** `gohorizon token create --assertion-key` registers the key; rotation carries
-  it over. The implementation follows decisions 1 to 8. A key rotation procedure for Enterprise is not built, and
-  neither is a sync of the user lists.
+- **Built.** `gohorizon token create --assertion-key` registers the key, `token rekey` rotates it, and rotation of
+  the token carries it over. The implementation follows decisions 1 to 8.

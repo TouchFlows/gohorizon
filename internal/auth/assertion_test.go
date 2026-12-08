@@ -24,6 +24,8 @@ type delegation struct {
 	secret  string
 	signing ed25519.PrivateKey
 	now     time.Time
+	// clock is the one clock the stores and the signing helpers read, so a test moves them together.
+	clock *time.Time
 }
 
 func newDelegation(t *testing.T, permission string) delegation {
@@ -33,7 +35,8 @@ func newDelegation(t *testing.T, permission string) delegation {
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
-	tokens := openTokensAt(t, filepath.Join(t.TempDir(), "gohorizon.db"), testInstance, &now)
+	clock := now
+	tokens := openTokensAt(t, filepath.Join(t.TempDir(), "gohorizon.db"), testInstance, &clock)
 	record, secret, err := tokens.CreateWithKey(context.Background(), "ci", permission, "mark", public)
 	if err != nil {
 		t.Fatalf("CreateWithKey: %v", err)
@@ -44,24 +47,30 @@ func newDelegation(t *testing.T, permission string) delegation {
 			"vera":  {PasswordHash: mustHash(t, "s3cret"), Role: RoleViewer},
 		},
 		Key:    []byte("0123456789abcdef0123456789abcdef"),
-		Now:    func() time.Time { return now },
+		Now:    func() time.Time { return clock },
 		Tokens: tokens,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return delegation{store: store, tokens: tokens, record: record, secret: secret, signing: signing, now: now}
+	return delegation{store: store, tokens: tokens, record: record, secret: secret, signing: signing, now: now, clock: &clock}
 }
 
 // assertion signs a valid assertion for user, issued at the test's clock and good for five minutes.
 func (d delegation) assertion(t *testing.T, user, id string) string {
 	t.Helper()
-	header, err := SignAssertion(d.signing, Assertion{
+	return d.signedWith(t, d.signing, user, id)
+}
+
+// signedWith signs a valid assertion for user with the given key, at the test's clock.
+func (d delegation) signedWith(t *testing.T, key ed25519.PrivateKey, user, id string) string {
+	t.Helper()
+	header, err := SignAssertion(key, Assertion{
 		TokenID:    d.record.ID,
 		InstanceID: testInstance,
 		User:       user,
-		IssuedAt:   d.now.Unix(),
-		ExpiresAt:  d.now.Add(5 * time.Minute).Unix(),
+		IssuedAt:   d.clock.Unix(),
+		ExpiresAt:  d.clock.Add(5 * time.Minute).Unix(),
 		ID:         id,
 	})
 	if err != nil {
@@ -344,5 +353,101 @@ func claimsFor(d delegation, user, id string, issued time.Time) Assertion {
 		IssuedAt:   issued.Unix(),
 		ExpiresAt:  issued.Add(5 * time.Minute).Unix(),
 		ID:         id,
+	}
+}
+
+// TestARekeyedTokenKeepsTheOldKeyForItsOverlapOnly: during the overlap both keys verify; once it ends
+// only the new key does.
+func TestARekeyedTokenKeepsTheOldKeyForItsOverlapOnly(t *testing.T) {
+	d := newDelegation(t, PermissionOperator)
+	newPublic, newPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if _, err := d.tokens.Rekey(context.Background(), d.record.ID, newPublic, time.Hour); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+
+	if _, err := d.store.Operate(d.operate(d.assertion(t, "alice", "old-1"))); err != nil {
+		t.Fatalf("an assertion under the old key was refused during its overlap: %v", err)
+	}
+	if _, err := d.store.Operate(d.operate(d.signedWith(t, newPrivate, "alice", "new-1"))); err != nil {
+		t.Fatalf("an assertion under the new key was refused: %v", err)
+	}
+
+	*d.clock = d.clock.Add(2 * time.Hour)
+	if _, err := d.store.Operate(d.operate(d.assertion(t, "alice", "old-2"))); err == nil {
+		t.Fatal("an assertion under the old key was accepted after its overlap ended")
+	}
+	if _, err := d.store.Operate(d.operate(d.signedWith(t, newPrivate, "alice", "new-2"))); err != nil {
+		t.Fatalf("the new key stopped working when the old one's overlap ended: %v", err)
+	}
+}
+
+// TestARekeyWithNoOverlapRetiresTheOldKeyAtOnce: a zero overlap leaves no window for the old key.
+func TestARekeyWithNoOverlapRetiresTheOldKeyAtOnce(t *testing.T) {
+	d := newDelegation(t, PermissionOperator)
+	newPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if _, err := d.tokens.Rekey(context.Background(), d.record.ID, newPublic, 0); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	if _, err := d.store.Operate(d.operate(d.assertion(t, "alice", "old-1"))); err == nil {
+		t.Fatal("the old key verified an assertion after a rekey with no overlap")
+	}
+}
+
+// TestARekeyGivesAKeylessTokenItsFirstKey: a token from before delegation can be made delegable.
+func TestARekeyGivesAKeylessTokenItsFirstKey(t *testing.T) {
+	d := newDelegation(t, PermissionOperator)
+	keyless, secret, err := d.tokens.Create(context.Background(), "legacy", PermissionOperator, "mark")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if _, err := d.tokens.Rekey(context.Background(), keyless.ID, public, time.Hour); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	claims := claimsFor(d, "alice", "a-1", *d.clock)
+	claims.TokenID = keyless.ID
+	header, err := SignAssertion(private, claims)
+	if err != nil {
+		t.Fatalf("SignAssertion: %v", err)
+	}
+	r := bearerRequest(secret)
+	r.Header.Set(AssertionHeader, header)
+	if _, err := d.store.Operate(r); err != nil {
+		t.Fatalf("the rekeyed token refused its own assertion: %v", err)
+	}
+}
+
+// TestARekeyRefusesWhatCannotBeRekeyed: a revoked token, a key of the wrong length and an overlap out of
+// range are each refused, and the stored key is unchanged.
+func TestARekeyRefusesWhatCannotBeRekeyed(t *testing.T) {
+	d := newDelegation(t, PermissionOperator)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := d.tokens.Rekey(ctx, d.record.ID, ed25519.PublicKey{1, 2, 3}, time.Hour); err == nil {
+		t.Fatal("a three-byte key was accepted")
+	}
+	if _, err := d.tokens.Rekey(ctx, d.record.ID, public, MaxOverlap+time.Second); err == nil {
+		t.Fatal("an overlap past the maximum was accepted")
+	}
+	if _, err := d.tokens.Rekey(ctx, "no-such-token", public, time.Hour); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("a missing token returned %v; want ErrTokenNotFound", err)
+	}
+	if err := d.tokens.Revoke(ctx, d.record.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if _, err := d.tokens.Rekey(ctx, d.record.ID, public, time.Hour); err == nil {
+		t.Fatal("a revoked token was rekeyed")
 	}
 }

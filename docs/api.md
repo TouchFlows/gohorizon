@@ -38,7 +38,8 @@ for one use. The action is then checked against the lower of that user's role an
 viewer named in an assertion is refused an operator action. A request without a valid assertion is refused.
 A request with a bearer header is judged by that token alone: a session cookie it also carries is
 ignored, and a refused token is refused rather than falling back to the cookie. Tokens are created, rotated and
-revoked on the host with `gohorizon token` (docs/adr/0018). Do not build automation on session cookies.
+revoked on the host with `gohorizon token`, and an operator-action token's assertion key is registered or replaced
+with `gohorizon token create|rekey --assertion-key` (docs/adr/0018, docs/adr/0020). Do not build automation on session cookies.
 
 **Roles.** Reads need any signed-in role. Restart, failed-job retry and failed-job delete need the `operator` role
 or above. Capability refresh needs the `administrator` role.

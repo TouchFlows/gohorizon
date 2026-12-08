@@ -308,7 +308,7 @@ func (s *Store) machineIdentity(r *http.Request, secret string) (Identity, bool)
 		return Identity{}, false
 	}
 	if header := r.Header.Get(AssertionHeader); header != "" {
-		if identity, _, err := s.delegate(record, header, s.now()); err == nil {
+		if identity, _, err := s.delegate(r.Context(), record, header, s.now()); err == nil {
 			return identity, true
 		}
 	}

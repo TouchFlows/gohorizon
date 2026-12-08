@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS machine_tokens (
 	revoked_at  INTEGER NOT NULL DEFAULT 0,
 	assertion_key BLOB NOT NULL DEFAULT x''
 );
+CREATE TABLE IF NOT EXISTS assertion_key_overlap (
+	token_id   TEXT NOT NULL,
+	public_key BLOB NOT NULL,
+	expires_at INTEGER NOT NULL,
+	PRIMARY KEY (token_id, public_key)
+);
 CREATE TABLE IF NOT EXISTS assertion_replays (
 	token_id     TEXT NOT NULL,
 	assertion_id TEXT NOT NULL,
@@ -326,6 +332,80 @@ func (m *MachineTokens) insertIn(ctx context.Context, db execer, name, permissio
 		RotatedFrom:  rotatedFrom,
 		AssertionKey: key,
 	}, secret, nil
+}
+
+// Rekey registers a new assertion key for an active token. The key it replaces keeps verifying the
+// token's assertions for overlap more, so Enterprise can switch keys without a window in which its
+// requests are refused; a zero overlap retires the old key at once. A token with no key yet takes this
+// one as its first.
+func (m *MachineTokens) Rekey(ctx context.Context, id string, key ed25519.PublicKey, overlap time.Duration) (TokenRecord, error) {
+	if len(key) != ed25519.PublicKeySize {
+		return TokenRecord{}, errors.New("the assertion key must be an Ed25519 public key")
+	}
+	if overlap < 0 || overlap > MaxOverlap {
+		return TokenRecord{}, fmt.Errorf("the overlap must be between 0 and %s", MaxOverlap)
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TokenRecord{}, fmt.Errorf("begin rekey: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	record, err := scanToken(tx.QueryRowContext(ctx, selectColumns+` WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return TokenRecord{}, ErrTokenNotFound
+	}
+	if err != nil {
+		return TokenRecord{}, fmt.Errorf("read token: %w", err)
+	}
+	if !record.RevokedAt.IsZero() || !record.ExpiresAt.IsZero() {
+		return TokenRecord{}, errors.New("the token is no longer active, so its assertion key cannot be replaced")
+	}
+	now := m.now()
+	if len(record.AssertionKey) > 0 && overlap > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO assertion_key_overlap (token_id, public_key, expires_at) VALUES (?, ?, ?)`,
+			id, []byte(record.AssertionKey), now.Add(overlap).Unix()); err != nil {
+			return TokenRecord{}, fmt.Errorf("keep the old assertion key: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assertion_key_overlap WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return TokenRecord{}, fmt.Errorf("prune assertion keys: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE machine_tokens SET assertion_key = ? WHERE id = ?`, []byte(key), id); err != nil {
+		return TokenRecord{}, fmt.Errorf("store assertion key: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return TokenRecord{}, fmt.Errorf("commit rekey: %w", err)
+	}
+	record.AssertionKey = key
+	return record, nil
+}
+
+// VerificationKeys are the keys an assertion from this token may verify under: its current key, and any
+// key a rekey is still overlapping. A key whose overlap has ended verifies nothing.
+func (m *MachineTokens) VerificationKeys(ctx context.Context, rec TokenRecord) ([]ed25519.PublicKey, error) {
+	var keys []ed25519.PublicKey
+	if len(rec.AssertionKey) > 0 {
+		keys = append(keys, rec.AssertionKey)
+	}
+	rows, err := m.db.QueryContext(ctx,
+		`SELECT public_key FROM assertion_key_overlap WHERE token_id = ? AND expires_at > ?`, rec.ID, m.now().Unix())
+	if err != nil {
+		return nil, fmt.Errorf("read overlapping assertion keys: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key []byte
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("read overlapping assertion key: %w", err)
+		}
+		keys = append(keys, ed25519.PublicKey(key))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read overlapping assertion keys: %w", err)
+	}
+	return keys, nil
 }
 
 // RecordAssertion marks an assertion id as used by a token until the assertion expires, and refuses
