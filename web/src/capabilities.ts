@@ -21,6 +21,7 @@ export interface WorkerControls {
 }
 
 const noUsers = 'Read-only: this service was started without users, so it has no administrative routes.'
+const noSessionListing = 'Read-only: this service was started without users, so it has no sign-in and cannot list dead letters.'
 
 // failedJobControls gates the two controls on the application's descriptor: both are its own
 // `queue:retry` and `queue:forget`, so a deployment that cannot answer offers neither.
@@ -73,9 +74,13 @@ export interface NativeListingControls {
 
 // nativeDeadListing gates the listing of a native pipeline's dead entries on the descriptor's own answer. The
 // listing needs a signed-in session but no operator role, so a viewer sees it; the session is enforced by the
-// service, not here. An absent answer, from a descriptor written before the operation was gated, keeps the
-// listing offered as it always was (docs/adr/0017).
-export function nativeDeadListing(capabilities: Capabilities | null): NativeListingControls {
+// service, not here. A service started without users has no session to offer, so the service does not mount
+// the listing and the screen says so instead (docs/adr/0017). An absent answer, from a descriptor written before
+// the operation was gated, keeps the listing offered as it always was.
+export function nativeDeadListing(capabilities: Capabilities | null, openService = false): NativeListingControls {
+  if (openService) {
+    return { offered: false, reason: noSessionListing }
+  }
   if (capabilities === null || capabilities.operations.native_job_list !== false) {
     return { offered: true, reason: '' }
   }

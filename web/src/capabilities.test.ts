@@ -369,6 +369,17 @@ describe('nativeDeadListing', () => {
     expect(nativeDeadListing(descriptor())).toEqual({ offered: true, reason: '' })
   })
 
+  it('withholds the listing on a service started without users, and says there is no sign-in to read it with', () => {
+    expect(nativeDeadListing(descriptor(), true)).toEqual({
+      offered: false,
+      reason: 'Read-only: this service was started without users, so it has no sign-in and cannot list dead letters.',
+    })
+  })
+
+  it('withholds the listing without users even before the descriptor has answered', () => {
+    expect(nativeDeadListing(null, true).offered).toBe(false)
+  })
+
   it('withholds the listing when the service runs no native pipeline, and names the reason it gives', () => {
     const caps = descriptor({
       operations: { ...descriptor().operations, native_job_list: false },
