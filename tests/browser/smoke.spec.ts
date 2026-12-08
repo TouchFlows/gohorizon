@@ -572,6 +572,20 @@ test.describe('the dashboard against the real binary', () => {
     expect(signIn.address).toBe('127.0.0.1')
   })
 
+  test('the dead-letters screen says the service runs no native pipeline and draws no listing', async ({ page }) => {
+    // This deployment runs no native pipeline, so the screen has nothing to list. It says so in
+    // place of the pipeline chips, the table and its actions (docs/adr/0017), and the browser is
+    // the place that sees the rendered screen rather than the component's markup.
+    await page.goto(`${base}/#/dead`)
+    await expect(page.getByRole('heading', { name: 'Dead letters', exact: true })).toBeVisible()
+    await expect(
+      page.getByText('This service runs no native job pipeline, so it holds no dead letters.'),
+    ).toBeVisible()
+    await expect(page.getByRole('table')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Requeue', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Purge', exact: true })).toHaveCount(0)
+  })
+
   test('an operator restarts a worker and the restart is recorded', async ({ page }) => {
     // The target is a worker on the idle pool rather than the one the smoke's jobs run
     // through, so the restart interrupts nothing.
