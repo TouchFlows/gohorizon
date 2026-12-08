@@ -186,7 +186,7 @@ come first:
    report (PR #44). The capability descriptor (ADR 0014) is the application's own answer, so it does not carry it.
 
 **Machine token contract (implemented, docs/adr/0018).** The security properties below are the required
-contract. Everything here is implemented except the delegated user assertion, which is approved (§11 item 9) and not yet built. This section
+contract. Everything here is implemented, including the delegated user assertion (docs/adr/0020). This section
 does not design a full identity system.
 
 - **Scope.** A token is bound to one Community instance. Community refuses a token presented to any other
@@ -204,7 +204,7 @@ does not design a full identity system.
   the target and the outcome, under the audit rules in ADR 0010.
 - **Responsibility.** An operator action that Enterprise initiates for a human user records both the token and
   that human. An action with no responsible human is refused, not recorded as anonymous.
-  **Approved by the product owner (§11 item 9); not yet built (industry pattern: OAuth 2.0 Token Exchange, RFC 8693, on-behalf-of):**
+  **Implemented, approved by the product owner (§11 item 9; docs/adr/0020). Industry pattern: OAuth 2.0 Token Exchange, RFC 8693, on-behalf-of:**
   Enterprise sends its machine token together with a short-lived assertion of the user's identity, signed by
   Enterprise's key and bound to one Community instance, valid for at most five minutes. Community verifies the
   signature against a key registered at token creation, and refuses an assertion for any other instance or past
@@ -558,7 +558,7 @@ Product owner. Decided items are kept for the record:
 8. Trademark policy: adoption, clearance and filing (C2). **Open.**
 9. Machine-token details: rotation overlap is decided (24 hours by default, §3.1). **Decided.** Operator actions
    may be delegated: the human user is asserted to Community by a signed, short-lived assertion, and that user's
-   own role limits the action (§3.1, docs/adr/0020). **Decided.** Implementation needs its own approval.
+   own role limits the action (§3.1, docs/adr/0020). **Decided and implemented.**
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location

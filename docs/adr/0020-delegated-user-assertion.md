@@ -1,9 +1,8 @@
 # ADR 0020 — Delegated user assertion for machine-token operator actions
 
-**Status:** accepted (decision only). The product owner decided that operator actions may be delegated
-(§11 item 9 of `docs/architecture/open-core-design.md`). The implementation is not built and needs its own
-approval. Until it is built, a machine token may read but an operator action made with it is refused
-(docs/adr/0018, decision 9).
+**Status:** accepted and implemented. The product owner decided that operator actions may be delegated
+(§11 item 9 of `docs/architecture/open-core-design.md`). Key rotation for assertion keys and user-list sync are
+not part of this implementation and remain open.
 **Relates to:** docs/adr/0010 (roles are configuration; audit), docs/adr/0011 (administrative routes),
 docs/adr/0018 (machine tokens).
 
@@ -62,12 +61,16 @@ Three things must be true before that changes:
 
 ## Consequences and open points
 
-- **Enterprise must hold a signing key and rotate it.** Rotation needs a way to register a second key for a
-  token and retire the first, without a restart. Not specified here; it needs its own decision.
-- **Users must exist in both systems.** An Enterprise user Community does not configure is refused. Keeping
-  the two lists in step is an operational duty, and the audit trail will show the refusals.
+- **Enterprise rotates its signing key without a restart.** `gohorizon token rekey -id <id> -assertion-key <pem>
+  -overlap <duration>` registers the new key. The old key keeps verifying for the overlap, as a rotated token
+  does, and a zero overlap retires it at once. Rotating the token itself copies the current key over.
+- **Users must exist in both systems.** An Enterprise user Community does not configure is refused. The duty is
+  to keep Enterprise's list of users who can act in step with `server.auth.users`, by hand, when a user joins,
+  leaves or changes role. The refusals are the drift signal: each one is audited as "the asserted user is not
+  configured", so a steady stream of them means the lists have drifted. No sync channel exists; Community never
+  tells a token holder which users it configures.
 - **The 60-second skew is a default.** The product owner may choose a different figure.
 - **Delegation is decided.** The product owner decided that operator actions may be delegated, with the role
   cap above (§11 item 9).
-- **Nothing here is built.** Acceptance of this ADR is a decision only; the implementation needs its own
-  approval.
+- **Built.** `gohorizon token create --assertion-key` registers the key, `token rekey` rotates it, and rotation of
+  the token carries it over. The implementation follows decisions 1 to 8.

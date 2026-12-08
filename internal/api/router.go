@@ -325,39 +325,107 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 				writeError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
+			// A machine token's own permission is checked first, exactly as a session's role is.
+			// An operator token may then act only for a person: it presents a verified assertion,
+			// which is consumed here, once, and the action is checked against the named user's role
+			// (docs/adr/0020). A viewer named in an assertion is refused even with an operator token.
 			if auth.Rank(identity.Role) < auth.Rank(minimum) {
-				auditor.Record(r, audit.Event{
-					Action:  action,
-					Outcome: audit.OutcomeRefused,
-					User:    identity.Name,
-					Role:    identity.Role,
-					Address: store.ClientAddress(r),
-					Detail:  minimum + " role required",
-				})
-				w.Header().Set("Cache-Control", "no-store")
-				writeError(w, http.StatusForbidden, minimum+" role required")
+				refuseRole(w, r, store, action, minimum, identity, auditor)
 				return
 			}
-			// A machine token acts for no person. Until the delegated user assertion is approved, the
-			// audit trail has no responsible human to record for it, so it may read but not act
-			// (docs/architecture/open-core-design.md §3.1, docs/adr/0018).
 			if identity.Machine && auth.Rank(minimum) > auth.Rank(auth.RoleViewer) {
-				const reason = "a machine token cannot take operator actions: no responsible human is asserted"
+				delegated, err := store.Operate(r)
+				if err != nil {
+					refuseMachineAction(w, r, store, action, identity, auditor, err)
+					return
+				}
+				identity = delegated
+				if auth.Rank(identity.Role) < auth.Rank(minimum) {
+					refuseRole(w, r, store, action, minimum, identity, auditor)
+					return
+				}
+			}
+			if identity.Via != "" {
 				auditor.Record(r, audit.Event{
 					Action:  action,
-					Outcome: audit.OutcomeRefused,
+					Outcome: audit.OutcomeAllowed,
 					User:    identity.Name,
 					Role:    identity.Role,
 					Address: store.ClientAddress(r),
-					Detail:  reason,
+					Detail:  "delegated by " + identity.Via,
 				})
-				w.Header().Set("Cache-Control", "no-store")
-				writeError(w, http.StatusForbidden, reason)
-				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// refuseRole answers a caller whose role is below the minimum, and records the refusal.
+func refuseRole(w http.ResponseWriter, r *http.Request, store *auth.Store, action, minimum string, identity auth.Identity, auditor *audit.Logger) {
+	auditor.Record(r, audit.Event{
+		Action:  action,
+		Outcome: audit.OutcomeRefused,
+		User:    identity.Name,
+		Role:    identity.Role,
+		Address: store.ClientAddress(r),
+		Detail:  withVia(minimum+" role required", identity),
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeError(w, http.StatusForbidden, minimum+" role required")
+}
+
+// refuseMachineAction answers an operator action a machine token could not make for a person, and
+// records why. The client learns only that a delegated request was refused, so a token holder cannot
+// tell which users exist, except when no assertion was presented at all: that keeps the wording a
+// token has always been refused with.
+func refuseMachineAction(w http.ResponseWriter, r *http.Request, store *auth.Store, action string, identity auth.Identity, auditor *audit.Logger, err error) {
+	var assertionErr *auth.AssertionError
+	switch {
+	case errors.Is(err, auth.ErrNoAssertion):
+		auditor.Record(r, audit.Event{
+			Action:  action,
+			Outcome: audit.OutcomeRefused,
+			User:    identity.Name,
+			Role:    identity.Role,
+			Address: store.ClientAddress(r),
+			Detail:  err.Error(),
+		})
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.As(err, &assertionErr):
+		auditor.Record(r, audit.Event{
+			Action:  action,
+			Outcome: audit.OutcomeRefused,
+			User:    identity.Name,
+			Role:    identity.Role,
+			Address: store.ClientAddress(r),
+			Detail:  assertionErr.Reason,
+		})
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusForbidden, "delegated request refused")
+	case errors.Is(err, auth.ErrTokenRefused):
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusUnauthorized, "authentication required")
+	default:
+		auditor.Record(r, audit.Event{
+			Action:  action,
+			Outcome: audit.OutcomeRefused,
+			User:    identity.Name,
+			Role:    identity.Role,
+			Address: store.ClientAddress(r),
+			Detail:  "could not check the delegated request: " + err.Error(),
+		})
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusInternalServerError, "could not check the delegated request")
+	}
+}
+
+// withVia adds the token a delegated request acts through to a refusal's audit detail.
+func withVia(detail string, identity auth.Identity) string {
+	if identity.Via == "" {
+		return detail
+	}
+	return detail + "; delegated by " + identity.Via
 }
 
 // requireCSRF demands the double-submit token: a header repeating the cookie's value. The
