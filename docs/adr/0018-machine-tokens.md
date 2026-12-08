@@ -46,7 +46,7 @@ read and operator permissions, revocation without a restart, a rotation overlap,
   has always required the administrator role for `POST /api/v1/capabilities/refresh` (docs/adr/0014). An operator
   token cannot refresh the descriptor. Changing that is a decision for the product owner.
 - **Operator actions by machine token are refused.** The contract says an action with no responsible human is
-  refused. A token acts for no person until the delegated user assertion (§3.1, proposed) is approved, so a token
+  refused. A token acts for no person until the delegated user assertion (§3.1, docs/adr/0020, accepted but not yet built) is in place, so a token
   may read but an operator action made with it is refused with the reason, and the refusal is audited. Removing
   this gate is part of the assertion's implementation.
 - **CLI changes are not audited.** `gohorizon token` runs on the host and writes no audit line. Only requests
