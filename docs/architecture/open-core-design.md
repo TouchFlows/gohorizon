@@ -186,7 +186,7 @@ come first:
    report (PR #44). The capability descriptor (ADR 0014) is the application's own answer, so it does not carry it.
 
 **Machine token contract (implemented, docs/adr/0018).** The security properties below are the required
-contract. Everything here is implemented except the delegated user assertion marked as proposed below. This section
+contract. Everything here is implemented except the delegated user assertion, which is approved (§11 item 9) and not yet built. This section
 does not design a full identity system.
 
 - **Scope.** A token is bound to one Community instance. Community refuses a token presented to any other
@@ -204,7 +204,7 @@ does not design a full identity system.
   the target and the outcome, under the audit rules in ADR 0010.
 - **Responsibility.** An operator action that Enterprise initiates for a human user records both the token and
   that human. An action with no responsible human is refused, not recorded as anonymous.
-  **Proposed, pending approval (industry pattern: OAuth 2.0 Token Exchange, RFC 8693, on-behalf-of):**
+  **Approved by the product owner (§11 item 9); not yet built (industry pattern: OAuth 2.0 Token Exchange, RFC 8693, on-behalf-of):**
   Enterprise sends its machine token together with a short-lived assertion of the user's identity, signed by
   Enterprise's key and bound to one Community instance, valid for at most five minutes. Community verifies the
   signature against a key registered at token creation, and refuses an assertion for any other instance or past
@@ -556,9 +556,9 @@ Product owner. Decided items are kept for the record:
    each handler makes its own effects idempotent (§10.6). **Decided.**
 7. Job results: not in the initial contract (§10.8). **Decided.**
 8. Trademark policy: adoption, clearance and filing (C2). **Open.**
-9. Machine-token details: rotation overlap is decided (24 hours by default, §3.1). **Decided.** Still open:
-   how the human user's identity is asserted to Community on Enterprise-initiated actions, and whether that
-   user's own role limits the action (§3.1). **Open.** Proposal in §3.1 for approval.
+9. Machine-token details: rotation overlap is decided (24 hours by default, §3.1). **Decided.** Operator actions
+   may be delegated: the human user is asserted to Community by a signed, short-lived assertion, and that user's
+   own role limits the action (§3.1, docs/adr/0020). **Decided.** Implementation needs its own approval.
 10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
     public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
 11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location
@@ -566,7 +566,7 @@ Product owner. Decided items are kept for the record:
     location, enforcement and versioning). **Open:** the validator dependency for the Go runner and for PHP, and the
     runner behaviour change (retry becomes discard), which each need their own approval before D3 and D4.
 
-Still open for the product owner: items 5, 8, 9, 10 and 11 above, and the trigger for reconsidering Option B
+Still open for the product owner: items 5, 8, 10 and 11 above, and the trigger for reconsidering Option B
 (item 1).
 
 Legal (counsel):

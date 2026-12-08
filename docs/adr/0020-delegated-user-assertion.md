@@ -1,8 +1,9 @@
 # ADR 0020 — Delegated user assertion for machine-token operator actions
 
-**Status:** proposed. Implements §11 item 9 of `docs/architecture/open-core-design.md`, the part of §3.1
-the product owner has not yet approved. Until this is accepted, a machine token may read but an operator
-action made with it is refused (docs/adr/0018, decision 9).
+**Status:** accepted (decision only). The product owner decided that operator actions may be delegated
+(§11 item 9 of `docs/architecture/open-core-design.md`). The implementation is not built and needs its own
+approval. Until it is built, a machine token may read but an operator action made with it is refused
+(docs/adr/0018, decision 9).
 **Relates to:** docs/adr/0010 (roles are configuration; audit), docs/adr/0011 (administrative routes),
 docs/adr/0018 (machine tokens).
 
@@ -20,7 +21,7 @@ Three things must be true before that changes:
   instance is viewer must not gain operator rights by being named in a request.
 - Every delegated request must be attributable afterwards, to the token and to the user, in the audit line.
 
-## Decision (proposed)
+## Decision
 
 1. **A signed assertion, sent with the token.** Enterprise sends its machine token as the bearer credential
    and, in a second header, `X-GoHorizon-On-Behalf-Of`, a short-lived assertion that names the user. The
@@ -66,8 +67,7 @@ Three things must be true before that changes:
 - **Users must exist in both systems.** An Enterprise user Community does not configure is refused. Keeping
   the two lists in step is an operational duty, and the audit trail will show the refusals.
 - **The 60-second skew is a default.** The product owner may choose a different figure.
-- **Whether an operator action may be delegated at all** is the product decision §11 item 9 asks for. This
-  ADR proposes yes, with the role cap above. If the answer is no, token operator actions stay refused and this
-  ADR is withdrawn.
+- **Delegation is decided.** The product owner decided that operator actions may be delegated, with the role
+  cap above (§11 item 9).
 - **Nothing here is built.** Acceptance of this ADR is a decision only; the implementation needs its own
   approval.
