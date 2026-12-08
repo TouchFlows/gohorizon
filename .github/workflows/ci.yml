@@ -68,7 +68,8 @@ jobs:
             echo '  act push -W .github/workflows/ci.yml --container-options "--init --network bridge"'
             exit 1
           fi
-          redis-server --port 6379 --save '' --appendonly no --daemonize yes
+          # The native jobs runtime refuses to start without AOF (docs/adr/0015), and the harness starts it.
+          redis-server --port 6379 --save '' --appendonly yes --daemonize yes
           for attempt in $(seq 1 20); do
             if redis-cli -p 6379 ping >/dev/null 2>&1; then break; fi
             sleep 0.5
@@ -117,6 +118,11 @@ jobs:
             CREATE DATABASE IF NOT EXISTS gohorizon_test;
             CREATE USER IF NOT EXISTS 'gohorizon'@'%' IDENTIFIED BY 'gohorizon';
             GRANT ALL PRIVILEGES ON gohorizon_test.* TO 'gohorizon'@'%';
+            CREATE DATABASE IF NOT EXISTS gohorizon_harness;
+            CREATE USER IF NOT EXISTS 'gohorizon_harness_owner'@'%' IDENTIFIED BY 'gohorizon_harness_owner';
+            CREATE USER IF NOT EXISTS 'gohorizon_harness_app'@'%' IDENTIFIED BY 'gohorizon_harness_app';
+            GRANT ALL PRIVILEGES ON gohorizon_harness.* TO 'gohorizon_harness_owner'@'%';
+            GRANT SELECT, INSERT, UPDATE, DELETE ON gohorizon_harness.* TO 'gohorizon_harness_app'@'%';
             FLUSH PRIVILEGES;"
           mysql --protocol=TCP --host=127.0.0.1 --port=3306 --user=gohorizon --password=gohorizon --database=gohorizon_test -e 'SELECT 1' >/dev/null
 
@@ -253,6 +259,22 @@ jobs:
         run: |
           composer validate --strict --no-check-all --no-check-publish
           composer install --no-interaction --no-progress
+
+      # The native-pipeline harness starts the real binary against this job's Redis and MariaDB,
+      # publishes envelopes with the Go producer and reads the dead-letter listing back over HTTP.
+      # Its database is scratch, and each account has rights on that database only. A skip would
+      # prove nothing about the dead-letter path, so it fails the job.
+      - name: Native pipeline harness
+        env:
+          GOHORIZON_HARNESS_OWNER_DSN: "gohorizon_harness_owner:gohorizon_harness_owner@tcp(127.0.0.1:3306)/gohorizon_harness?parseTime=true"
+          GOHORIZON_HARNESS_APP_DSN: "gohorizon_harness_app:gohorizon_harness_app@tcp(127.0.0.1:3306)/gohorizon_harness?parseTime=true"
+        run: |
+          set -o pipefail
+          go test -tags harness -count=1 -v ./tests/harness 2>&1 | tee harness.log
+          if grep -q -- '--- SKIP' harness.log; then
+            echo "::error::the native pipeline harness skipped: its DSNs or the fixture were unavailable"
+            exit 1
+          fi
 
       # The suite skips when the fixture, PHP or Redis is missing, which would make a
       # green run prove nothing. Fail instead.
