@@ -168,6 +168,12 @@ counts them, so the comparison in §7 is like for like.
    checked. Before P5, recount the same URL, check whether the title updated, and repeat with a second URL on a
    throwaway project. An earlier attempt on Sachin's project returned HTTP 403, status 13 for every post, so it
    created nothing.
+
+   **Repeat, same day.** The same URL was posted once more with a new title (`repeat check: title four`), with the
+   same provider and body. The count stayed at 1, read 60 seconds later, and the stored title became the new one. So
+   a later upsert updates the existing document rather than adding one. The repeat is on the same URL and project, so
+   the second-URL check on a throwaway project is still required before P5. The production rows named in the
+   discussion (`connect_discordbots` on ns3038) were not reachable from here and were not used.
 3. **Access tokens. Decided:** read-only access to the bots table. The Go connector reads each project's `baseUrl`
    and `accessToken` from it. Ops provisions the read-only account, and the credential is not committed.
 4. **Project refusals. Decided:** yes. GoHorizon reports a refusal to Nest through the HTTP API, because deactivation
