@@ -26,7 +26,7 @@ version and a new module path.
 **Deprecation.** A deprecated field or identifier is marked in this document and in the changelog at least six months
 before it is removed. A removal is never made in a patch release.
 
-**Support.** After protocol v2 ships, v1 is supported for at least twelve months and for at least one minor release.
+**Support.** After protocol v2 ships, v1 is supported for twelve months.
 
 ## 1. What a producer publishes
 

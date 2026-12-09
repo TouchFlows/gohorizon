@@ -39,7 +39,7 @@ each is versioned by a different mechanism:
 5. **Capability descriptor.** Its `schema` number changes only for a breaking change. A consumer that reads a schema
    number it does not know reports that and withholds what it cannot read, as ADR 0014 already requires.
 6. **Support window (§11 item 5, accepted).** A previous major version stays supported for 12 months after its
-   successor is released, and for at least one minor release. A deprecation is announced 6 months before the
+   successor is released. A deprecation is announced 6 months before the
    version stops being supported. The product owner may change these figures; this ADR records them as the default.
 7. **Deprecation signal.** A deprecated route answers with a `Deprecation` header and a `Sunset` header (RFC 9745,
    RFC 8594) carrying the date it stops, and the changelog names it. The signal is added in the same change that

@@ -351,7 +351,7 @@ Until then Option A stands. Revisit through a written proposal, not by changing 
 | Dual-licence elections (Nette, go-yaml) | Decided by the product owner: BSD-3-Clause and MIT | Audit §3, §5 |
 | Counsel review | Not done for the notices, the C1 draft or the C2 draft | Audit §8 |
 
-## 10. Language-neutral job contract (proposed; extended in revisions 2 and 3)
+## 10. Language-neutral job contract (extended in revisions 2 and 3; status refreshed)
 
 This section describes what the code does today, what is undefined, and what needs a decision. It changes
 no code, wire format or persisted data. Protocol v1 stays as it is.
@@ -364,7 +364,7 @@ no code, wire format or persisted data. Protocol v1 stays as it is.
 | Producer, PHP/Laravel | Implemented | `packages/laravel/src/Jobs/JobPublisher.php`; `tests/integration/jobs_test.go` |
 | Consumer and handler, Go | Implemented; one native handler (MySQL sink) | `internal/jobs/runner.go`, `internal/jobs/provider/mysql.go` |
 | Producer, Node.js or Go | Not implemented. No SDK (§7 phase 6) | — |
-| Wire-contract document | Not written. The Go type and the PHP publisher are the only specification | — |
+| Wire-contract document | Written: `docs/architecture/job-wire-contract.md`, supported under ADR 0019. The Go type remains the reference for the envelope | `job-wire-contract.md` |
 
 Envelope fields: `protocol_version`, `job_id`, `application`, `pipeline`, `handler`, `idempotency_key`,
 `payload` (raw JSON, at most 1 MiB), `limits` (`timeout_seconds`, `max_attempts`), optional `trace_id`. A
@@ -379,7 +379,7 @@ reader refuses any `protocol_version` other than 1.
 - **Retry is bounded.** After a handler failure the runner checks the delivery count. Once it reaches
   `limits.max_attempts` (0 means no limit), the entry is dead-lettered (ADR 0016).
 - **Permanent rejection is acknowledged, counted and not retried.** The runner discards an entry that no
-  redelivery can fix (ADR 0015): a payload that does not decode or validate, an envelope for another pipeline,
+  redelivery can fix (ADR 0015): a payload that does not decode or fails its handler's schema (§10.10), an envelope for another pipeline,
   an unregistered handler, or a protocol version this reader does not read. It is acknowledged, so it leaves
   the stream. Nothing is dead-lettered and nothing retries it.
 - **Operators see discards** in four places, all existing: `jobs[].discarded` in `GET /api/v1/health`
@@ -412,7 +412,7 @@ a later release.
 
 ### 10.4 The explicit trusted-network assumption
 
-If option C is chosen for the first release, the assumption is written down and enforced where it can be:
+Option C is the decided first-release model, so the assumption is written down and enforced where it can be:
 
 - Redis is reachable only from the hosts that run producers and the Community service.
 - Every producer is trusted to publish only its own application's envelopes.
@@ -434,7 +434,7 @@ its own it is not a compatibility story. The points below are kept separate.
   change to the stream layout needs a new `protocol_version`. It ships as a Go release first, as `JobPublisher`
   already states.
 - **Compatibility guarantee for previous versions (decided, industry standard).** A previous protocol version
-  stays readable for at least 12 months after the new one ships, and for at least one minor release.
+  stays readable for 12 months after the new one ships. The product owner decided this window (§11 item 5).
 - **Deprecation notice period (decided, industry standard).** A field or version is marked deprecated in the
   documentation and release notes at least 6 months before removal. Removal is never in a patch release.
 - **Mixed-version operation during rolling upgrades (decided).** A v2 reader accepts v1 entries for the whole
@@ -487,12 +487,12 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 
 | Step | Work | Changes wire or data? | Needs |
 |---|---|---|---|
-| A | Write `docs/architecture/job-wire-contract.md`: v1 as implemented, the semantics in §10.2 and §10.6–10.7, the gaps marked | No | Review |
-| B | Decide producer authentication (§10.3) and the compatibility policy (§10.5) | No (decision only) | Product owner |
-| C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Approval of location |
-| D | Node.js producer | New SDK | A concrete consumer. Not started |
+| A | Write `docs/architecture/job-wire-contract.md`: v1 as implemented, the semantics in §10.2 and §10.6–10.7, the gaps marked | No | Done: on main (ADR 0019) |
+| B | Decide producer authentication (§10.3) and the compatibility policy (§10.5) | No (decision only) | Done: §11 items 4 and 5 |
+| C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Not started. The location needs approval |
+| D | Node.js producer | New SDK | Not started. Needs a concrete consumer |
 
-### 10.10 Handler payload schemas (proposed; decision recommended, implementation not approved)
+### 10.10 Handler payload schemas (decided; D1 to D5 merged)
 
 **Problem.** The envelope is standardised, but its `payload` is not. The runner treats it as opaque (`pkg/jobs/envelope.go`).
 The MySQL sink requires `source`, `record_id` and `data`, and checks them when it runs (§7). The PHP publisher checks the
@@ -505,8 +505,8 @@ other language has no shared rule to follow, and a payload the handler cannot de
 - **One schema per handler.** Each handler's payload is described by a JSON Schema, draft 2020-12, one file per handler and
   version. The schema is the shared contract. A producer in any language validates against it, and the handler's own decoder
   is tested against the same fixtures.
-- **Location (proposed).** `pkg/jobs/schemas/<handler>/v1.json`, inside the existing `pkg/jobs` package, so no new top-level
-  folder is created. Confirmation needed.
+- **Location (decided).** `pkg/jobs/schemas/<handler>/v1.json`, inside the existing `pkg/jobs` package, so no new top-level
+  folder is created. Built as `pkg/jobs/schemas/provider.fetch-and-store/v1.json`, with fixtures beside it.
 - **Producer validation.** A producer validates before it publishes, so a mistake fails at the call site, not in the stream.
 - **Runner validation.** The runner validates the payload against the handler's schema before it calls the handler. A payload
   that fails is a **permanent rejection**, with the same treatment as a bad envelope (§4 of the wire contract): it is
@@ -532,11 +532,11 @@ beyond its shape.
 
 | Step | Work | Changes behaviour? | Needs |
 |---|---|---|---|
-| D1 | Approve this decision: format, location, enforcement, versioning. **Approved by the product owner.** | No | Product owner |
-| D2 | Write the schema and fixtures for `provider.fetch-and-store`, version 1 | No | D1 |
-| D3 | The PHP publisher validates against the schema, replacing its hand-written checks | Publisher only | D2; a PHP validator dependency |
-| D4 | The runner validates and discards a bad payload as a permanent rejection | Yes: retry becomes discard | D2; a Go validator dependency; measurement |
-| D5 | Conformance tests shared by the producer and runner suites | Tests only | D2 |
+| D1 | Approve this decision: format, location, enforcement, versioning. **Approved by the product owner.** | No | Done |
+| D2 | Write the schema and fixtures for `provider.fetch-and-store`, version 1 | No | Merged (§11 item 11) |
+| D3 | The PHP publisher validates against the schema, replacing its hand-written checks | Publisher only | Merged (§11 item 11) |
+| D4 | The runner validates and discards a bad payload as a permanent rejection | Yes: retry becomes discard | Merged (§11 item 11) |
+| D5 | Conformance tests shared by the producer and runner suites | Tests only | Merged (§11 item 11) |
 
 ## 11. Unresolved decisions
 
@@ -549,7 +549,7 @@ Product owner. Decided items are kept for the record:
    supported contract is item 10. **Decided (the decision only).**
 4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
 5. Compatibility: additive optional fields without a version change; breaking changes need a new version
-   (§10.5). **Decided.** Support for previous versions: 12 months, and at least one minor release. Deprecation
+   (§10.5). **Decided.** Support for previous versions: 12 months. Deprecation
    notice: 6 months. Mixed-version rule: consumers first, then producers (§10.5). Confirmed by the product owner
    in docs/adr/0019, accepted.
 6. Idempotency: no submission-level deduplication. Producers reuse `job_id` and `idempotency_key` on retry;
