@@ -171,8 +171,7 @@ These steps run on the host that runs the service, as root unless a step says ot
    ```
 
    The unit runs `/opt/gohorizon/gohorizon run -config /etc/gohorizon/gohorizon.yaml`, so the binary and the
-   configuration must be there. Enable the service once the configuration validates:
-   `systemctl enable --now gohorizon`.
+   configuration must be there. Step 4 sets the configuration, so the service is enabled after it.
 
 4. Point the configuration at the application. Under `applications:`, set `path` to the Laravel application,
    `php` to a PHP binary the service user can run, and `environment` to the environment the application
@@ -187,6 +186,8 @@ These steps run on the host that runs the service, as root unless a step says ot
    `production` in the example even on a workstation. The health endpoint reports the environment: check
    `environment` there after the service starts. The service user must be able to read the application and
    write `storage/logs/laravel.log`, or the Laravel adapter stays unavailable and GoHorizon runs read-only.
+
+   Once validation passes, enable the service: `systemctl enable --now gohorizon`.
 
 ## Layout
 
