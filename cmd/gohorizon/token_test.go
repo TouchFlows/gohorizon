@@ -191,3 +191,39 @@ func TestTheTokenRekeyReplacesTheAssertionKey(t *testing.T) {
 		t.Fatal("rekey with a missing key file exited 0")
 	}
 }
+
+// TestTheTokenCommandsAuditEachChange: a create and a revoke each write an audit line to the service log's
+// format, a refused revoke is recorded as refused, and the secret never appears in the log.
+func TestTheTokenCommandsAuditEachChange(t *testing.T) {
+	config := tokenConfig(t)
+	var out, errOut bytes.Buffer
+
+	if code := runToken([]string{"create", "-config", config, "-name", "ci", "-permission", "operator"}, &out, &errOut); code != 0 {
+		t.Fatalf("create exited %d: %s", code, errOut.String())
+	}
+	secret := secretFrom(t, out.String())
+	id := idFrom(t, out.String())
+	if !strings.Contains(errOut.String(), `"msg":"audit"`) || !strings.Contains(errOut.String(), `"action":"token-create"`) ||
+		!strings.Contains(errOut.String(), `"outcome":"allowed"`) {
+		t.Fatalf("create wrote no allowed token-create audit line:\n%s", errOut.String())
+	}
+
+	errOut.Reset()
+	if code := runToken([]string{"revoke", "-config", config, "-id", "no-such-token"}, &out, &errOut); code == 0 {
+		t.Fatal("revoking an unknown token exited 0")
+	}
+	if !strings.Contains(errOut.String(), `"action":"token-revoke"`) || !strings.Contains(errOut.String(), `"outcome":"refused"`) {
+		t.Fatalf("a refused revoke wrote no refused audit line:\n%s", errOut.String())
+	}
+
+	errOut.Reset()
+	if code := runToken([]string{"revoke", "-config", config, "-id", id}, &out, &errOut); code != 0 {
+		t.Fatalf("revoke exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), `"action":"token-revoke"`) || !strings.Contains(errOut.String(), `"outcome":"allowed"`) {
+		t.Fatalf("revoke wrote no allowed audit line:\n%s", errOut.String())
+	}
+	if strings.Contains(errOut.String(), secret) {
+		t.Fatal("the audit output contains a token secret")
+	}
+}

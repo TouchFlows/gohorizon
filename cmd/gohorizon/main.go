@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/api"
+	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/config"
 	"github.com/gohorizon/gohorizon/internal/jobs/provider"
@@ -291,6 +292,7 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	actor := operatorName()
+	auditor := audit.New(slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	switch action {
 	case "create":
 		var key ed25519.PublicKey
@@ -303,17 +305,23 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 		}
 		record, secret, err := tokens.CreateWithKey(ctx, *name, *permission, actor, key)
 		if err != nil {
+			auditTokenChange(auditor, audit.ActionTokenCreate, actor, audit.OutcomeRefused, err.Error())
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		auditTokenChange(auditor, audit.ActionTokenCreate, actor, audit.OutcomeAllowed,
+			fmt.Sprintf("token %s (%s), permission %s, delegation %s", record.Name, record.ID, record.Permission, delegationOf(record)))
 		printSecret(stdout, record, secret)
 		return 0
 	case "rotate":
 		record, secret, err := tokens.Rotate(ctx, *id, *overlap, actor)
 		if err != nil {
+			auditTokenChange(auditor, audit.ActionTokenRotate, actor, audit.OutcomeRefused, err.Error())
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		auditTokenChange(auditor, audit.ActionTokenRotate, actor, audit.OutcomeAllowed,
+			fmt.Sprintf("token %s replaced by %s (%s), overlap %s", record.RotatedFrom, record.Name, record.ID, *overlap))
 		printSecret(stdout, record, secret)
 		if *overlap == 0 {
 			fmt.Fprintf(stdout, "the previous token %s is revoked now\n", record.RotatedFrom)
@@ -329,9 +337,12 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 		}
 		record, err := tokens.Rekey(ctx, *id, key, *overlap)
 		if err != nil {
+			auditTokenChange(auditor, audit.ActionTokenRekey, actor, audit.OutcomeRefused, err.Error())
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		auditTokenChange(auditor, audit.ActionTokenRekey, actor, audit.OutcomeAllowed,
+			fmt.Sprintf("token %s (%s), overlap %s", record.Name, record.ID, *overlap))
 		fmt.Fprintf(stdout, "rekeyed %s (%s)\n", record.ID, record.Name)
 		if *overlap == 0 {
 			fmt.Fprintln(stdout, "the previous assertion key is retired now")
@@ -341,9 +352,11 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "revoke":
 		if err := tokens.Revoke(ctx, *id); err != nil {
+			auditTokenChange(auditor, audit.ActionTokenRevoke, actor, audit.OutcomeRefused, err.Error())
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		auditTokenChange(auditor, audit.ActionTokenRevoke, actor, audit.OutcomeAllowed, "token "+*id)
 		fmt.Fprintf(stdout, "revoked %s\n", *id)
 		return 0
 	case "list":
@@ -378,6 +391,12 @@ func readAssertionKey(path string) (ed25519.PublicKey, error) {
 		return nil, err
 	}
 	return auth.ParseAssertionKey(pemBytes)
+}
+
+// auditTokenChange writes one host-side token change to the service log's format. The actor is the
+// account that ran the command; no request was made, so the address is "local". The secret is never passed in.
+func auditTokenChange(auditor *audit.Logger, action, actor, outcome, detail string) {
+	auditor.Record(nil, audit.Event{Action: action, Outcome: outcome, User: actor, Address: "local", Detail: detail})
 }
 
 // delegationOf says whether a token can make delegated requests, so an operator can tell a token that

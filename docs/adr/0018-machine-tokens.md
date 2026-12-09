@@ -48,8 +48,10 @@ read and operator permissions, revocation without a restart, a rotation overlap,
 - **Operator actions by machine token need a responsible human.** The contract says an action with no responsible
   human is refused. A token may read; an operator action made with it is refused unless it presents a verified
   delegated user assertion (§3.1, docs/adr/0020), and each refusal is audited with its reason.
-- **CLI changes are not audited.** `gohorizon token` runs on the host and writes no audit line. Only requests
-  authenticated by a token are recorded.
+- **CLI changes are audited to stderr, not to the service's journal.** `gohorizon token create|rotate|rekey|revoke`
+  writes one audit line per change (`token-create`, `token-rotate`, `token-rekey`, `token-revoke`), in the service
+  log's format, to the command's stderr. That is the operator's terminal, so the line reaches the service journal only
+  if the command is run with its stderr sent there. A shared audit sink is not built.
 - **No failed-attempt limit on tokens.** A 256-bit secret is not guessable, so the sign-in limiter is not applied
   to bearer attempts. A deployment that exposes the port should still keep it behind its proxy.
 - **The token database is owner-only** (mode 0600), because it holds secret hashes.
