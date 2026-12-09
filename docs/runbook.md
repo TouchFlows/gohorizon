@@ -48,7 +48,10 @@ not; the report's `total` equal to the sample for the same pipeline, the backlog
 help lines that name their window, because a line still saying `since start` for `handled` is the
 old binary showing through, as is a count with no `window`. A report with no `jobs` at all is a
 deployment with no pipelines configured rather than a failed check, which is why the comparison
-needs one. After a restart, `handled`, `discarded` and `dead_lettered` keep their totals while `failed`
+needs one — apart from the first seconds after a start: until the first jobs read completes, `jobs[]`
+is empty and the four counter families carry their help lines but no samples, so a scrape taken then
+looks like an unconfigured deployment. That window is normal and closes by itself within about ten
+seconds, so wait for the next report and the next scrape, then compare. After a restart, `handled`, `discarded` and `dead_lettered` keep their totals while `failed`
 returns to zero: a count that vanishes with the restart was kept in memory, and one that resets with it is
 the window to report as wrong. The backlog is read again on every report, so it follows the stream and not the
 restart: it can fall after an operator trims the stream, and that is not a reset.
