@@ -1,0 +1,15 @@
+# Rotates the shared audit file the service and the token commands append to (docs/adr/0018).
+# Install with: install -m 0644 deployments/logrotate/gohorizon /etc/logrotate.d/gohorizon
+# The path matches storage.path in examples/gohorizon.yaml; change it if your storage.path differs.
+#
+# copytruncate, not create: the service keeps the file open and appends to it, so the file is
+# copied and emptied in place rather than moved. Appends after the truncate land at the new end.
+/var/lib/gohorizon/audit.log {
+    weekly
+    rotate 52
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
