@@ -184,8 +184,10 @@ Not covered by this suite:
   `internal/redis`, which runs against live Redis.
 - **A running service process.** The suite drives the runner, not the `gohorizon` binary. The binary's end-to-end path
   is covered by the existing integration tests.
-- **The PHP publisher as a client of this suite.** The PHP-to-Go path is covered by `TestAPhPPublishRunsOnTheGoRunner`.
-  Running the publisher through these cases is a later step.
+- **The PHP publisher's remaining behaviour.** `tests/integration/conformance_php_test.go` publishes through the
+  fixture's `JobPublisher` and checks the producer side: a valid envelope is executed, a 200-byte key is accepted, a
+  201-byte key is refused before it reaches the stream, and the attempt count the publisher names is honoured. Its
+  other bounds (`job_id`, payload, unknown fields, foreign routing) are covered by the Go suite, which writes them raw.
 
 ## 11. Compatibility
 

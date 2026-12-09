@@ -489,7 +489,7 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 |---|---|---|---|
 | A | Write `docs/architecture/job-wire-contract.md`: v1 as implemented, the semantics in §10.2 and §10.6–10.7, the gaps marked | No | Done: on main (ADR 0019) |
 | B | Decide producer authentication (§10.3) and the compatibility policy (§10.5) | No (decision only) | Done: §11 items 4 and 5 |
-| C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Done for the Go runner: `tests/integration/conformance_test.go`. The PHP publisher as a client is a later step; the lost-reply case is in `internal/redis` |
+| C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Done: `tests/integration/conformance_test.go` (Go runner, raw envelopes) and `tests/integration/conformance_php_test.go` (PHP publisher as the first client: valid, key bound, attempts). The lost-reply case is in `internal/redis` |
 | D | Node.js producer | New SDK | Not started. Needs a concrete consumer |
 
 ### 10.10 Handler payload schemas (decided; D1 to D5 merged)
