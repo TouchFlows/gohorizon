@@ -148,7 +148,7 @@ needs no Redis credentials, and no design in this document requires them.
 
 | Seam | Type | Use under Option A |
 |---|---|---|
-| `pkg/jobs` envelope and `Handler` | Public in the repository; publication as a versioned contract pending (§3.2) | Producers and any handler outside this repository |
+| `pkg/jobs` envelope and `Handler` | Supported contract, published under docs/adr/0019 (§3.2) | Producers and any handler outside this repository |
 | `jobs.Handler` / `jobs.HandlerFunc`, `supervisor.WithHandlers` | Public types; the option is internal | Not used. Relevant only to Option B |
 | `/api/v1` HTTP API | Served by Community; not declared a public contract | The management service's read and operator surface (§3.1) |
 | `config.Config` sections | YAML schema | Not used |
@@ -222,11 +222,11 @@ does not design a full identity system.
 Two things are separate:
 
 - **Decision.** The product owner has decided that `pkg/jobs` is the public contract. That is recorded.
-- **Publication.** A documented, versioned and supported contract. Not done. It needs a versioning policy,
-  which is not yet written, and the compatibility rules in §10.5.
+- **Publication.** A documented, versioned and supported contract. Done under docs/adr/0019, which is accepted:
+  `pkg/jobs` is declared supported in docs/architecture/job-wire-contract.md, and the HTTP API in docs/api.md.
+  Publishing a version as a tag or release is still a maintainer decision (docs/adr/0019, decision 8).
 
-Until publication, `pkg/jobs` is public in the repository only. It makes no stability promise. This revision
-does not change protocol v1 (§10).
+This revision does not change protocol v1 (§10).
 
 ### 3.3 Not proposed
 
@@ -319,7 +319,7 @@ No licence check is added to the core. The execution path never reads a licence 
 | 0 | Deliverables A and B (this revision) | No | Review |
 | 1 | Licence model; `Limits.MaxAttempts` enforcement | Enforcement changed job semantics | Done: ADR 0016; Apache-2.0 in effect |
 | 2 | Dependency guard in CI (§5) | CI only | Approval of a workflow change; a commercial module must exist first |
-| 3 | `pkg/jobs` public | Public API | Done: ADR 0016. Versioning policy still to write |
+| 3 | `pkg/jobs` public | Public API | Done: ADR 0016. Versioning policy ADR 0019 accepted; published |
 | 4 | Declare the HTTP API v1 read and operator endpoints public (§3.1) | Public contract | Stability policy; machine-auth decision |
 | 5 | Language-neutral contract document and conformance tests (§10) | Documentation and tests only | Review of §10 |
 | 6 | Node.js producer | New SDK | A concrete Node.js consumer. Not started |
@@ -550,8 +550,8 @@ Product owner. Decided items are kept for the record:
 4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
 5. Compatibility: additive optional fields without a version change; breaking changes need a new version
    (§10.5). **Decided.** Support for previous versions: 12 months, and at least one minor release. Deprecation
-   notice: 6 months. Mixed-version rule: consumers first, then producers (§10.5). Industry-standard defaults;
-   the product owner may change them.
+   notice: 6 months. Mixed-version rule: consumers first, then producers (§10.5). Confirmed by the product owner
+   in docs/adr/0019, accepted.
 6. Idempotency: no submission-level deduplication. Producers reuse `job_id` and `idempotency_key` on retry;
    each handler makes its own effects idempotent (§10.6). **Decided.**
 7. Job results: not in the initial contract (§10.8). **Decided.**
@@ -559,15 +559,15 @@ Product owner. Decided items are kept for the record:
 9. Machine-token details: rotation overlap is decided (24 hours by default, §3.1). **Decided.** Operator actions
    may be delegated: the human user is asserted to Community by a signed, short-lived assertion, and that user's
    own role limits the action (§3.1, docs/adr/0020). **Decided and implemented.**
-10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. The decisions to make them
-    public are recorded; publication needs a versioning policy first (§3.1, §3.2). **Open.**
+10. Publication of `pkg/jobs` and the HTTP API as versioned, supported contracts. **Decided and published:** the
+    versioning policy is accepted (docs/adr/0019), and both contracts are declared supported (docs/api.md and
+    docs/architecture/job-wire-contract.md). Publishing a version as a tag or release is a separate maintainer decision.
 11. Handler payload schemas: JSON Schema per handler, validated by producers and by the runner, with the location
-    `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10). **Decided: step D1 approved** (format,
-    location, enforcement and versioning). **Open:** the validator dependency for the Go runner and for PHP, and the
-    runner behaviour change (retry becomes discard), which each need their own approval before D3 and D4.
+    `pkg/jobs/schemas/` and a permanent discard for a bad payload (§10.10). **Decided and built:** steps D1 to D5
+    are merged. The Go runner validates with `github.com/santhosh-tekuri/jsonschema/v6`, the PHP publisher with
+    `opis/json-schema` 2.6.3, and a bad payload is discarded rather than retried.
 
-Still open for the product owner: items 5, 8, 10 and 11 above, and the trigger for reconsidering Option B
-(item 1).
+Still open for the product owner: item 8 above, and the trigger for reconsidering Option B (item 1).
 
 Legal (counsel):
 

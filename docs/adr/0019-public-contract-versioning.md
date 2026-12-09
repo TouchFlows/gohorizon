@@ -1,8 +1,9 @@
 # ADR 0019 — Versioning and support policy for the public contracts
 
-**Status:** proposed. The product owner has decided that the HTTP API's read and operator endpoints and
-`pkg/jobs` become public contracts (design §3.1 item 1, §3.2). This ADR is the policy that must exist before
-publication (design §11 item 10). Its numbers are the defaults in design §11 item 5 and are not yet confirmed.
+**Status:** accepted by the product owner, as written. The product owner has decided that the HTTP API's read and
+operator endpoints and `pkg/jobs` become public contracts (design §3.1 item 1, §3.2). This ADR is the policy that
+must exist before publication (design §11 item 10). Its numbers are the defaults in design §11 item 5, now confirmed.
+Publication itself, declaring those contracts supported, is a separate step and is not done by accepting this ADR.
 **Relates to:** docs/adr/0014 (capability descriptor schema), docs/adr/0016 (public contract of the attempt limit),
 design §10.5 (envelope compatibility), §10.10 (payload schemas).
 
@@ -37,7 +38,7 @@ each is versioned by a different mechanism:
    §10.10: a new handler version is a new file, not an edit.
 5. **Capability descriptor.** Its `schema` number changes only for a breaking change. A consumer that reads a schema
    number it does not know reports that and withholds what it cannot read, as ADR 0014 already requires.
-6. **Support window (proposed, §11 item 5).** A previous major version stays supported for 12 months after its
+6. **Support window (§11 item 5, accepted).** A previous major version stays supported for 12 months after its
    successor is released, and for at least one minor release. A deprecation is announced 6 months before the
    version stops being supported. The product owner may change these figures; this ADR records them as the default.
 7. **Deprecation signal.** A deprecated route answers with a `Deprecation` header and a `Sunset` header (RFC 9745,

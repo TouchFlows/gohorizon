@@ -1,9 +1,32 @@
 # Job wire contract (protocol v1)
 
 _Status: describes what the code does at `main` today. It changes no code, wire format or persisted data.
-Protocol v1 is the only version this service reads. The rules for future versions are in
-[the open-core design §10.5](open-core-design.md) and are not yet part of the public contract. The gaps in
-§9 are findings, not changes, and each needs a decision before anything is altered._
+Protocol v1 is the only version this service reads. The gaps in §9 are findings, not changes, and each needs a
+decision before anything is altered._
+
+## Status and stability
+
+This document is the public contract for the job wire format and the `pkg/jobs` identifiers producers and handlers
+use. It is supported under [ADR 0019](../adr/0019-public-contract-versioning.md). Before that ADR, `pkg/jobs` was public
+in the repository only.
+
+**Covered:** protocol v1 as specified in §§1 to 8 and §11: the stream key and field, the envelope fields and rules in
+§2, the limits in §3, and the two rejection classes in §4. The exported identifiers of `pkg/jobs`: `Version`,
+`MaxPayloadBytes`, `MaxIdempotencyKeyLength`, `Limits`, `Envelope`, `Decode`, `Envelope.Validate`, `Envelope.Timeout`,
+`Handler` and `HandlerFunc`. The payload schemas in `pkg/jobs/schemas/`.
+
+**Not covered:** `internal/` packages; a handler's payload beyond its schema (§7); the wording of operator surfaces (§8);
+and the known gaps in §9 until a decision changes them.
+
+**Versioning.** Protocol v1 is the only version. Within v1, an additive optional envelope field needs no version
+change, and readers ignore fields they do not know. A breaking change needs a new `protocol_version`, shipped first as
+a Go release. The Go module follows semantic versioning: a breaking change to an exported identifier takes a new major
+version and a new module path.
+
+**Deprecation.** A deprecated field or identifier is marked in this document and in the changelog at least six months
+before it is removed. A removal is never made in a patch release.
+
+**Support.** After protocol v2 ships, v1 is supported for at least twelve months and for at least one minor release.
 
 ## 1. What a producer publishes
 
