@@ -134,6 +134,46 @@ Configuration is loaded from YAML with environment expansion and validated by
 are minted with `gohorizon passwd`. Operational guidance and alert meanings are in
 [`docs/runbook.md`](docs/runbook.md).
 
+## Production installation
+
+These steps run on the host that runs the service, as root unless a step says otherwise. The paths match
+`deployments/systemd/gohorizon.service`, `deployments/logrotate/gohorizon` and `examples/gohorizon.yaml`.
+
+1. Create the service account and its directories:
+
+   ```sh
+   useradd --system --home-dir /var/lib/gohorizon --shell /usr/sbin/nologin gohorizon
+   install -d -o gohorizon -g gohorizon -m 0750 /var/lib/gohorizon
+   install -d -o gohorizon -g gohorizon -m 0750 /var/log/gohorizon
+   ```
+
+2. Create the shared audit file as the service account, so the service can open it. Do this before any
+   `gohorizon token` command runs:
+
+   ```sh
+   sudo -u gohorizon touch /var/lib/gohorizon/audit.log
+   chmod 0600 /var/lib/gohorizon/audit.log
+   ```
+
+   The service refuses to start if it cannot open this file. A file created by root would not be writable
+   by the service, so run token commands as the service account:
+
+   ```sh
+   sudo -u gohorizon /opt/gohorizon/gohorizon token list -config /etc/gohorizon/gohorizon.yaml
+   ```
+
+3. Install the systemd unit and the log rotation config:
+
+   ```sh
+   install -m 0644 deployments/systemd/gohorizon.service /etc/systemd/system/gohorizon.service
+   install -m 0644 deployments/logrotate/gohorizon /etc/logrotate.d/gohorizon
+   systemctl daemon-reload
+   ```
+
+   The unit runs `/opt/gohorizon/gohorizon run -config /etc/gohorizon/gohorizon.yaml`, so the binary and the
+   configuration must be there. Enable the service once the configuration validates:
+   `systemctl enable --now gohorizon`.
+
 ## Layout
 
 ```
