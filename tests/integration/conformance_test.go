@@ -74,89 +74,10 @@ func TestTheWireContractConformance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	raw := goredis.NewClient(&goredis.Options{Addr: phpJobsRedisAddr, DB: phpJobsRedisDB})
-	if err := raw.Ping(ctx).Err(); err != nil {
-		_ = raw.Close()
-		t.Skipf("redis at %s is unavailable: %v", phpJobsRedisAddr, err)
-	}
-	defer raw.Close()
-
 	app := "conf" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	keys, err := redis.NewKeys(app, phpJobsEnvironment)
-	if err != nil {
-		t.Fatalf("NewKeys: %v", err)
-	}
-	stream, err := keys.Jobs(conformancePipeline)
-	if err != nil {
-		t.Fatalf("Jobs: %v", err)
-	}
-	group, err := keys.JobsGroup(conformancePipeline)
-	if err != nil {
-		t.Fatalf("JobsGroup: %v", err)
-	}
-	dead, err := keys.JobsDead(conformancePipeline)
-	if err != nil {
-		t.Fatalf("JobsDead: %v", err)
-	}
-	handledKey, err := keys.JobsHandled(conformancePipeline)
-	if err != nil {
-		t.Fatalf("JobsHandled: %v", err)
-	}
-	discardedKey, err := keys.JobsDiscarded(conformancePipeline)
-	if err != nil {
-		t.Fatalf("JobsDiscarded: %v", err)
-	}
-	deadLetteredKey, err := keys.JobsDeadLettered(conformancePipeline)
-	if err != nil {
-		t.Fatalf("JobsDeadLettered: %v", err)
-	}
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		_ = raw.Del(cleanup, stream, dead, handledKey, discardedKey, deadLetteredKey).Err()
-	}()
-
-	client, err := redis.Open(ctx, redis.Config{Address: phpJobsRedisAddr, DB: phpJobsRedisDB, DialTimeout: time.Second}, keys)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer client.Close()
-
 	echo := &conformanceEchoHandler{}
-	runner, err := jobs.New(client, jobs.Spec{
-		Application: app,
-		Pipeline:    conformancePipeline,
-		Group:       group,
-		Consumer:    "conformance",
-		Handlers: map[string]jobsapi.Handler{
-			conformanceEcho:        echo,
-			conformanceLongHandler: echo,
-			conformanceFail:        conformanceFailHandler{},
-		},
-		Concurrency:   1,
-		Batch:         8,
-		Block:         200 * time.Millisecond,
-		ClaimIdle:     500 * time.Millisecond,
-		ShutdownGrace: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("jobs.New: %v", err)
-	}
-
-	runCtx, stop := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		runner.Run(runCtx)
-		close(done)
-	}()
-	defer func() {
-		stop()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Error("the runner did not stop")
-		}
-	}()
+	c := startConformanceRunner(t, ctx, app, echo)
+	raw, stream, runner := c.raw, c.stream, c.runner
 
 	// envelope is the wire format from §2 of the contract, built as a producer builds it.
 	envelope := func(jobID, handler, idempotencyKey, payload string) map[string]any {
@@ -183,32 +104,12 @@ func TestTheWireContractConformance(t *testing.T) {
 		}
 	}
 
-	// deliver publishes one envelope and waits until the runner's counters have moved by exactly
-	// want, and nothing is left pending on the group.
+	// deliver publishes one envelope and waits for the counters to move by exactly want.
 	deliver := func(t *testing.T, what string, value map[string]any, want jobs.Stats) {
 		t.Helper()
 		before := runner.Stats()
 		publish(t, value)
-		eventually(t, 15*time.Second, what, func() error {
-			got := runner.Stats()
-			delta := jobs.Stats{
-				Handled:      got.Handled - before.Handled,
-				Failed:       got.Failed - before.Failed,
-				Discarded:    got.Discarded - before.Discarded,
-				DeadLettered: got.DeadLettered - before.DeadLettered,
-			}
-			if delta != want {
-				return fmt.Errorf("counters moved by %+v, want %+v", delta, want)
-			}
-			pending, err := raw.XPending(ctx, stream, group).Result()
-			if err != nil {
-				return err
-			}
-			if pending.Count != 0 {
-				return fmt.Errorf("%d deliveries are still pending", pending.Count)
-			}
-			return nil
-		})
+		awaitCounters(t, ctx, c, before, want, what)
 	}
 
 	t.Run("a valid envelope is executed and acknowledged", func(t *testing.T) {
@@ -276,5 +177,128 @@ func TestTheWireContractConformance(t *testing.T) {
 		value := envelope("job-fails", conformanceFail, "key-fails", `{"n":13}`)
 		value["limits"] = map[string]any{"timeout_seconds": 30, "max_attempts": 2}
 		deliver(t, "a failing envelope to be retried and dead-lettered", value, jobs.Stats{Failed: 2, DeadLettered: 1})
+	})
+}
+
+// conformanceRunner is a runner on one application's conformance stream, and the raw client that writes to it.
+type conformanceRunner struct {
+	raw    *goredis.Client
+	stream string
+	group  string
+	runner *jobs.Runner
+}
+
+// startConformanceRunner starts a runner for app on the conformance pipeline, with the echo and failing handlers
+// the suites use. The runner stops, and the stream and its counters are deleted, when the test ends. It skips when
+// Redis is unavailable.
+func startConformanceRunner(t *testing.T, ctx context.Context, app string, echo *conformanceEchoHandler) conformanceRunner {
+	t.Helper()
+	raw := goredis.NewClient(&goredis.Options{Addr: phpJobsRedisAddr, DB: phpJobsRedisDB})
+	if err := raw.Ping(ctx).Err(); err != nil {
+		_ = raw.Close()
+		t.Skipf("redis at %s is unavailable: %v", phpJobsRedisAddr, err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	keys, err := redis.NewKeys(app, phpJobsEnvironment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	stream, err := keys.Jobs(conformancePipeline)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	group, err := keys.JobsGroup(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsGroup: %v", err)
+	}
+	dead, err := keys.JobsDead(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsDead: %v", err)
+	}
+	handledKey, err := keys.JobsHandled(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsHandled: %v", err)
+	}
+	discardedKey, err := keys.JobsDiscarded(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsDiscarded: %v", err)
+	}
+	deadLetteredKey, err := keys.JobsDeadLettered(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsDeadLettered: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = raw.Del(cleanup, stream, dead, handledKey, discardedKey, deadLetteredKey).Err()
+	})
+
+	client, err := redis.Open(ctx, redis.Config{Address: phpJobsRedisAddr, DB: phpJobsRedisDB, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	runner, err := jobs.New(client, jobs.Spec{
+		Application: app,
+		Pipeline:    conformancePipeline,
+		Group:       group,
+		Consumer:    "conformance",
+		Handlers: map[string]jobsapi.Handler{
+			conformanceEcho:        echo,
+			conformanceLongHandler: echo,
+			conformanceFail:        conformanceFailHandler{},
+		},
+		Concurrency:   1,
+		Batch:         8,
+		Block:         200 * time.Millisecond,
+		ClaimIdle:     500 * time.Millisecond,
+		ShutdownGrace: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		runner.Run(runCtx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the runner did not stop")
+		}
+	})
+	return conformanceRunner{raw: raw, stream: stream, group: group, runner: runner}
+}
+
+// awaitCounters waits until the runner's counters have moved from before by exactly want, and nothing is left
+// pending on the group. An outcome that is merely wrong fails here with the counters it produced.
+func awaitCounters(t *testing.T, ctx context.Context, c conformanceRunner, before, want jobs.Stats, what string) {
+	t.Helper()
+	eventually(t, 15*time.Second, what, func() error {
+		got := c.runner.Stats()
+		delta := jobs.Stats{
+			Handled:      got.Handled - before.Handled,
+			Failed:       got.Failed - before.Failed,
+			Discarded:    got.Discarded - before.Discarded,
+			DeadLettered: got.DeadLettered - before.DeadLettered,
+		}
+		if delta != want {
+			return fmt.Errorf("counters moved by %+v, want %+v", delta, want)
+		}
+		pending, err := c.raw.XPending(ctx, c.stream, c.group).Result()
+		if err != nil {
+			return err
+		}
+		if pending.Count != 0 {
+			return fmt.Errorf("%d deliveries are still pending", pending.Count)
+		}
+		return nil
 	})
 }

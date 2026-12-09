@@ -24,12 +24,11 @@ import (
 	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
-// publishThroughPHP publishes one job through the fixture's own JobPublisher, so the producer
-// under test is the application's code and not a Go stand-in for it.
-func publishThroughPHP(t *testing.T, ctx context.Context, php, root, app, idempotencyKey, payload string) {
-	t.Helper()
-	command := exec.CommandContext(ctx, php,
-		filepath.Join(root, "publish-job.php"), phpJobsPipeline, phpJobsHandler, idempotencyKey, payload)
+// publishWithPHP runs the fixture's publish-job.php with args, against app's namespace, and returns what it
+// printed and its error. The publisher is the application's code, so the producer under test is not a Go
+// stand-in for it.
+func publishWithPHP(ctx context.Context, php, root, app string, args ...string) ([]byte, error) {
+	command := exec.CommandContext(ctx, php, append([]string{filepath.Join(root, "publish-job.php")}, args...)...)
 	command.Dir = root
 	// APP_NAME supplies the prefix Laravel would add, and the publisher's raw XADD has to ignore
 	// it; the Go runner reads the literal key (docs/adr/0003).
@@ -42,7 +41,13 @@ func publishThroughPHP(t *testing.T, ctx context.Context, php, root, app, idempo
 		"REDIS_PORT=6379",
 		"REDIS_DB=15",
 	)
-	if out, err := command.CombinedOutput(); err != nil {
+	return command.CombinedOutput()
+}
+
+// publishThroughPHP publishes one job for the provider pipeline and fails the test if the publisher refuses it.
+func publishThroughPHP(t *testing.T, ctx context.Context, php, root, app, idempotencyKey, payload string) {
+	t.Helper()
+	if out, err := publishWithPHP(ctx, php, root, app, phpJobsPipeline, phpJobsHandler, idempotencyKey, payload); err != nil {
 		t.Fatalf("php publish-job.php: %v\n%s", err, out)
 	}
 }
