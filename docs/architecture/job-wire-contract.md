@@ -158,19 +158,34 @@ Each gap is confirmed in code. None is changed by this document.
 6. **No uniqueness check on `job_id`** at submission (design §10.6).
 7. **`trace_id` is not produced** by the PHP publisher, and it is not interpreted by the service.
 
-## 10. Conformance (planned, §10.9 C)
+## 10. Conformance
 
-A conformance suite would run against a live service and check, at least:
+`tests/integration/conformance_test.go` (`TestTheWireContractConformance`) checks the behaviour below against a live
+Redis, with a Go runner in-process. It writes each envelope with a raw `XADD` of the JSON under `payload`, which is
+what any producer does, and it needs no PHP and no application database. It runs when `GOHORIZON_E2E=1` is set,
+and skips without Redis.
+
+It checks that:
 
 - a valid v1 envelope is executed and acknowledged;
+- unknown fields are ignored;
 - `protocol_version` other than `1` is discarded and counted;
-- each §2 bound is enforced: `job_id` 128 bytes, `handler` and `idempotency_key` 200 bytes, `payload` 1 MiB;
-- an unregistered handler and a foreign application or pipeline are discarded;
-- a handler failure is retried, and dead-lettered once `max_attempts` is reached;
-- a retry after a lost dead-letter reply copies nothing twice (§6);
-- unknown fields are ignored.
+- the bounds in §2 are enforced at the limit and one past it: `job_id` 128 bytes, `handler` and `idempotency_key`
+  200 bytes, `payload` 1 MiB;
+- an unregistered handler, a foreign application and a foreign pipeline are discarded;
+- a failing handler is retried, and dead-lettered once `max_attempts` is reached.
 
-The PHP publisher is the first client. The suite does not exist yet, and its location was approved in design §10.9.
+Each case waits until the runner's counters move by exactly the expected amount and nothing is left pending on the
+group, so an outcome that is merely wrong fails the case.
+
+Not covered by this suite:
+
+- **Lost dead-letter reply (§6).** Covered by `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice` in
+  `internal/redis`, which runs against live Redis.
+- **A running service process.** The suite drives the runner, not the `gohorizon` binary. The binary's end-to-end path
+  is covered by the existing integration tests.
+- **The PHP publisher as a client of this suite.** The PHP-to-Go path is covered by `TestAPhPPublishRunsOnTheGoRunner`.
+  Running the publisher through these cases is a later step.
 
 ## 11. Compatibility
 
