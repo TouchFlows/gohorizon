@@ -42,6 +42,12 @@ const (
 	// and it has an actor: a person asked, and "was the repair confirmed, and by whom" is the
 	// question the line answers (docs/adr/0014).
 	ActionCapabilityRefresh = "capability-refresh"
+	// The token actions are the host-side commands that change who may act (docs/adr/0018, 0020). They
+	// are recorded by the command, not by a request, so the address is "local".
+	ActionTokenCreate = "token-create"
+	ActionTokenRotate = "token-rotate"
+	ActionTokenRekey  = "token-rekey"
+	ActionTokenRevoke = "token-revoke"
 )
 
 // Outcomes a record can carry: the action happened, it was refused, the caller was held back by
