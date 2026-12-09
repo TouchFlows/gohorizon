@@ -41,6 +41,7 @@ export default function DeadLetters({
         These jobs used their attempts and wait for a person. The category says what kind of failure parked each.
         Requeue runs one again; purge removes it for good.
       </p>
+      {openService && <p className="banner">{listing.reason}</p>}
 
       {pipelines.length === 0 ? (
         <p className="muted">This service runs no native job pipeline, so it holds no dead letters.</p>
@@ -62,7 +63,7 @@ export default function DeadLetters({
             </div>
           </section>
 
-          {!listing.offered && <p className="banner">{listing.reason}</p>}
+          {!listing.offered && !openService && <p className="banner">{listing.reason}</p>}
           {listing.offered && error !== null && <p className="banner">Could not read dead letters: {error}</p>}
           {listing.offered && !loaded && error === null && <p className="muted">Reading dead letters…</p>}
 
