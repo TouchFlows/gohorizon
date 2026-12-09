@@ -227,3 +227,38 @@ func TestTheTokenCommandsAuditEachChange(t *testing.T) {
 		t.Fatal("the audit output contains a token secret")
 	}
 }
+
+// TestTheTokenChangesAreWrittenToTheSharedFile: a change lands in the audit file beside storage, where the
+// service writes too.
+func TestTheTokenChangesAreWrittenToTheSharedFile(t *testing.T) {
+	config := tokenConfig(t)
+	var out, errOut bytes.Buffer
+	if code := runToken([]string{"create", "-config", config, "-name", "ci", "-permission", "operator"}, &out, &errOut); code != 0 {
+		t.Fatalf("create exited %d: %s", code, errOut.String())
+	}
+	body, err := os.ReadFile(filepath.Join(filepath.Dir(config), "audit.log"))
+	if err != nil {
+		t.Fatalf("the shared audit file was not written: %v", err)
+	}
+	if !strings.Contains(string(body), `"action":"token-create"`) || !strings.Contains(string(body), `"outcome":"allowed"`) {
+		t.Fatalf("the shared file has no token-create line:\n%s", body)
+	}
+}
+
+// TestATokenChangeIsRefusedWhenItCannotBeRecorded: no change happens unless its line can be written first.
+func TestATokenChangeIsRefusedWhenItCannotBeRecorded(t *testing.T) {
+	config := tokenConfig(t)
+	if err := os.Mkdir(filepath.Join(filepath.Dir(config), "audit.log"), 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	if code := runToken([]string{"create", "-config", config, "-name", "ci", "-permission", "operator"}, &out, &errOut); code == 0 {
+		t.Fatal("a change was made although its audit line could not be written")
+	}
+	if strings.Contains(out.String(), "secret:") {
+		t.Fatal("a secret was printed for a token that was refused")
+	}
+	if !strings.Contains(errOut.String(), "audit file") {
+		t.Fatalf("the refusal does not name the audit file: %q", errOut.String())
+	}
+}

@@ -107,6 +107,13 @@ func runService(path string, stdout, stderr io.Writer) int {
 		log.Error("configuration invalid", "error", err)
 		return 1
 	}
+	serviceLogger, closeLog, err := serviceLog(cfg, stderr)
+	if err != nil {
+		log.Error("audit file is not usable", "error", err)
+		return 1
+	}
+	defer closeLog()
+	log = serviceLogger
 
 	store, err := newAuthStore(cfg)
 	if err != nil {
@@ -292,7 +299,19 @@ func runToken(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	actor := operatorName()
-	auditor := audit.New(slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	// A change is refused unless it can be recorded in the shared audit file first, so no token changes
+	// without a line. list changes nothing and needs no file.
+	var sink io.Writer
+	if action != "list" {
+		file, err := audit.OpenSink(cfg.Storage.Path)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer func() { _ = file.Close() }()
+		sink = file
+	}
+	auditor := audit.New(audit.NewSinkLogger(stderr, sink))
 	switch action {
 	case "create":
 		var key ed25519.PublicKey
@@ -397,6 +416,20 @@ func readAssertionKey(path string) (ed25519.PublicKey, error) {
 // account that ran the command; no request was made, so the address is "local". The secret is never passed in.
 func auditTokenChange(auditor *audit.Logger, action, actor, outcome, detail string) {
 	auditor.Record(nil, audit.Event{Action: action, Outcome: outcome, User: actor, Address: "local", Detail: detail})
+}
+
+// serviceLog is the logger the service runs with. Audit records go to the shared file beside storage as well
+// as the log. A service that cannot write that file refuses to start, so no action runs unrecorded. Without a
+// storage path there is no file, and the audit records go to the log alone.
+func serviceLog(cfg *config.Config, stderr io.Writer) (*slog.Logger, func(), error) {
+	if cfg.Storage.Path == "" {
+		return slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}, nil
+	}
+	sink, err := audit.OpenSink(cfg.Storage.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return audit.NewSinkLogger(stderr, sink), func() { _ = sink.Close() }, nil
 }
 
 // delegationOf says whether a token can make delegated requests, so an operator can tell a token that
