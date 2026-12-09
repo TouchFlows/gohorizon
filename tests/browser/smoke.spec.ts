@@ -98,6 +98,8 @@ const adminQueue = 'gohorizon-smoke-admin'
 // read is that it is still read-only.
 const stuckApplication = 'gohorizon-smoke-stuck'
 const stuckQueue = 'gohorizon-smoke-stuck'
+const openApplication = 'gohorizon-smoke-open'
+const openQueue = 'gohorizon-smoke-open'
 // A fourth refusing deployment, repaired from the failed screen. A repair is one-way, so every
 // case that repairs needs a deployment of its own to leave read-only for the next.
 const failedApplication = 'gohorizon-smoke-failed'
@@ -187,6 +189,9 @@ let failedWrapper = ''
 // administrator role, so the control is drawn beside an answer that will not change.
 let stuckBase = ''
 let stuckService: ChildProcess | undefined
+// The deployment started without users: it has no session to read with, so the browser opens it without a sign-in.
+let openBase = ''
+let openService: ChildProcess | undefined
 // session is the token the suite's direct calls to the API carry. The browser gets its own
 // cookie of the same shape, set on its context before each case.
 let session = ''
@@ -421,6 +426,38 @@ test.describe('the dashboard against the real binary', () => {
     })
     fs.closeSync(stuckLog)
 
+    // A deployment started without users: it has no session to offer, so the browser opens it with no
+    // sign-in, and its dead-letters screen has to say why it cannot list (docs/adr/0017).
+    const openPort = await freePort()
+    openBase = `http://127.0.0.1:${openPort}`
+    const openConfig = path.join(dir, 'gohorizon-open.yaml')
+    fs.writeFileSync(
+      openConfig,
+      refusingConfigYAML(openPort, dir, php, passwordHash, {
+        application: openApplication,
+        queue: openQueue,
+        name: 'GoHorizon smoke fixture without users',
+        store: 'open.db',
+        users: [],
+      }),
+    )
+    const openLog = fs.openSync(path.join(dir, 'gohorizon-open.log'), 'a')
+    openService = spawn(binary, ['run', '-config', openConfig], {
+      cwd: root,
+      detached: true,
+      stdio: ['ignore', openLog, openLog],
+      env: { ...process.env, ...fixtureEnv, GOHORIZON_SMOKE_SESSION_KEY: sessionKey },
+    })
+    fs.closeSync(openLog)
+
+    // The session route answers 404 with the wording of a service that has no authentication.
+    await waitFor('listen on the deployment without users', async () => {
+      const response = await fetch(`${openBase}/api/v1/session`, {
+        signal: AbortSignal.timeout(3_000),
+      })
+      return response.status === 404
+    })
+
     // Listening is the 401 its session gate answers with; the case signs in there and reads the
     // result of the read it asks for.
     await waitFor('listen on the deployment that stays read-only', async () => {
@@ -438,6 +475,7 @@ test.describe('the dashboard against the real binary', () => {
     stopService(adminService)
     stopService(failedService)
     stopService(stuckService)
+    stopService(openService)
     stopService(nocapsService)
     stopService(service)
     fs.rmSync(dir, { recursive: true, force: true })
@@ -570,6 +608,21 @@ test.describe('the dashboard against the real binary', () => {
     })
     // The address is the client the service resolves, which on loopback is the browser itself.
     expect(signIn.address).toBe('127.0.0.1')
+  })
+
+  test('a service started without users opens without a sign-in and says the listing needs one', async ({ page }) => {
+    // The deployment has no users, so there is no session to read the listing with and nothing to sign in
+    // as. The browser opens it straight away, and the screen says why it cannot list beside its no-pipeline
+    // message rather than offering a sign-in (docs/adr/0017).
+    await page.goto(`${openBase}/#/dead`)
+    await expect(page.getByRole('heading', { name: 'Dead letters', exact: true })).toBeVisible()
+    await expect(
+      page.getByText('Read-only: this service was started without users, so it has no sign-in and cannot list dead letters.'),
+    ).toBeVisible()
+    await expect(
+      page.getByText('This service runs no native job pipeline, so it holds no dead letters.'),
+    ).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toHaveCount(0)
   })
 
   test('the dead-letters screen says the service runs no native pipeline and draws no listing', async ({ page }) => {
@@ -2472,22 +2525,27 @@ function refusingConfigYAML(
     users: { name: string; role: string }[]
   },
 ): string {
-  return `version: 1
-
-server:
-  listen: "127.0.0.1:${port}"
-  auth:
+  // A deployment with no users has no auth block at all, which is how the service starts open.
+  const authBlock =
+    deployment.users.length === 0
+      ? ''
+      : `  auth:
     session_key_env: GOHORIZON_SMOKE_SESSION_KEY
     session_hours: 1
     users:
 ${deployment.users
-  .map(
-    (user) => `      - name: ${user.name}
+          .map(
+            (user) => `      - name: ${user.name}
         password_hash: ${JSON.stringify(passwordHash)}
         role: ${user.role}`,
-  )
-  .join('\n')}
+          )
+          .join('\n')}
+`
+  return `version: 1
 
+server:
+  listen: "127.0.0.1:${port}"
+${authBlock}
 storage:
   driver: sqlite
   path: ${JSON.stringify(path.join(dir, deployment.store))}
