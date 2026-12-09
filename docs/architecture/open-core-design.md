@@ -434,7 +434,7 @@ its own it is not a compatibility story. The points below are kept separate.
   change to the stream layout needs a new `protocol_version`. It ships as a Go release first, as `JobPublisher`
   already states.
 - **Compatibility guarantee for previous versions (decided, industry standard).** A previous protocol version
-  stays readable for at least 12 months after the new one ships, and for at least one minor release. Open question for the product owner: whether this means both periods, or the longer of the two. ADR 0019 uses the same wording, and it must be changed in both places if the answer differs.
+  stays readable for 12 months after the new one ships. The product owner decided this window (§11 item 5).
 - **Deprecation notice period (decided, industry standard).** A field or version is marked deprecated in the
   documentation and release notes at least 6 months before removal. Removal is never in a patch release.
 - **Mixed-version operation during rolling upgrades (decided).** A v2 reader accepts v1 entries for the whole
@@ -549,7 +549,7 @@ Product owner. Decided items are kept for the record:
    supported contract is item 10. **Decided (the decision only).**
 4. Producer authentication for the first release: trusted network (§10.3, §10.4). **Decided.**
 5. Compatibility: additive optional fields without a version change; breaking changes need a new version
-   (§10.5). **Decided.** Support for previous versions: 12 months, and at least one minor release. Deprecation
+   (§10.5). **Decided.** Support for previous versions: 12 months. Deprecation
    notice: 6 months. Mixed-version rule: consumers first, then producers (§10.5). Confirmed by the product owner
    in docs/adr/0019, accepted.
 6. Idempotency: no submission-level deduplication. Producers reuse `job_id` and `idempotency_key` on retry;
