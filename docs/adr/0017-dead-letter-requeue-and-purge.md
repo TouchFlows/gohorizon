@@ -1,8 +1,8 @@
 # ADR 0017 — Operator requeue and purge of dead-lettered native jobs
 
-**Status:** proposed. The product owner has decided that purge exists and that both actions need
-`operator`. The ADR is accepted once the engineering review of this text is done, and before the code is
-written. Implements step 3 of
+**Status:** accepted. The product owner has decided that purge exists and that both actions need
+`operator`. The engineering review of this text is done; its two corrections are decisions 3 and 10 below.
+The code (PR #41) was written before acceptance. Implements step 3 of
 `docs/architecture/dead-letter-retention.md` §6, option B (§3).
 
 ## Context
@@ -39,9 +39,11 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
    at zero, so its attempts start again. A second requeue of the same id finds nothing and does nothing.
    The lifetime count is not changed: it records dead-lettering, not what happened after.
 3. **Requeue writes the stored envelope unchanged, and only after it decodes.** Before the script runs,
-   the handler decodes `payload` with `pkg/jobs.Decode`, the same check the runner makes. An entry that
-   does not decode, or names another protocol version, is refused with the decode error and left where
-   it is; the operator purges it or the producer is fixed. The payload is never edited, re-encoded or
+   the requeue applies the checks the runner applies to a delivery (`Runner.refuseUnrunnable`): the
+   handler decodes `payload` with `pkg/jobs.Decode`. An entry that does not decode, or names another
+   protocol version, an envelope for another application or pipeline, a handler this build does not
+   register, and a payload its handler refuses are each refused with the reason (409), and left where they
+   are; the operator purges them or the producer is fixed. The payload is never edited, re-encoded or
    merged with the dead entry's other fields. `source_id`, `attempts` and `reason` stay on the dead
    entry until it is removed, and are written to the audit line (decision 5).
 4. **Purge is one script.** It deletes the dead entry by id and changes nothing else. It is the only
@@ -63,6 +65,10 @@ Nothing in the dead-letter stream is rewritten by GoHorizon.
    controls only where the service can act. The audit actions are `native-job-requeue` and
    `native-job-purge`, added to `internal/audit`.
 9. **Both steps run in one script,** so either both happen or neither does. A script error changes nothing.
+10. **A changed entry is not a gone one.** The requeue script compares the stored payload with the one the
+    checks above validated. If it changed after it was read, nothing is requeued, and the API answers 409
+    saying the entry changed after it was read. An entry that is gone is 404. Both are answered in the
+    audit record with their reason. The operator reads the entry again before deciding.
 
 ## Consequences
 
