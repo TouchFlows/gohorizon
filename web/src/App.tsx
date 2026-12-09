@@ -134,7 +134,7 @@ function Dashboard({ route, user, role, onSignOut, onExpired }: DashboardProps) 
             canReread={canReread}
           />
         ) : route === 'dead' ? (
-          <DeadLetters report={report} canAct={user !== null} capabilities={capabilities} />
+          <DeadLetters report={report} canAct={user !== null} capabilities={capabilities} openService={user === null} />
         ) : route === 'metrics' ? (
           <Metrics report={report} capabilities={capabilities} />
         ) : (

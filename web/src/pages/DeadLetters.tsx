@@ -14,10 +14,13 @@ export default function DeadLetters({
   report,
   canAct,
   capabilities = null,
+  openService = false,
 }: {
   report: HealthReport
   canAct: boolean
   capabilities?: Capabilities | null
+  // openService is a service started without users: it has no session to read the listing with.
+  openService?: boolean
 }) {
   const pipelines: JobPipeline[] = report.jobs ?? []
   const [chosen, setChosen] = useState('')
@@ -25,7 +28,7 @@ export default function DeadLetters({
   const active = pipelines.find((job) => pipelineKey(job) === chosen) ?? pipelines[0]
   // An action changes the stream, not the question, so the same pipeline is read again.
   const [revision, setRevision] = useState(0)
-  const listing = nativeDeadListing(capabilities)
+  const listing = nativeDeadListing(capabilities, openService)
   const application = listing.offered ? (active?.application ?? '') : ''
   const pipeline = active?.pipeline ?? ''
   const { jobs, nextBefore, error, loaded, olderPending, loadOlder } = useDeadJobs(application, pipeline, revision)
