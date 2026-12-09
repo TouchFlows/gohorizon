@@ -1,7 +1,7 @@
 # Talkwalker batch proof: plan
 
-**Status: proposal. Nothing here is implemented, and no structural or public-API change is authorised.**
-Each phase in §8 waits for product-owner approval. The decisions in §6 are open.
+**Status: plan approved by the product owner (P0). Nothing here is implemented yet.**
+Each later phase in §8 still waits for its own approval. Decisions 3 and 4 in §6 are decided; decision 2 is open.
 
 Related: [open-core-design.md](open-core-design.md) §10 (job contract), [job-wire-contract.md](job-wire-contract.md),
 [dead-letter-retention.md](dead-letter-retention.md).
@@ -161,13 +161,14 @@ counts them, so the comparison in §7 is like for like.
 1. **Upload timeout and ClaimIdle.** Confirm the upload timeout is well below 5 minutes, or set `ClaimIdle` per
    pipeline.
 2. **Talkwalker upsert semantics.** Resolved in principle: the product owner reports the upsert is idempotent by URL.
-   Confirm it in a sandbox project before P5, by posting the same URL twice and checking for one document.
-3. **Access tokens.** Each project's `baseUrl` and `accessToken` live in the bots database. GoHorizon needs them to
-   upload. Options: a secrets file per customer, like `deployments/secrets/*.dsn`, or read-only access to the bots
-   table. Either is a security decision, and the first is preferred.
-4. **Project refusals.** A refusal deactivates the project in Nest's database. Options: GoHorizon reports the refusal
-   to Nest through the HTTP API, or Nest reads the outcome from the dead-letter stream. Recommended: the API, because
-   deactivation is a product action in Nest.
+   Not yet confirmed. The sandbox check (the same URL posted twice, then once more with a changed title) was attempted
+   on Sachin's project with the token in `~/.config/talkwalker/sachin.conf`. All three posts returned HTTP 403 with
+   status 13, "Access denied: Insufficient access rights", so no document was created and nothing was confirmed. The
+   check needs a token with write access to that project, or a different project, before P5.
+3. **Access tokens. Decided:** read-only access to the bots table. The Go connector reads each project's `baseUrl`
+   and `accessToken` from it. Ops provisions the read-only account, and the credential is not committed.
+4. **Project refusals. Decided:** yes. GoHorizon reports a refusal to Nest through the HTTP API, because deactivation
+   is a product action in Nest.
 5. **Ledger.** No longer needed for correctness (§3.3). Drop it unless the sandbox check in item 2 fails.
 6. **Document sizes.** Measure the real size of `body` in a staging copy of the bots database, before the 100-entry
    case is trusted. The reported "never refused under 100" says nothing about bytes.
@@ -196,7 +197,7 @@ Each phase waits for approval.
 
 | Phase | Work | Changes behaviour or public API? |
 |---|---|---|
-| P0 | Approve this plan and §6 decisions 1 to 4 | No |
+| P0 | Approve this plan and §6 decisions 3 and 4 | No. Approved; decisions 3 and 4 recorded in §6 |
 | P1 | Confirm upsert idempotency by URL in a sandbox project, measure document sizes, and check Talkwalker's size documentation (§6, items 2 and 6) | No |
 | P2 | Node.js producer SDK, with the same envelope tests as the PHP publisher (design §10.9 step D) | New SDK |
 | P3 | Batch primitive in `pkg/jobs` and the runner, with its tests (§5.1) | Public API |
