@@ -85,12 +85,15 @@ These move from the DB state machine into GoHorizon:
 
 The DB state machine's table is not carried over. Its durable batch state is the stream itself.
 
-### 3.3 Idempotency is the connector's job
+### 3.3 Idempotency comes from Talkwalker
 
-Wire contract §10.6 says there is no submission-level deduplication. A retry after a lost acknowledgement can deliver
-the same message twice. The current code guards against re-posting a URL that is already in flight. So the Go
-connector needs its own ledger, keyed by the Discord message id, unless Talkwalker's upsert is shown to be idempotent
-by URL. Until it is, treat a second post as a duplicate that must not happen.
+Wire contract §10.6 says there is no submission-level deduplication, so a retry after a lost acknowledgement can
+deliver the same message twice. Talkwalker's upsert is idempotent by URL (reported by the product owner, to be
+confirmed in a sandbox project, §6). A redelivered message therefore updates the document it already created, and
+the connector needs no dedupe ledger for correctness.
+
+The bots code's guards (skip a row that is `processing`, skip an unchanged body) still save requests and rate-limit
+budget. The Go handler may keep an equivalent check, but it is an optimisation, not a correctness requirement.
 
 ## 4. Batching
 
@@ -157,15 +160,15 @@ counts them, so the comparison in §7 is like for like.
 
 1. **Upload timeout and ClaimIdle.** Confirm the upload timeout is well below 5 minutes, or set `ClaimIdle` per
    pipeline.
-2. **Talkwalker upsert semantics.** Is an upsert by URL idempotent at Talkwalker? Check the documentation, or test on a
-   sandbox project. Until then the ledger in §3.3 is required.
+2. **Talkwalker upsert semantics.** Resolved in principle: the product owner reports the upsert is idempotent by URL.
+   Confirm it in a sandbox project before P5, by posting the same URL twice and checking for one document.
 3. **Access tokens.** Each project's `baseUrl` and `accessToken` live in the bots database. GoHorizon needs them to
    upload. Options: a secrets file per customer, like `deployments/secrets/*.dsn`, or read-only access to the bots
    table. Either is a security decision, and the first is preferred.
 4. **Project refusals.** A refusal deactivates the project in Nest's database. Options: GoHorizon reports the refusal
    to Nest through the HTTP API, or Nest reads the outcome from the dead-letter stream. Recommended: the API, because
    deactivation is a product action in Nest.
-5. **Ledger location.** Redis (fast, but it needs retention) or a small database table the Go connector owns.
+5. **Ledger.** No longer needed for correctness (§3.3). Drop it unless the sandbox check in item 2 fails.
 6. **Document sizes.** Measure the real size of `body` in a staging copy of the bots database, before the 100-entry
    case is trusted. The reported "never refused under 100" says nothing about bytes.
 7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
@@ -178,7 +181,8 @@ counts them, so the comparison in §7 is like for like.
 The proof passes when all of these hold over one run window:
 
 1. **Same messages.** The count of messages stored by the BullMQ path and by GoHorizon match for each customer.
-2. **No duplicates.** No Discord message id is posted to Talkwalker more than once.
+2. **No duplicate documents.** Each Discord message maps to one document at Talkwalker, counted by URL. Upload
+   requests may repeat, because redelivery is allowed, but the document count must not.
 3. **Failures are visible.** Injected Talkwalker failures (a transient 503, a 429, and a per-document status 2) are
    retried, and the ones that exhaust their attempts appear in the dead-letter stream with a category.
 4. **No loss across restarts.** Killing the Go handler mid-batch loses no message. After restart, each one is posted
@@ -193,7 +197,7 @@ Each phase waits for approval.
 | Phase | Work | Changes behaviour or public API? |
 |---|---|---|
 | P0 | Approve this plan and §6 decisions 1 to 4 | No |
-| P1 | Measure document sizes and check Talkwalker's upsert and size documentation (§6, items 2 and 6) | No |
+| P1 | Confirm upsert idempotency by URL in a sandbox project, measure document sizes, and check Talkwalker's size documentation (§6, items 2 and 6) | No |
 | P2 | Node.js producer SDK, with the same envelope tests as the PHP publisher (design §10.9 step D) | New SDK |
 | P3 | Batch primitive in `pkg/jobs` and the runner, with its tests (§5.1) | Public API |
 | P4 | Go Talkwalker connector: batch assembly, gzip, response classification, ledger, against a fake Talkwalker server | New package |
