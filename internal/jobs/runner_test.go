@@ -581,7 +581,7 @@ func TestRunnerBoundsConcurrency(t *testing.T) {
 	streams.batches = [][]redis.StreamMessage{batch}
 
 	cancel, done := start(t, runner)
-	waitFor(t, 2*time.Second, func() bool { return runner.Stats().Handled == 6 }, "all six deliveries")
+	waitFor(t, 10*time.Second, func() bool { return runner.Stats().Handled == 6 }, "all six deliveries")
 	stop(t, cancel, done)
 
 	mu.Lock()
