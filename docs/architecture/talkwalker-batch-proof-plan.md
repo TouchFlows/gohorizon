@@ -89,7 +89,7 @@ The DB state machine's table is not carried over. Its durable batch state is the
 
 Wire contract §10.6 says there is no submission-level deduplication, so a retry after a lost acknowledgement can
 deliver the same message twice. Talkwalker's upsert is idempotent by URL (reported by the product owner, to be
-confirmed in a sandbox project, §6). A redelivered message therefore updates the document it already created, and
+observed once, §6 item 2). A redelivered message therefore updates the document it already created, and
 the connector needs no dedupe ledger for correctness.
 
 The bots code's guards (skip a row that is `processing`, skip an unchanged body) still save requests and rate-limit
@@ -160,16 +160,19 @@ counts them, so the comparison in §7 is like for like.
 
 1. **Upload timeout and ClaimIdle.** Confirm the upload timeout is well below 5 minutes, or set `ClaimIdle` per
    pipeline.
-2. **Talkwalker upsert semantics.** Resolved in principle: the product owner reports the upsert is idempotent by URL.
-   Not yet confirmed. The sandbox check (the same URL posted twice, then once more with a changed title) was attempted
-   on Sachin's project with the token in `~/.config/talkwalker/sachin.conf`. All three posts returned HTTP 403 with
-   status 13, "Access denied: Insufficient access rights", so no document was created and nothing was confirmed. The
-   check needs a token with write access to that project, or a different project, before P5.
+2. **Talkwalker upsert semantics.** Observed once; not yet repeated. The product owner reports the upsert is
+   idempotent by URL. On 2026-12-09 one test URL was upserted three times to Gameloft's listening project, with
+   `provider: test` and a body of `warplanetonline`: the same document twice, then once more with a changed title. All
+   three returned `OK`. A search for that URL, made about 60 seconds later, returned a total of 1. Limits of this
+   observation: one URL, one count, read before indexing had necessarily settled, and the title change was not
+   checked. Before P5, recount the same URL, check whether the title updated, and repeat with a second URL on a
+   throwaway project. An earlier attempt on Sachin's project returned HTTP 403, status 13 for every post, so it
+   created nothing.
 3. **Access tokens. Decided:** read-only access to the bots table. The Go connector reads each project's `baseUrl`
    and `accessToken` from it. Ops provisions the read-only account, and the credential is not committed.
 4. **Project refusals. Decided:** yes. GoHorizon reports a refusal to Nest through the HTTP API, because deactivation
    is a product action in Nest.
-5. **Ledger.** No longer needed for correctness (§3.3). Drop it unless the sandbox check in item 2 fails.
+5. **Ledger.** Not needed for correctness (§3.3). Drop it unless the repeat check in item 2 fails.
 6. **Document sizes.** Measure the real size of `body` in a staging copy of the bots database, before the 100-entry
    case is trusted. The reported "never refused under 100" says nothing about bytes.
 7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
@@ -198,7 +201,7 @@ Each phase waits for approval.
 | Phase | Work | Changes behaviour or public API? |
 |---|---|---|
 | P0 | Approve this plan and §6 decisions 3 and 4 | No. Approved; decisions 3 and 4 recorded in §6 |
-| P1 | Confirm upsert idempotency by URL in a sandbox project, measure document sizes, and check Talkwalker's size documentation (§6, items 2 and 6) | No |
+| P1 | Repeat the upsert idempotency check with a recount and a title check, on a throwaway project (§6, item 2). Measure document sizes and check Talkwalker's size documentation (§6, item 6) | No |
 | P2 | Node.js producer SDK, with the same envelope tests as the PHP publisher (design §10.9 step D) | New SDK |
 | P3 | Batch primitive in `pkg/jobs` and the runner, with its tests (§5.1) | Public API |
 | P4 | Go Talkwalker connector: batch assembly, gzip, response classification, ledger, against a fake Talkwalker server | New package |
