@@ -22,6 +22,10 @@ import (
 	"net/http"
 )
 
+// recordMessage is the message every audit record carries, so an operator can select on it and the
+// shared sink can tell an audit record from any other log line.
+const recordMessage = "audit"
+
 // Actions a record can carry. They are dotted names with a stable spelling, because an
 // operator's alerting matches on them.
 const (
@@ -110,5 +114,5 @@ func (l *Logger) Record(r *http.Request, event Event) {
 	if r != nil {
 		attributes = append(attributes, "method", r.Method, "path", r.URL.Path)
 	}
-	l.log.Info("audit", attributes...)
+	l.log.Info(recordMessage, attributes...)
 }
