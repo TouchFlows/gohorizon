@@ -322,7 +322,7 @@ No licence check is added to the core. The execution path never reads a licence 
 | 3 | `pkg/jobs` public | Public API | Done: ADR 0016. Versioning policy ADR 0019 accepted; published |
 | 4 | Declare the HTTP API v1 read and operator endpoints public (§3.1) | Public contract | Stability policy; machine-auth decision |
 | 5 | Language-neutral contract document and conformance tests (§10) | Documentation and tests only | Review of §10 |
-| 6 | Node.js producer | New SDK | A concrete Node.js consumer. Not started |
+| 6 | Node.js producer | New SDK | Built in `sdk/node` with a conformance test (§10.9 step D). Not published |
 | 7 | Split `internal/supervisor` (1565 lines) | Internal only | Only if a measured need appears |
 
 **Trigger for reconsidering Option B:** a commercial feature that must run inside the execution process.
@@ -363,7 +363,8 @@ no code, wire format or persisted data. Protocol v1 stays as it is.
 | Envelope, protocol v1 | Implemented, public | `pkg/jobs/envelope.go`; `Version = 1` |
 | Producer, PHP/Laravel | Implemented | `packages/laravel/src/Jobs/JobPublisher.php`; `tests/integration/jobs_test.go` |
 | Consumer and handler, Go | Implemented; one native handler (MySQL sink) | `internal/jobs/runner.go`, `internal/jobs/provider/mysql.go` |
-| Producer, Node.js or Go | Not implemented. No SDK (§7 phase 6) | — |
+| Producer, Node.js | Implemented: `sdk/node`, a private package. Conformance in `tests/integration/conformance_node_test.go` | `sdk/node/src/publisher.js` |
+| Producer, Go | Not implemented | — |
 | Wire-contract document | Written: `docs/architecture/job-wire-contract.md`, supported under ADR 0019. The Go type remains the reference for the envelope | `job-wire-contract.md` |
 
 Envelope fields: `protocol_version`, `job_id`, `application`, `pipeline`, `handler`, `idempotency_key`,
@@ -490,7 +491,7 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 | A | Write `docs/architecture/job-wire-contract.md`: v1 as implemented, the semantics in §10.2 and §10.6–10.7, the gaps marked | No | Done: on main (ADR 0019) |
 | B | Decide producer authentication (§10.3) and the compatibility policy (§10.5) | No (decision only) | Done: §11 items 4 and 5 |
 | C | Conformance tests any producer can run against a running service, with the PHP publisher as the first client. Include the repeated dead-letter case (§10.7) | No (tests only) | Done: `tests/integration/conformance_test.go` (Go runner, raw envelopes) and `tests/integration/conformance_php_test.go` (PHP publisher as the first client: valid, key bound, attempts). The lost-reply case is in `internal/redis` |
-| D | Node.js producer | New SDK | Not started. Needs a concrete consumer |
+| D | Node.js producer | New SDK | Done: `sdk/node` (private, not published), with `tests/integration/conformance_node_test.go` running it against the Go runner. The bots gateway (plan P5) is the concrete consumer |
 
 ### 10.10 Handler payload schemas (decided; D1 to D5 merged)
 

@@ -174,7 +174,7 @@ jobs:
           fi
           major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+).*/\1/'; }
           nvmrc_major="$(major "$nvmrc")"
-          for project in web tests/browser; do
+          for project in web tests/browser sdk/node; do
             engines="$(node -p "require('./${project}/package.json').engines.node" 2>/dev/null || true)"
             if [ -z "$engines" ]; then
               echo "::error::${project}/package.json declares no engines.node"
@@ -259,6 +259,21 @@ jobs:
         run: |
           composer validate --strict --no-check-all --no-check-publish
           composer install --no-interaction --no-progress
+
+      # The Node.js producer SDK. Its unit tests run here, and its install is needed by the acceptance
+      # suite's Node conformance test, which fails rather than skips when node_modules is missing.
+      - name: Install and test the Node SDK
+        working-directory: sdk/node
+        env:
+          GOHORIZON_REDIS_URL: "redis://127.0.0.1:6379/15"
+        run: |
+          set -o pipefail
+          npm ci
+          npm test 2>&1 | tee sdk-node.log
+          if grep -q '^# skipped [1-9]\|ℹ skipped [1-9]' sdk-node.log; then
+            echo "::error::the Node SDK skipped a test: the live Redis was unavailable"
+            exit 1
+          fi
 
       # The native-pipeline harness starts the real binary against this job's Redis and MariaDB,
       # publishes envelopes with the Go producer and reads the dead-letter listing back over HTTP.
