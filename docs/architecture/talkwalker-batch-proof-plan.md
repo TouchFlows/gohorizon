@@ -209,8 +209,12 @@ counts them, so the comparison in §7 is like for like.
    of order, so other traffic on the project may share the counter. A 100-entry batch counts as one call, so the
    window allows 12,000 documents a minute per project if the batch ceiling holds.
    The batch ceiling of 100 entries is from the product owner's experience, not a published figure.
-7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
-   (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon. Check `docs/architecture/dead-letter-retention.md`.
+7. **Payload retention.** Decided: dead-lettered Talkwalker payloads are kept for 7 days, matching the bots app's
+   `UPSERT_DEAD_LETTER_DAYS`. Dead-lettered entries keep their payload in the dead-letter stream, and nothing trims
+   them automatically today (`docs/architecture/dead-letter-retention.md`, §3). That document rejects automatic age
+   trimming as a default, so the 7-day purge needs an explicit exception and a mechanism, not just a number. Until it
+   exists, the operator purge under ADR 0017 is the only way to remove them. Projects that do not store bodies
+   (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon.
 8. **Node.js SDK location.** Inside the gohorizon repo (`sdk/node`), or in the bots repo. Recommended: gohorizon, so
    the wire contract stays in one place.
 
