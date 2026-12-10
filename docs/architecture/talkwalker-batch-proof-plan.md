@@ -196,6 +196,10 @@ counts them, so the comparison in §7 is like for like.
    state no maximum request body size, no documents per batch, no single-document size, and no gzip rule. They state
    a rate limit of 120 calls per minute per endpoint, counted per call, not per document. A batch with failed
    operations returns HTTP 200 with status code 49 in the body, so the connector must read each document's result.
+   The product owner reports the limit as 120 per curl session, and that parallel requests on one access token are
+   allowed. The two readings differ, so the plan keeps both until a test settles them. The owner also reports that
+   Discord bots' logs on ns3038 show several upserts with different remaining-limit values; this was not verified,
+   because the access was refused.
    The batch ceiling of 100 entries is from the product owner's experience, not a published figure.
 7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
    (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon. Check `docs/architecture/dead-letter-retention.md`.
