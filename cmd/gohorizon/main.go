@@ -122,6 +122,7 @@ func runService(path string, stdout, stderr io.Writer) int {
 		log.Error("authentication is not usable", "error", err)
 		return 1
 	}
+	defer func() { _ = store.Close() }()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
