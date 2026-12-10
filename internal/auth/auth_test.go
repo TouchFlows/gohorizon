@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -537,5 +538,36 @@ func TestNewRefusesAMalformedUserHash(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("a user whose hash cannot verify was accepted")
+	}
+}
+
+// TestAMachineIdentityWithoutAnExpiryWritesAnEmptyExpiry: a token that never expires must not be
+// written as a zero date. The field stays a string, empty meaning "no expiry".
+func TestAMachineIdentityWithoutAnExpiryWritesAnEmptyExpiry(t *testing.T) {
+	machine, err := json.Marshal(Identity{Name: "token ci (id)", Role: RoleViewer, Machine: true, Via: "ci"})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(machine, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if got["expires_at"] != "" {
+		t.Errorf("expires_at = %v, want the empty string", got["expires_at"])
+	}
+	for _, leaked := range []string{"Machine", "Via", "machine", "via"} {
+		if _, ok := got[leaked]; ok {
+			t.Errorf("%q is in the identity JSON; it is not part of the session answer", leaked)
+		}
+	}
+
+	expiry := time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC)
+	session, err := json.Marshal(Identity{Name: "alice", Role: RoleOperator, ExpiresAt: expiry})
+	if err != nil {
+		t.Fatalf("Marshal session: %v", err)
+	}
+	want, _ := json.Marshal(expiry)
+	if !strings.Contains(string(session), `"expires_at":`+string(want)) {
+		t.Errorf("a real expiry changed its form: %s", session)
 	}
 }

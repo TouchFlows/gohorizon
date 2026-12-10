@@ -107,6 +107,22 @@ type Identity struct {
 	Via string `json:"-"`
 }
 
+// MarshalJSON writes the identity the session endpoint and sign-in answer with. A machine token
+// without an expiry has a zero ExpiresAt, which would read as a date long past; it is written as
+// the empty string instead, so the field stays a string for the dashboard and a client can tell
+// it means "no expiry".
+func (i Identity) MarshalJSON() ([]byte, error) {
+	expires := ""
+	if !i.ExpiresAt.IsZero() {
+		expires = i.ExpiresAt.Format(time.RFC3339Nano)
+	}
+	return json.Marshal(struct {
+		Name      string `json:"user"`
+		Role      string `json:"role"`
+		ExpiresAt string `json:"expires_at"`
+	}{Name: i.Name, Role: i.Role, ExpiresAt: expires})
+}
+
 // Store verifies passwords and signs sessions. It holds no server state beyond the
 // revocation list, so a restart costs a re-sign-in only for users who signed out and
 // whose tokens had not yet expired.
