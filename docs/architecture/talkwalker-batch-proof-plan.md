@@ -197,9 +197,14 @@ counts them, so the comparison in §7 is like for like.
    a rate limit of 120 calls per minute per endpoint, counted per call, not per document. A batch with failed
    operations returns HTTP 200 with status code 49 in the body, so the connector must read each document's result.
    The product owner reports the limit as 120 per curl session, and that parallel requests on one access token are
-   allowed. The two readings differ, so the plan keeps both until a test settles them. The owner also reports that
-   Discord bots' logs on ns3038 show several upserts with different remaining-limit values; this was not verified,
-   because the access was refused.
+   allowed. The owner also reports that Discord bots' logs on ns3038 show several upserts with different
+   remaining-limit values. Checked on 2026-12-10: no log file on ns3038 records a remaining-limit value, so the logs
+   do not show it. A test burst (ten parallel calls on one token, Gameloft's test project, `provider: test`) returned
+   `X-RateLimit-Limit: 120, 120;w=60;comment="project"`, with `X-RateLimit-Remaining` between 117 and 119 and
+   `X-RateLimit-Reset: 38`. So the header counts calls per project per 60-second window, shared across parallel
+   calls, which matches neither the per-session reading nor the per-endpoint one. The remaining values came back out
+   of order, so other traffic on the project may share the counter. A 100-entry batch counts as one call, so the
+   window allows 12,000 documents a minute per project if the batch ceiling holds.
    The batch ceiling of 100 entries is from the product owner's experience, not a published figure.
 7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
    (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon. Check `docs/architecture/dead-letter-retention.md`.
