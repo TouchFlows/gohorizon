@@ -185,8 +185,12 @@ counts them, so the comparison in §7 is like for like.
 4. **Project refusals. Decided:** yes. GoHorizon reports a refusal to Nest through the HTTP API, because deactivation
    is a product action in Nest.
 5. **Ledger.** Not needed for correctness (§3.3). Drop it unless the repeat check in item 2 fails.
-6. **Document sizes.** Measure the real size of `body` in a staging copy of the bots database, before the 100-entry
-   case is trusted. The reported "never refused under 100" says nothing about bytes.
+6. **Document sizes.** Measured on 2026-12-10 from the local `connect_bots` copy of `talkwalker_upsert` (28,086 rows,
+   aggregates only). Body per row: median 656 bytes, p90 750, p99 1,004, max 5,378; 242 rows over 1 KB, 15 over 2 KB,
+   1 over 4 KB. A 100-row batch of bodies: average 66 KB, max 76 KB, against the 1 MiB envelope. A 3-row proof batch:
+   average 2 KB, max 6.8 KB. Not yet measured: the wrapped upload (the `{upsert: …}` envelope and gzip), and
+   production's own rows on ns3038, which this copy may not match. Talkwalker's documented per-request and per-document
+   limits are not yet checked. The reported "never refused under 100" says nothing about bytes.
 7. **Payload retention.** Document bodies sit in streams and the dead-letter stream. Projects that do not store bodies
    (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon. Check `docs/architecture/dead-letter-retention.md`.
 8. **Node.js SDK location.** Inside the gohorizon repo (`sdk/node`), or in the bots repo. Recommended: gohorizon, so
@@ -213,7 +217,7 @@ Each phase waits for approval.
 | Phase | Work | Changes behaviour or public API? |
 |---|---|---|
 | P0 | Approve this plan and §6 decisions 3 and 4 | No. Approved; decisions 3 and 4 recorded in §6 |
-| P1 | Repeat the upsert idempotency check with a recount and a title check, on a throwaway project (§6, item 2). Measure document sizes and check Talkwalker's size documentation (§6, item 6) | No |
+| P1 | Repeat the upsert idempotency check on a throwaway project (§6, item 2). Document sizes measured on the local copy (§6, item 6); still to do: the wrapped upload size and Talkwalker's documented limits | No |
 | P2 | Node.js producer SDK, with the same envelope tests as the PHP publisher (design §10.9 step D) | New SDK |
 | P3 | Batch primitive in `pkg/jobs` and the runner, with its tests (§5.1) | Public API |
 | P4 | Go Talkwalker connector: batch assembly, gzip, response classification, ledger, against a fake Talkwalker server | New package |
