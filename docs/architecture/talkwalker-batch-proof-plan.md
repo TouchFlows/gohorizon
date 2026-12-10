@@ -158,8 +158,10 @@ counts them, so the comparison in §7 is like for like.
 
 ## 6. Open decisions
 
-1. **Upload timeout and ClaimIdle.** Confirm the upload timeout is well below 5 minutes, or set `ClaimIdle` per
-   pipeline.
+1. **Upload timeout and ClaimIdle.** Decided: the Go connector's HTTP timeout is 60 seconds, against
+   `DefaultClaimIdle` of 5 minutes, so an upload cannot still be in flight when its entry is reclaimed. `ClaimIdle`
+   stays at the default. The bots app's current upload sets no timeout of its own (`nestjs-fetch` has none), so its
+   behaviour is not bounded by this decision; that path is replaced at P6.
 2. **Talkwalker upsert semantics.** Observed once; not yet repeated. The product owner reports the upsert is
    idempotent by URL. On 2026-12-09 one test URL was upserted three times to Gameloft's listening project, with
    `provider: test` and a body of `warplanetonline`: the same document twice, then once more with a changed title. All
