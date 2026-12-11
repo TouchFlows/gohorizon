@@ -33,6 +33,11 @@ const (
 	DefaultShutdownGrace = 30 * time.Second
 	// DefaultTimeoutSeconds bounds one attempt when the envelope asks for nothing else.
 	DefaultTimeoutSeconds = 300
+	// MaxBatchSize is the most entries one batch may hold. It is the working limit of the Talkwalker proof
+	// (docs/architecture/talkwalker-batch-proof-plan.md §4.3).
+	MaxBatchSize = 100
+	// minBlock is the shortest read a batch pipeline asks for: XREADGROUP treats a block of zero as no limit.
+	minBlock = time.Millisecond
 	// ackTimeout bounds the acknowledgement write itself, which must not be the caller's
 	// cancelled context: the whole point is that a finished job is not redelivered because the
 	// service stopped at that instant.
@@ -95,8 +100,18 @@ type Spec struct {
 	// Group is the consumer group's name, from keys.JobsGroup.
 	Group    string
 	Consumer string
-	// Handlers routes an envelope's handler name to its implementation.
+	// Handlers routes an envelope's handler name to its implementation. A batch pipeline takes
+	// BatchHandler instead, and Handlers must be empty.
 	Handlers map[string]jobs.Handler
+	// BatchHandler, when set, makes this a batch pipeline: its entries are held in batches of at most
+	// BatchSize and handed to it together (docs/architecture/talkwalker-batch-proof-plan.md §5.1).
+	BatchHandler jobs.BatchHandler
+	// BatchSize is the most entries one batch holds, from 1 to MaxBatchSize. Read and claim counts
+	// follow it in a batch pipeline, and Batch is not used.
+	BatchSize int
+	// BatchWait is how long the oldest entry of a partial batch waits for the batch to fill. It must be
+	// shorter than ClaimIdle, so an entry held for a batch is never reclaimed while it waits.
+	BatchWait time.Duration
 
 	Concurrency   int
 	Batch         int64
@@ -152,7 +167,11 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 	if spec.Consumer == "" {
 		return nil, errors.New("job runner requires a consumer name")
 	}
-	if len(spec.Handlers) == 0 {
+	if spec.BatchHandler != nil {
+		if len(spec.Handlers) > 0 {
+			return nil, errors.New("job runner is a batch pipeline: it takes a BatchHandler, not Handlers")
+		}
+	} else if len(spec.Handlers) == 0 {
 		return nil, errors.New("job runner requires at least one handler")
 	}
 	for name, handler := range spec.Handlers {
@@ -180,6 +199,20 @@ func New(streams Stream, spec Spec) (*Runner, error) {
 	}
 	if spec.TimeoutSeconds <= 0 {
 		spec.TimeoutSeconds = DefaultTimeoutSeconds
+	}
+	if spec.BatchHandler != nil {
+		if spec.BatchSize <= 0 || spec.BatchSize > MaxBatchSize {
+			return nil, fmt.Errorf("job runner batch size must be from 1 to %d, got %d", MaxBatchSize, spec.BatchSize)
+		}
+		if spec.BatchWait <= 0 {
+			return nil, errors.New("job runner batch wait must be positive")
+		}
+		if spec.BatchWait >= spec.ClaimIdle {
+			return nil, fmt.Errorf("job runner batch wait %s must be shorter than the claim idle %s, or a held entry is reclaimed", spec.BatchWait, spec.ClaimIdle)
+		}
+		if attempt := time.Duration(spec.TimeoutSeconds) * time.Second; attempt >= spec.ClaimIdle {
+			return nil, fmt.Errorf("job runner attempt timeout %s must be shorter than the claim idle %s, or a running batch is reclaimed", attempt, spec.ClaimIdle)
+		}
 	}
 	if spec.Logger == nil {
 		spec.Logger = slog.Default()
@@ -383,6 +416,11 @@ func (r *Runner) Stats() Stats {
 func (r *Runner) Run(ctx context.Context) {
 	r.loadCounts(ctx)
 	r.ensureGroup(ctx)
+	if r.spec.BatchHandler != nil {
+		r.runBatches(ctx)
+		r.log.Info("job runner stopped", "group", r.spec.Group, "handled", r.Stats().Handled)
+		return
+	}
 
 	backoff := minBackoff
 	var wg sync.WaitGroup
@@ -525,18 +563,8 @@ type payloadValidator interface {
 // another pipeline, a handler nobody registered, or a payload its handler refuses — and when a
 // handler returned nil.
 func (r *Runner) handle(message redis.StreamMessage) {
-	payload, ok := message.Fields["payload"]
+	envelope, payload, ok := r.admit(message)
 	if !ok {
-		r.discard(message.ID, "entry has no payload field")
-		return
-	}
-	envelope, err := jobs.Decode([]byte(payload))
-	if err != nil {
-		r.discard(message.ID, err.Error())
-		return
-	}
-	if envelope.Application != r.spec.Application || envelope.Pipeline != r.spec.Pipeline {
-		r.discard(message.ID, fmt.Sprintf("envelope belongs to %s/%s", envelope.Application, envelope.Pipeline))
 		return
 	}
 
@@ -569,6 +597,26 @@ func (r *Runner) handle(message redis.StreamMessage) {
 		return
 	}
 	r.recordHandled(handled)
+}
+
+// admit decodes an entry and checks it belongs to this pipeline. An entry that cannot run here is
+// discarded, and admit reports false.
+func (r *Runner) admit(message redis.StreamMessage) (jobs.Envelope, string, bool) {
+	payload, ok := message.Fields["payload"]
+	if !ok {
+		r.discard(message.ID, "entry has no payload field")
+		return jobs.Envelope{}, "", false
+	}
+	envelope, err := jobs.Decode([]byte(payload))
+	if err != nil {
+		r.discard(message.ID, err.Error())
+		return jobs.Envelope{}, "", false
+	}
+	if envelope.Application != r.spec.Application || envelope.Pipeline != r.spec.Pipeline {
+		r.discard(message.ID, fmt.Sprintf("envelope belongs to %s/%s", envelope.Application, envelope.Pipeline))
+		return jobs.Envelope{}, "", false
+	}
+	return envelope, payload, true
 }
 
 // discard acknowledges an entry a redelivery cannot help and counts it, in one script: the
@@ -611,14 +659,14 @@ func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payloa
 	r.count(func(s *Stats) { s.DeadLettered++ })
 }
 
-// ack acknowledges the delivery and counts it in one step, even when the caller has stopped:
+// ack acknowledges the deliveries and counts them in one step, even when the caller has stopped:
 // a finished job is not redelivered by a shutdown at that instant, and the count the step
 // writes is the one a restart keeps. A retried delivery whose first ack failed is counted
 // once, by the ack that succeeded.
-func (r *Runner) ack(id string) (int, error) {
+func (r *Runner) ack(ids ...string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
+	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, ids...)
 	if err != nil {
 		r.warn("jobs runner could not acknowledge a delivery", err)
 		return 0, err
