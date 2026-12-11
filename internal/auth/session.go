@@ -255,6 +255,15 @@ func (s *Store) Start(w http.ResponseWriter, r *http.Request, identity Identity)
 	return nil
 }
 
+// Close releases the machine token database the store holds. A store without machine tokens has
+// nothing to release, and a nil store is the disabled one, so both return nil.
+func (s *Store) Close() error {
+	if s == nil || s.tokens == nil {
+		return nil
+	}
+	return s.tokens.Close()
+}
+
 // End revokes the session the request carries and clears the cookie. Revoking keeps the
 // token from working until it expires even though it is a copy of a signed value; the
 // revocation list is memory, so it is lost on restart (docs/adr/0009).

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -538,6 +540,31 @@ func TestNewRefusesAMalformedUserHash(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("a user whose hash cannot verify was accepted")
+	}
+}
+
+// TestClosingTheStoreReleasesTheTokenDatabase: once the store is closed, the token database refuses
+// use, so the service's shutdown really releases the file rather than leaving it open for the process.
+func TestClosingTheStoreReleasesTheTokenDatabase(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	tokens := openTokensAt(t, filepath.Join(t.TempDir(), "gohorizon.db"), testInstance, &now)
+	store, err := New(Options{
+		Users:  map[string]User{"alice": {PasswordHash: mustHash(t, "s3cret")}},
+		Key:    []byte("0123456789abcdef0123456789abcdef"),
+		Tokens: tokens,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := tokens.List(context.Background()); err == nil {
+		t.Fatal("the token database still answers after the store was closed")
+	}
+	if err := (*Store)(nil).Close(); err != nil {
+		t.Fatalf("Close on the disabled (nil) store: %v", err)
 	}
 }
 
