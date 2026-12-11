@@ -158,8 +158,10 @@ counts them, so the comparison in §7 is like for like.
 
 ## 6. Open decisions
 
-1. **Upload timeout and ClaimIdle.** Confirm the upload timeout is well below 5 minutes, or set `ClaimIdle` per
-   pipeline.
+1. **Upload timeout and ClaimIdle.** Decided: the Go connector's HTTP timeout is 60 seconds, against
+   `DefaultClaimIdle` of 5 minutes, so an upload cannot still be in flight when its entry is reclaimed. `ClaimIdle`
+   stays at the default. The bots app's current upload sets no timeout of its own (`nestjs-fetch` has none), so its
+   behaviour is not bounded by this decision; that path is replaced at P6.
 2. **Talkwalker upsert semantics.** Observed once; not yet repeated. The product owner reports the upsert is
    idempotent by URL. On 2026-12-09 one test URL was upserted three times to Gameloft's listening project, with
    `provider: test` and a body of `warplanetonline`: the same document twice, then once more with a changed title. All
@@ -184,7 +186,7 @@ counts them, so the comparison in §7 is like for like.
    and `accessToken` from it. Ops provisions the read-only account, and the credential is not committed.
 4. **Project refusals. Decided:** yes. GoHorizon reports a refusal to Nest through the HTTP API, because deactivation
    is a product action in Nest.
-5. **Ledger.** Not needed for correctness (§3.3). Drop it unless the repeat check in item 2 fails.
+5. **Ledger.** Decided: dropped. It is not needed for correctness (§3.3), and the repeat checks in item 2 passed.
 6. **Document sizes.** Measured on 2026-12-10 from the local `connect_bots` copy of `talkwalker_upsert` (28,086 rows,
    aggregates only). Body per row: median 656 bytes, p90 750, p99 1,004, max 5,378; 242 rows over 1 KB, 15 over 2 KB,
    1 over 4 KB. A 100-row batch of bodies: average 66 KB, max 76 KB, against the 1 MiB envelope. A 3-row proof batch:
@@ -215,8 +217,8 @@ counts them, so the comparison in §7 is like for like.
    trimming as a default, so the 7-day purge needs an explicit exception and a mechanism, not just a number. Until it
    exists, the operator purge under ADR 0017 is the only way to remove them. Projects that do not store bodies
    (`STORE_TALKWALKER_UPSERT`) need the same purge in GoHorizon.
-8. **Node.js SDK location.** Inside the gohorizon repo (`sdk/node`), or in the bots repo. Recommended: gohorizon, so
-   the wire contract stays in one place.
+8. **Node.js SDK location.** Decided: inside the gohorizon repo at `sdk/node`, so the wire contract stays in one
+   place.
 
 ## 7. Acceptance criteria
 

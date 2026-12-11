@@ -17,3 +17,6 @@ deployments/secrets/*.dsn
 packages/laravel/.phpunit.result.cache
 
 /.freebuff
+
+# Node.js producer SDK installs
+/sdk/node/node_modules/

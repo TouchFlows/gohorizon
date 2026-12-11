@@ -1,0 +1,16 @@
+{
+  "name": "@gohorizon/publisher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Publishes jobs to a GoHorizon job stream (protocol v1).",
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ioredis": "^5.8.2"
+  }
+}

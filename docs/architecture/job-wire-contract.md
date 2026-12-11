@@ -13,7 +13,8 @@ in the repository only.
 **Covered:** protocol v1 as specified in §§1 to 8 and §11: the stream key and field, the envelope fields and rules in
 §2, the limits in §3, and the two rejection classes in §4. The exported identifiers of `pkg/jobs`: `Version`,
 `MaxPayloadBytes`, `MaxIdempotencyKeyLength`, `Limits`, `Envelope`, `Decode`, `Envelope.Validate`, `Envelope.Timeout`,
-`Handler` and `HandlerFunc`. The payload schemas in `pkg/jobs/schemas/`.
+`Handler` and `HandlerFunc`, and the batch types `BatchHandler`, `Outcome` and `Result` with its values `Ack`, `Retry` and
+`Discard` (`pkg/jobs/batch.go`). The payload schemas in `pkg/jobs/schemas/`.
 
 **Not covered:** `internal/` packages; a handler's payload beyond its schema (§7); the wording of operator surfaces (§8);
 and the known gaps in §9 until a decision changes them.
