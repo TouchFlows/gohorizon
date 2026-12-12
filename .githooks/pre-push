@@ -10,7 +10,9 @@ fi
 # rebuilt machine has it. A branch cut before it moved there has no such file:
 # those pushes use the copy installed on this machine, and the checkout's copy
 # wins whenever both exist.
-FALLBACK="/mnt/docker/act/bin/gohorizon-ci"
+# The gates run this hook against a stub runner, so the fallback can be pointed
+# elsewhere for that case; the default is the copy installed on this machine.
+FALLBACK="${LOCAL_CI_FALLBACK:-/mnt/docker/act/bin/gohorizon-ci}"
 RUNNER="$(git rev-parse --show-toplevel 2>/dev/null || echo .)/scripts/local-ci.sh"
 if [ ! -x "$RUNNER" ]; then
     RUNNER="$FALLBACK"

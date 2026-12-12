@@ -124,6 +124,11 @@ echo "PASS: gofmt"
 step "Go vet"
 go vet ./...
 
+# The hook picks between the checkout's runner and the machine copy, and both
+# choices end in a green run, so the choice itself is judged here.
+step "The pre-push hook's choice of runner"
+bash scripts/test-pre-push-hook.sh
+
 if [[ "$SCOPE" == "docs" ]]; then
     step "Markdown-only push: rules and runbook checks"
     "$PROMTOOL" check rules deployments/prometheus/gohorizon.rules.yml

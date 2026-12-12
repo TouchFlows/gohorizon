@@ -116,6 +116,7 @@ warning so the bypass stays visible.
 
 A branch cut before the runner moved into the repository has no `scripts/local-ci.sh`. The hook
 then runs the copy installed on this machine, and the checkout's copy wins whenever both exist.
+`scripts/test-pre-push-hook.sh` proves both choices with a stub runner, and the gate and CI run it.
 
 ### Before submitting a change
 
