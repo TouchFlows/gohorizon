@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+if [ "${SKIP_LOCAL_CI:-0}" = "1" ]; then
+    echo "WARNING: Local CI explicitly bypassed (SKIP_LOCAL_CI=1)." >&2
+    exit 0
+fi
+
+# The runner lives in the repository, at scripts/local-ci.sh, so a clone or a
+# rebuilt machine has it. A branch cut before it moved there has no such file:
+# those pushes use the copy installed on this machine, and the checkout's copy
+# wins whenever both exist.
+FALLBACK="/mnt/docker/act/bin/gohorizon-ci"
+RUNNER="$(git rev-parse --show-toplevel 2>/dev/null || echo .)/scripts/local-ci.sh"
+if [ ! -x "$RUNNER" ]; then
+    RUNNER="$FALLBACK"
+fi
+
+if [ ! -x "$RUNNER" ]; then
+    echo "ERROR: GoHorizon local CI runner not found: $RUNNER" >&2
+    exit 1
+fi
+
+# Git passes the refs being pushed on stdin. The runner reads them from
+# PUSH_REFS; PIPED marks that they came from a push rather than a manual run.
+PUSH_REFS="$(cat)"
+export PUSH_REFS
+export PIPED=yes
+
+echo "Local CI runner: $RUNNER"
+exec "$RUNNER"
