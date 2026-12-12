@@ -97,6 +97,26 @@ promtool test rules deployments/prometheus/gohorizon.rules.test.yml
 CI checks them with Prometheus 3.16.0, so a rule written for a much newer Prometheus may pass
 locally and fail there.
 
+### Pre-push local CI
+
+The repository carries the local gate as `scripts/local-ci.sh` and the hook that runs it as
+`.githooks/pre-push`. Git reads `.githooks` only when `core.hooksPath` points at it, and that
+setting is per clone and cannot be committed, so run this once after cloning:
+
+```sh
+git config core.hooksPath .githooks
+git config --get core.hooksPath    # must print .githooks
+```
+
+Every push then runs the full gate above before the objects leave the machine, and it tests the
+commit being pushed in a fresh worktree. It needs the toolchain from this page, Redis on
+`127.0.0.1:6379`, and Docker, because it starts a MariaDB container on `127.0.0.1:3307` for the
+job-plane tests. Add `SKIP_LOCAL_CI=1` to a push command to bypass it deliberately; that prints a
+warning so the bypass stays visible.
+
+A branch cut before the runner moved into the repository has no `scripts/local-ci.sh`. The hook
+then runs the copy installed on this machine, and the checkout's copy wins whenever both exist.
+
 ### Before submitting a change
 
 - Run the commands above that cover what you changed.
