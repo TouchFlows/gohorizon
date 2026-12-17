@@ -225,6 +225,20 @@ type Supervisor struct {
 
 type Balance struct {
 	Strategy string `yaml:"strategy"`
+	// The fields below apply to "simple" and "auto" only (docs/adr/0021).
+	// TimeToClear is the number of seconds the pool should need to clear its backlog.
+	TimeToClear int `yaml:"time_to_clear"`
+	// MaxShift is the most workers one decision adds or removes.
+	MaxShift int `yaml:"max_shift"`
+	// Cooldown is the number of seconds the pool holds after a change.
+	Cooldown int `yaml:"cooldown"`
+	// DefaultRuntimeMS is the job duration assumed for a queue with no metrics history.
+	DefaultRuntimeMS int `yaml:"default_runtime_ms"`
+}
+
+// Balanced reports whether the pool size moves between workers.min and workers.max.
+func (b Balance) Balanced() bool {
+	return b.Strategy == "simple" || b.Strategy == "auto"
 }
 
 type Workers struct {
@@ -252,6 +266,12 @@ const (
 	DefaultMemory         = Memory("128")
 	DefaultShutdownGrace  = 120
 	DefaultRestartBackoff = 5
+
+	// Balancing defaults (docs/adr/0021).
+	DefaultTimeToClear = 60
+	DefaultMaxShift    = 1
+	DefaultCooldown    = 30
+	DefaultRuntimeMS   = 1000
 
 	// DefaultSessionHours bounds a sign-in for a day when the configuration is silent.
 	DefaultSessionHours = 12
@@ -361,6 +381,20 @@ func (c *Config) normalize() {
 			}
 			if sup.Balance.Strategy == "" {
 				sup.Balance.Strategy = "fixed"
+			}
+			if sup.Balance.Balanced() {
+				if sup.Balance.TimeToClear == 0 {
+					sup.Balance.TimeToClear = DefaultTimeToClear
+				}
+				if sup.Balance.MaxShift == 0 {
+					sup.Balance.MaxShift = DefaultMaxShift
+				}
+				if sup.Balance.Cooldown == 0 {
+					sup.Balance.Cooldown = DefaultCooldown
+				}
+				if sup.Balance.DefaultRuntimeMS == 0 {
+					sup.Balance.DefaultRuntimeMS = DefaultRuntimeMS
+				}
 			}
 		}
 	}
