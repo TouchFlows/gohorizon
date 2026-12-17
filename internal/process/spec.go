@@ -14,6 +14,8 @@ import (
 // assembled as an array and executed directly: no shell, no string concatenation
 // (handoff §7.1, §13 command-injection requirement).
 type LaunchSpec struct {
+	// Kind is "queue" (or empty) for `queue:work`, or "stream" for `gohorizon:consume`, whose Queue is the pipeline.
+	Kind       string
 	PHP        string
 	Artisan    string
 	Dir        string
@@ -34,6 +36,11 @@ type LaunchSpec struct {
 	Env []string
 }
 
+const (
+	KindQueue  = "queue"
+	KindStream = "stream"
+)
+
 var (
 	workerNameRE = regexp.MustCompile(`^gohorizon:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9]{8}$`)
 	safeArgRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
@@ -51,8 +58,17 @@ func workerNamePrefix(application, environment, supervisor string) string {
 	return fmt.Sprintf("gohorizon:%s:%s:%s:", application, environment, supervisor)
 }
 
+// StreamCommand is the artisan command a stream worker runs: the PHP consumer of the job wire contract. It
+// takes the pipeline as its argument, and the worker name as --name, which is also its consumer name in the group.
+const StreamCommand = "gohorizon:consume"
+
 // Args renders the argv passed to the PHP binary.
 func (s LaunchSpec) Args() []string {
+	if s.Kind == KindStream {
+		// queue:work's options do not apply: the consumer finishes the batch it holds and exits on
+		// queue:restart or SIGTERM, and the envelope carries its own timeout and attempts.
+		return []string{s.Artisan, StreamCommand, s.Queue, "--name=" + s.Name}
+	}
 	args := []string{
 		s.Artisan,
 		"queue:work",
@@ -97,6 +113,9 @@ func (s LaunchSpec) Validate() error {
 	}
 	if !safeArgRE.MatchString(s.Connection) {
 		add("connection: %q must be a queue connection name", s.Connection)
+	}
+	if s.Kind != "" && s.Kind != KindQueue && s.Kind != KindStream {
+		add("kind: %q must be %q or %q", s.Kind, KindQueue, KindStream)
 	}
 	if !safeArgRE.MatchString(s.Queue) {
 		add("queue: %q must be a single queue name", s.Queue)

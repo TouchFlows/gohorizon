@@ -212,11 +212,16 @@ type Pipeline struct {
 }
 
 type Supervisor struct {
-	ID      string   `yaml:"id"`
-	Queues  []string `yaml:"queues"`
-	Balance Balance  `yaml:"balance"`
-	Workers Workers  `yaml:"workers"`
-	Worker  Worker   `yaml:"worker"`
+	ID string `yaml:"id"`
+	// Kind is what each worker runs: "queue" (the default) runs `artisan queue:work` on a Laravel queue, "stream"
+	// runs `artisan gohorizon:consume` on a job wire contract pipeline (docs/architecture/job-wire-contract.md).
+	Kind   string   `yaml:"kind"`
+	Queues []string `yaml:"queues"`
+	// Pipelines are the job streams a "stream" supervisor's workers consume, allocated to slots as queues are.
+	Pipelines []string `yaml:"pipelines"`
+	Balance   Balance  `yaml:"balance"`
+	Workers   Workers  `yaml:"workers"`
+	Worker    Worker   `yaml:"worker"`
 	// ShutdownGrace is the number of seconds between SIGTERM and SIGKILL.
 	ShutdownGrace int `yaml:"shutdown_grace"`
 	// RestartBackoff is the base number of seconds before restarting a crashed worker.
@@ -362,6 +367,9 @@ func (c *Config) normalize() {
 			if sup.Balance.Strategy == "" {
 				sup.Balance.Strategy = "fixed"
 			}
+			if sup.Kind == "" {
+				sup.Kind = SupervisorKindQueue
+			}
 		}
 	}
 }
@@ -388,6 +396,19 @@ func (c *Config) NativeApplications() []*Application {
 		}
 	}
 	return apps
+}
+
+const (
+	SupervisorKindQueue  = "queue"
+	SupervisorKindStream = "stream"
+)
+
+// Lanes is what the supervisor allocates its worker slots over: its queues, or its pipelines for a stream supervisor.
+func (s *Supervisor) Lanes() []string {
+	if s.Kind == SupervisorKindStream {
+		return s.Pipelines
+	}
+	return s.Queues
 }
 
 func (s *Supervisor) ShutdownGraceDuration() time.Duration {

@@ -94,3 +94,19 @@ applications:
         # job in flight. Validation enforces this.
         shutdown_grace: 120
         restart_backoff: 5
+
+      # A stream supervisor runs `php artisan gohorizon:consume <pipeline> --name=<worker>` instead of
+      # queue:work: the PHP consumer of the job wire contract (docs/architecture/job-wire-contract.md). The
+      # application must provide that command. queue:work's options (sleep, tries, memory, max_jobs,
+      # max_time, rest, backoff) do not apply; the envelope carries its own timeout and attempts, and the
+      # consumer stops between batches on queue:restart or SIGTERM. worker.timeout still bounds
+      # shutdown_grace, so set it to the longest envelope timeout.
+      # - id: galera-stream
+      #   kind: stream
+      #   pipelines: [galera]
+      #   workers:
+      #     min: 2
+      #     max: 2
+      #   worker:
+      #     timeout: 120
+      #   shutdown_grace: 150
