@@ -651,3 +651,47 @@ func TestManagerResizeWeightsAllocationWithoutMovingWorkers(t *testing.T) {
 		t.Fatalf("workers by queue = %v, want one each: a queue keeps its last worker", got)
 	}
 }
+
+func TestManagerAdoptsAStreamWorkerAndReadsItsPipeline(t *testing.T) {
+	spec := helperSpec(t, "run", 1, 2*time.Second, 20*time.Millisecond)
+	spec.Launch.Kind = KindStream
+	spec.Queues = []string{"galera"}
+
+	// A stream worker left behind by a previous GoHorizon, with no journal entry: it is found by its --name
+	// prefix, and its pipeline is the argument after gohorizon:consume, since it has no --queue flag.
+	launch := spec.Launch
+	launch.Queue = "galera"
+	launch.Name = WorkerName(spec.ApplicationID, spec.Environment, spec.SupervisorID, "bbbbbbbb")
+	cmd := launch.Command()
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start pre-existing worker: %v", err)
+	}
+	pid := cmd.Process.Pid
+	reaped := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(reaped)
+	}()
+	t.Cleanup(func() {
+		_ = signalKillGroup(pid)
+		<-reaped
+	})
+
+	manager, cancel, done := startManager(t, spec)
+
+	waitFor(t, 5*time.Second, func() bool {
+		stats := manager.Snapshot()
+		return len(stats.Workers) == 1 && stats.Workers[0].Adopted
+	}, "adoption of the existing stream worker")
+
+	worker := manager.Snapshot().Workers[0]
+	if worker.PID != pid || worker.Queue != "galera" {
+		t.Fatalf("adopted pid %d queue %q, want pid %d queue galera", worker.PID, worker.Queue, pid)
+	}
+	if count := countWorkersWithName(t, launch.Name); count != 1 {
+		t.Fatalf("found %d processes with name %s, want exactly 1", count, launch.Name)
+	}
+
+	cancel()
+	<-done
+}

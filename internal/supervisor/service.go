@@ -385,6 +385,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			Environment:   app.Environment,
 			SupervisorID:  sup.ID,
 			Launch: process.LaunchSpec{
+				Kind:       sup.Kind,
 				PHP:        app.PHP,
 				Artisan:    app.Artisan,
 				Dir:        app.Path,
@@ -398,7 +399,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 				Rest:       sup.Worker.Rest,
 				Backoff:    sup.Worker.Backoff,
 			},
-			Queues:         sup.Queues,
+			Queues:         sup.Lanes(),
 			Desired:        sup.Workers.Min,
 			ShutdownGrace:  sup.ShutdownGraceDuration(),
 			RestartBackoff: sup.RestartBackoffDuration(),
@@ -1142,6 +1143,11 @@ func configuredQueues(app *config.Application) []string {
 	seen := make(map[string]bool)
 	var queues []string
 	for _, sup := range app.Supervisors {
+		// A stream supervisor's pipelines are not Laravel queues; reading a list of that name would report the
+		// depth of an unrelated queue (the galera pipeline and the galera queue share a name in production).
+		if sup.Kind == config.SupervisorKindStream {
+			continue
+		}
 		for _, queue := range sup.Queues {
 			if !seen[queue] {
 				seen[queue] = true
@@ -1516,12 +1522,12 @@ func unservedQueues(queues []string, workers int) []string {
 // silently serves half its list is a configuration mistake nobody would notice
 // (docs/adr/0005).
 func warnIfShortPool(log *slog.Logger, sup *config.Supervisor) {
-	unserved := unservedQueues(sup.Queues, sup.Workers.Min)
+	unserved := unservedQueues(sup.Lanes(), sup.Workers.Min)
 	if len(unserved) == 0 {
 		return
 	}
 	log.Warn("pool is shorter than its queue list; these queues get no worker of their own",
-		"supervisor", sup.ID, "workers", sup.Workers.Min, "queues", len(sup.Queues),
+		"supervisor", sup.ID, "workers", sup.Workers.Min, "queues", len(sup.Lanes()),
 		"unserved", strings.Join(unserved, ","))
 }
 

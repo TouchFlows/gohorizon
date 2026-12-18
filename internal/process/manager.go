@@ -732,13 +732,17 @@ func (m *Manager) adopt() {
 			continue
 		}
 		uuid := strings.TrimPrefix(name, prefix)
+		queue := info.Flag("queue")
+		if queue == "" {
+			queue = info.ArgAfter(StreamCommand)
+		}
 		candidates = append(candidates, candidate{
 			rec: Record{
 				ApplicationID: m.spec.ApplicationID,
 				Environment:   m.spec.Environment,
 				SupervisorID:  m.spec.SupervisorID,
 				UUID:          uuid,
-				Queue:         info.Flag("queue"),
+				Queue:         queue,
 				Name:          name,
 				PID:           info.PID,
 				StartTicks:    info.StartTicks,

@@ -2936,3 +2936,15 @@ func deadPage(entries []redis.DeadEntry, before string, count int64) []redis.Dea
 	}
 	return entries[start:end]
 }
+
+func TestConfiguredQueuesLeavesOutStreamPipelines(t *testing.T) {
+	// In production the galera pipeline and the galera Laravel queue share a name: the depth sampler must read the
+	// queue for the queue supervisor and never treat the stream supervisor's pipeline as one.
+	app := &config.Application{Supervisors: []config.Supervisor{
+		{ID: "galera-supervisor", Kind: config.SupervisorKindQueue, Queues: []string{"galera"}},
+		{ID: "galera-stream", Kind: config.SupervisorKindStream, Pipelines: []string{"galera", "ingest"}},
+	}}
+	if got := strings.Join(configuredQueues(app), ","); got != "galera" {
+		t.Errorf("configuredQueues = %q, want only the Laravel queue galera", got)
+	}
+}
