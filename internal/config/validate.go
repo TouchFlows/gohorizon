@@ -228,8 +228,33 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			seenSupervisors[sup.ID] = label
 		}
 
-		if len(sup.Queues) == 0 {
-			errs.add("%s.queues: at least one queue is required", supLabel)
+		switch sup.Kind {
+		case SupervisorKindQueue:
+			if len(sup.Queues) == 0 {
+				errs.add("%s.queues: at least one queue is required", supLabel)
+			}
+			if len(sup.Pipelines) > 0 {
+				errs.add("%s.pipelines: only a supervisor of kind \"stream\" consumes pipelines; this one runs queue:work", supLabel)
+			}
+		case SupervisorKindStream:
+			if len(sup.Pipelines) == 0 {
+				errs.add("%s.pipelines: a supervisor of kind \"stream\" needs at least one pipeline", supLabel)
+			}
+			if len(sup.Queues) > 0 {
+				errs.add("%s.queues: a supervisor of kind \"stream\" consumes pipelines, not queues", supLabel)
+			}
+			seenPipelines := map[string]bool{}
+			for _, p := range sup.Pipelines {
+				if !slugRE.MatchString(p) {
+					errs.add("%s.pipelines: %q is not a valid pipeline name (lowercase letters, digits and dashes)", supLabel, p)
+				}
+				if seenPipelines[p] {
+					errs.add("%s.pipelines: %q is listed twice", supLabel, p)
+				}
+				seenPipelines[p] = true
+			}
+		default:
+			errs.add("%s.kind: unknown kind %q (\"queue\" or \"stream\")", supLabel, sup.Kind)
 		}
 		seenQueues := map[string]bool{}
 		for _, q := range sup.Queues {
