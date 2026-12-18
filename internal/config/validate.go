@@ -268,11 +268,26 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 
 		switch sup.Balance.Strategy {
-		case "fixed":
-		case "simple", "auto":
-			errs.add("%s.balance.strategy: %q is not implemented yet; Milestone 4 adds balancing, v1 supports \"fixed\"", supLabel, sup.Balance.Strategy)
+		case "fixed", "simple", "auto":
 		default:
-			errs.add("%s.balance.strategy: unknown strategy %q (v1 supports \"fixed\")", supLabel, sup.Balance.Strategy)
+			errs.add("%s.balance.strategy: unknown strategy %q (\"fixed\", \"simple\" or \"auto\")", supLabel, sup.Balance.Strategy)
+		}
+		if b := sup.Balance; b.Balanced() {
+			if sup.Workers.Min < 1 {
+				errs.add("%s.workers.min: must be at least 1 under the %s strategy; a pool that may reach zero leaves its queues unserved (docs/adr/0021)", supLabel, b.Strategy)
+			}
+			if b.MaxShift < 1 || (sup.Workers.Max > 0 && b.MaxShift > sup.Workers.Max) {
+				errs.add("%s.balance.max_shift: must be between 1 and workers.max (%d)", supLabel, sup.Workers.Max)
+			}
+			if b.TimeToClear < 1 {
+				errs.add("%s.balance.time_to_clear: must be at least 1 second", supLabel)
+			}
+			if b.Cooldown < 0 {
+				errs.add("%s.balance.cooldown: must be zero or positive", supLabel)
+			}
+			if b.DefaultRuntimeMS < 1 {
+				errs.add("%s.balance.default_runtime_ms: must be at least 1", supLabel)
+			}
 		}
 
 		if sup.Workers.Max <= 0 {
@@ -289,7 +304,7 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		} else if sup.Balance.Strategy == "fixed" && sup.Workers.Min != sup.Workers.Max {
 			// fixed runs exactly min workers, so a larger max would accept a pool that can
 			// never grow. It becomes meaningful when balancing arrives.
-			errs.add("%s.workers: max (%d) must equal min (%d) under the fixed strategy, which runs exactly min workers; scaling arrives with balancing in Milestone 4",
+			errs.add("%s.workers: max (%d) must equal min (%d) under the fixed strategy, which runs exactly min workers; use \"simple\" or \"auto\" to let the pool grow (docs/adr/0021)",
 				supLabel, sup.Workers.Max, sup.Workers.Min)
 		}
 

@@ -144,6 +144,9 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// balancers are the supervisors whose pool follows the load (docs/adr/0021). Only the queue sampler reads
+	// and updates them, so they need no lock.
+	balancers []*balancer
 	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
 	// They are started and stopped with the managers and hold no lock of their own.
 	pipelines []*jobs.Runner
@@ -408,6 +411,9 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
 		}
 		s.managers = append(s.managers, manager)
+		if sup.Balance.Balanced() {
+			s.balancers = append(s.balancers, newBalancer(sup, manager))
+		}
 	}
 
 	// The native job runtime (docs/adr/0015). The guard runs before a runner exists, so a
@@ -1065,6 +1071,7 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	if recovered {
 		s.log.Info("queue depth inspection recovered")
 	}
+	s.balancePools(ctx, depths)
 }
 
 // inspectRefusal is the descriptor's reason when queue depth must not be read at all, or "" when

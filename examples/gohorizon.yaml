@@ -70,13 +70,19 @@ applications:
           - emails
           - notifications
 
-        # v1 supports "fixed" only. Milestone 4 adds simple/auto balancing.
+        # "fixed" runs exactly workers.min. "simple" and "auto" move the pool between
+        # workers.min and workers.max with the backlog (docs/adr/0021): simple keeps
+        # the round robin below, auto gives new workers to the queue with the most
+        # work per worker. Their settings, with defaults:
+        #   time_to_clear: 60        seconds the pool should need to clear its backlog
+        #   max_shift: 1             workers added or removed per decision
+        #   cooldown: 30             seconds between two changes
+        #   default_runtime_ms: 1000 job duration assumed without metrics history
         balance:
           strategy: fixed
 
         # Fixed allocation runs exactly this many workers, one queue per slot, so max
-        # must match min. Validation rejects a larger max; balancing (Milestone 4) is
-        # what makes it mean something.
+        # must match min. Under simple or auto, min (at least 1) and max bound the pool.
         workers:
           min: 3
           max: 3

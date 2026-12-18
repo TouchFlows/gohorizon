@@ -562,6 +562,96 @@ func countWorkersWithName(t *testing.T, name string) int {
 	return count
 }
 
+func runningByQueue(stats Stats) map[string]int {
+	counts := map[string]int{}
+	for _, w := range stats.Workers {
+		if w.State == StateRunning {
+			counts[w.Queue]++
+		}
+	}
+	return counts
+}
+
+func TestManagerResizeGrowsAndShrinksGracefully(t *testing.T) {
+	spec := helperSpec(t, "run", 1, 2*time.Second, 20*time.Millisecond)
+	spec.Queues = []string{"default", "emails"}
+	manager, cancel, done := startManager(t, spec)
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, 5*time.Second, func() bool { return manager.Snapshot().Running == 1 }, "the initial worker")
+
+	// Growing without weights keeps the round robin of ADR 0005.
+	manager.Resize(3, nil)
+	waitFor(t, 5*time.Second, func() bool { return manager.Snapshot().Running == 3 }, "three workers after growing")
+	if got := runningByQueue(manager.Snapshot()); got["default"] != 2 || got["emails"] != 1 {
+		t.Fatalf("workers by queue = %v, want default 2 and emails 1", got)
+	}
+	if desired := manager.Snapshot().Desired; desired != 3 {
+		t.Fatalf("desired = %d, want 3", desired)
+	}
+
+	// Shrinking stops the removed workers with SIGTERM: the helper exits 0 on it, so they are gone well within
+	// the grace, and they are not restarted.
+	var removed []int
+	for _, w := range manager.Snapshot().Workers {
+		if w.Slot >= 1 {
+			removed = append(removed, w.PID)
+		}
+	}
+	manager.Resize(1, nil)
+	if desired := manager.Snapshot().Desired; desired != 1 {
+		t.Fatalf("desired = %d right after shrinking, want 1", desired)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		stats := manager.Snapshot()
+		return stats.Running == 1 && len(stats.Workers) == 1
+	}, "one worker after shrinking, with the removed ones forgotten")
+	for _, pid := range removed {
+		waitFor(t, 3*time.Second, func() bool {
+			_, err := Probe(pid)
+			return errors.Is(err, ErrProcessGone)
+		}, "a removed worker to exit")
+	}
+	if escalations := manager.Snapshot().Escalations; escalations != 0 {
+		t.Errorf("escalations = %d, want 0: a removed worker is stopped gracefully", escalations)
+	}
+}
+
+func TestManagerResizeWeightsAllocationWithoutMovingWorkers(t *testing.T) {
+	spec := helperSpec(t, "run", 2, 2*time.Second, 20*time.Millisecond)
+	spec.Queues = []string{"default", "galera"}
+	manager, cancel, done := startManager(t, spec)
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, 5*time.Second, func() bool { return manager.Snapshot().Running == 2 }, "one worker per queue")
+	pids := map[int]bool{}
+	for _, w := range manager.Snapshot().Workers {
+		pids[w.PID] = true
+	}
+
+	// galera has nine times the work: both new workers go to it.
+	manager.Resize(4, map[string]float64{"default": 1, "galera": 9})
+	waitFor(t, 5*time.Second, func() bool { return manager.Snapshot().Running == 4 }, "four workers")
+	if got := runningByQueue(manager.Snapshot()); got["default"] != 1 || got["galera"] != 3 {
+		t.Fatalf("workers by queue = %v, want default 1 and galera 3", got)
+	}
+	for _, w := range manager.Snapshot().Workers {
+		if w.Slot < 2 && !pids[w.PID] {
+			t.Fatalf("slot %d was restarted (pid %d); growing must not touch running workers", w.Slot, w.PID)
+		}
+	}
+
+	// Now default is the busy one: shrinking takes from galera, and never default's only worker.
+	manager.Resize(2, map[string]float64{"default": 9, "galera": 1})
+	waitFor(t, 5*time.Second, func() bool {
+		stats := manager.Snapshot()
+		return stats.Running == 2 && len(stats.Workers) == 2
+	}, "two workers after shrinking")
+	if got := runningByQueue(manager.Snapshot()); got["default"] != 1 || got["galera"] != 1 {
+		t.Fatalf("workers by queue = %v, want one each: a queue keeps its last worker", got)
+	}
+}
+
 func TestManagerAdoptsAStreamWorkerAndReadsItsPipeline(t *testing.T) {
 	spec := helperSpec(t, "run", 1, 2*time.Second, 20*time.Millisecond)
 	spec.Launch.Kind = KindStream

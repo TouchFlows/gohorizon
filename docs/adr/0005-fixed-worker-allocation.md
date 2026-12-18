@@ -1,6 +1,7 @@
 # ADR 0005 — Fixed allocation binds one worker to one queue
 
-**Status:** accepted (Milestone 1)
+**Status:** accepted (Milestone 1). Items 3 and 4 are superseded by docs/adr/0021, which implements `simple` and
+`auto`; the one-worker-one-queue rule stands.
 **Implements:** handoff §9 phase 1, and its warning about identical multi-queue pools.
 
 ## Context
