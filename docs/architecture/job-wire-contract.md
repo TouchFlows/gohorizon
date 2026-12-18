@@ -103,7 +103,9 @@ An entry whose handler returns nil is acknowledged after the handler's write com
 
 ## 6. Dead-letter behaviour
 
-When the runner dead-letters an entry, one Redis script (`deadLetterScript`, `internal/redis/jobs.go`):
+When the runner dead-letters an entry, one Redis script (`docs/architecture/contract/dead-letter.lua`, the text the
+runner runs; a test in `internal/redis` keeps the two identical). Every consumer of a job stream runs this text, in any
+language, when it dead-letters an entry:
 
 1. checks the entry is still pending for the group and has reached `max_attempts`;
 2. copies the entry, with its payload, to `gohorizon:…:jobs:{pipeline}:dead`, recording `source_id`, `attempts` and
