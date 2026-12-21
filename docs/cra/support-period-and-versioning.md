@@ -44,13 +44,14 @@ the binary from release artifacts.
 Proposed update guidance for the commercial edition:
 
 1. Take the new binary from the official release channel.
-2. Verify the published checksum or signature (signing process not yet defined).
+2. Verify the `SHA256SUMS` signature and every artifact hash with `cragate verify` (see `release-signing-key.md`).
 3. Stop the service or replace the binary and restart under the service manager.
 4. Run `gohorizon validate -config <path>` and check `/api/v1/health` for the new
    version.
 
-**OPEN (engineering/business):** define artifact signing, checksums, release channel,
-supported upgrade path, and whether an automated update mechanism is offered.
+**OPEN (engineering/business):** provision the signing key and fingerprint, define the
+release channel, supported upgrade path, and whether an automated update mechanism is
+offered.
 
 ## 4. Security advisories
 

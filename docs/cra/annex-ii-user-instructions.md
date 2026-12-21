@@ -56,20 +56,47 @@ internet.
 - Back up the storage directory and configuration according to your own policy.
 - Sign in only over HTTPS. Sign out of shared browsers.
 
-## 5. Updates and support
+## 5. Verify release artifacts
+
+Every release ships with `SHA256SUMS`, a detached signature `SHA256SUMS.sig`, the
+binary, SBOM, manifest and CRA evidence files. Verify the signature and every hash
+before you install the release.
+
+1. Get the public key and its fingerprint from the official repository:
+   `docs/cra/release-signing-public-key.pem` and
+   `docs/cra/release-signing-public-key.fingerprint`.
+2. Compare the fingerprint with the value published in the release notes. Do not
+   trust a key whose fingerprint does not match.
+3. In the folder that contains the downloaded artifacts, run:
+
+   ```sh
+   go run ./cmd/cragate verify \
+     -checksums dist/SHA256SUMS \
+     -signature dist/SHA256SUMS.sig \
+     -public-key docs/cra/release-signing-public-key.pem \
+     -fingerprint "<expected fingerprint from the repository>"
+   ```
+
+   From the GoHorizon source tree, use that command with the paths to your downloaded
+   files. The output must say `release verification OK` and the expected fingerprint.
+4. If verification fails for a tampered file, missing signature, wrong key or
+   fingerprint mismatch, do not install the release. Report it through
+   `SECURITY.md`.
+
+## 6. Updates and support
 
 - Install security updates for supported versions from the official release channel.
-- Verify release artifacts before installing them.
+- Verify release artifacts before installing them, as described in section 5.
 - Report vulnerabilities privately as described in `SECURITY.md`.
 - Support end date for this version: [TO BE RECORDED AT PURCHASE]
 - **OPEN (business):** define the support period and the advisory channel before sale.
 
-## 6. How to identify the version
+## 7. How to identify the version
 
 Run `gohorizon version`, or read `version` in `GET /api/v1/health`. Give this version
 when you report a problem.
 
-## 7. More information
+## 8. More information
 
 - `README.md`: installation, configuration and operations.
 - `docs/runbook.md`: alerts and recovery steps.

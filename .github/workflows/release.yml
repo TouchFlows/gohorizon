@@ -1,0 +1,117 @@
+name: Release evidence
+
+# Builds and records the CRA release evidence for a tag. It does not create a
+# GitHub release, publish artifacts outside Actions or deploy anything.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: Build release evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      PHP_VERSION: "8.4"
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer
+          coverage: none
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          check-latest: true
+          cache: true
+
+      - name: Resolve release version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::release tag $version is not a vMAJOR.MINOR.PATCH tag"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # The package lock is gitignored, so a clean checkout has none. Resolve it
+      # before the release gate and SBOM so both cover the PHP production set.
+      - name: Prepare PHP lock file
+        working-directory: packages/laravel
+        run: composer update --no-install --no-scripts --no-plugins --no-interaction --no-progress
+
+      - name: CRA release gate
+        run: go run ./cmd/cragate check -release
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -trimpath -o dist/gohorizon ./cmd/gohorizon
+
+      - name: Generate release SBOM
+        run: go run ./cmd/cragate sbom -release -version "$VERSION" -out dist/gohorizon-sbom.cdx.json
+
+      - name: Write release manifest
+        run: |
+          set -euo pipefail
+          go run ./cmd/cragate evidence \
+            -root . \
+            -tag "$VERSION" \
+            -commit "$GITHUB_SHA" \
+            -binary dist/gohorizon \
+            -sbom dist/gohorizon-sbom.cdx.json \
+            -out dist/gohorizon-release-manifest.json
+
+      - name: Collect CRA evidence files
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cra-evidence/docs
+          cp SECURITY.md dist/cra-evidence/SECURITY.md
+          cp -R docs/cra dist/cra-evidence/docs/cra
+
+      - name: Generate checksums
+        run: go run ./cmd/cragate checksums -dir dist -out dist/SHA256SUMS
+
+      - name: Sign checksums
+        env:
+          CRA_SIGNING_PRIVATE_KEY: ${{ secrets.CRA_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CRA_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::repository secret CRA_SIGNING_PRIVATE_KEY is not set"
+            exit 1
+          fi
+          go run ./cmd/cragate sign -key-env CRA_SIGNING_PRIVATE_KEY -checksums dist/SHA256SUMS -out dist/SHA256SUMS.sig
+
+      - name: Verify release signature and checksums
+        run: |
+          set -euo pipefail
+          go run ./cmd/cragate verify \
+            -checksums dist/SHA256SUMS \
+            -signature dist/SHA256SUMS.sig \
+            -public-key docs/cra/release-signing-public-key.pem \
+            -fingerprint "$(tr -d '[:space:]' < docs/cra/release-signing-public-key.fingerprint)"
+
+      - name: Upload release evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: gohorizon-release-evidence-${{ github.ref_name }}
+          path: |
+            dist/gohorizon
+            dist/gohorizon-sbom.cdx.json
+            dist/gohorizon-release-manifest.json
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/cra-evidence/
+          if-no-files-found: error

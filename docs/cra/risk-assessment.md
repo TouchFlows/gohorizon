@@ -35,7 +35,7 @@ Likelihood and impact are qualitative (low / medium / high).
 | R4 | Unauthorised worker control or queue actions | Medium | High | Session authentication, roles, CSRF protection, capability gating, audit records | Existing; verify commercial additions keep the same checks |
 | R5 | Redis compromise or untrusted network producer | Medium | High | TLS option for Redis; namespaced keys; trusted-network assumption for producers is documented | **OPEN (engineering):** document network isolation in Annex II; reassess per-application Redis ACLs |
 | R6 | Job payload or envelope handling flaw | Medium | Medium | Envelope validation, JSON Schema validation, permanent rejection of bad payloads, bounded payload size | Existing; add to test evidence |
-| R7 | Supply-chain compromise of Go, npm or PHP dependencies | Medium | High | Lock files, dependency notices, SBOM per release (new), dependency updates | **OPEN (engineering):** vulnerability monitoring process for components |
+| R7 | Supply-chain compromise of Go, npm or PHP dependencies | Medium | High | Lock files, dependency notices, SBOM per release (new), dependency updates, daily scheduled vulnerability audit plus audit on each push and pull request | **OPEN (engineering):** assign the response owner and fix time for failed audits |
 | R8 | Insecure update path or version confusion | Medium | Medium | Immutable release artifacts planned; version in CLI and health; signed/checksummed artifacts not yet defined | **OPEN (engineering/business):** define release signing and update instructions |
 | R9 | New enterprise service adds attack surface | Medium | High | Separate process, public contracts only, no Redis access, audited delegated actions | **OPEN (engineering):** threat model the enterprise service before launch |
 | R10 | Incident evidence loss or late report | Low | High | Structured audit log, runbook in this folder | **OPEN (legal/engineering):** ENISA SRP access and CSIRT France contact |
@@ -50,7 +50,7 @@ Likelihood and impact are qualitative (low / medium / high).
 | Access control | Session roles, machine tokens, capability gating | Existing |
 | Confidentiality and integrity | TLS in transit for Redis and HTTPS termination; local SQLite permissions | Document operator duties |
 | Availability and resilience | Lock fencing, graceful shutdown, advisory-only health failures | Existing |
-| Secure update path | Version identification, release checklist, SBOM | Signing and update policy open |
+| Secure update path | Version identification, release checklist, SBOM, signed checksums | Key provisioning and update policy open |
 | Logging and audit | Structured audit lines, shared audit file | Existing |
 | Vulnerability handling | `SECURITY.md`, `vulnerability-handling.md` | Procedure drafted |
 | User information (Annex II) | `annex-ii-user-instructions.md` | Draft, legal review open |

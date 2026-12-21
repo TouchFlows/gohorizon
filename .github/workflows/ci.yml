@@ -4,10 +4,12 @@ on:
   # The job runs the dashboard build, the alerting-rule checks and the whole
   # suite: fifteen of November's 217 commits were markdown only, and a run is
   # about ten minutes on one runner. `paths-ignore` skips only when every changed
-  # file matches, so a commit that touches code and a README still runs. There is
-  # no audit job and no separable front end here: the Go tests read the built
-  # dashboard through the embed and compare it against `web/dist`, so the build
-  # cannot be gated on `web/**` without leaving the suite unbuilt.
+  # file matches, so a commit that touches code and a README still runs. The
+  # vulnerability audit runs as a step in this job; vulnerability-audit.yml runs
+  # the same checks daily between pushes. There is no separable front end here:
+  # the Go tests read the built dashboard through the embed and compare it against
+  # `web/dist`, so the build cannot be gated on `web/**` without leaving the suite
+  # unbuilt.
   push:
     paths-ignore:
       - '**.md'
@@ -145,9 +147,13 @@ jobs:
             exit 1
           fi
 
+      # Use the latest Go 1.27 patch for CI rather than the exact 1.26.0 language
+      # version in go.mod. The component vulnerability audit reports standard-library
+      # issues fixed in later toolchains; go.mod remains the minimum supported version.
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: '1.27.x'
+          check-latest: true
           cache: true
 
       # The dashboard bundle is committed so `go build` needs no Node, and the Go tests read
@@ -236,6 +242,17 @@ jobs:
 
       - name: CRA evidence gate
         run: go run ./cmd/cragate check
+
+      # Component vulnerability checks for the released artifacts. The Go checker is fetched
+      # by version at run time and is not a module dependency. PHP has no tracked lock file,
+      # so it resolves the current supported set before auditing production packages.
+      - name: Component vulnerability audit
+        run: |
+          set -euo pipefail
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          (cd web && npm audit --omit=dev --audit-level=high)
+          (cd sdk/node && npm audit --omit=dev --audit-level=high)
+          (cd packages/laravel && composer update --no-install --no-scripts --no-plugins --no-interaction --no-progress && composer audit --locked --no-dev --no-interaction)
 
       - name: go test
         run: go test -race -count=1 ./...

@@ -10,9 +10,9 @@ technical documentation. It does not claim that every supplier is secure or comp
 
 | Component | Where recorded | Licence | Due diligence | State |
 |---|---|---|---|---|
-| Go modules compiled into the GoHorizon binary | `go.mod`, `go.sum`, `THIRD_PARTY_NOTICES`, `licenses/go/` | See `THIRD_PARTY_NOTICES` | Public source, pinned versions, lock file, SBOM entry | Recorded; vulnerability review open |
-| npm production packages in the dashboard bundle | `web/package-lock.json`, `THIRD_PARTY_NOTICES`, `licenses/npm/` | MIT (React, React DOM, scheduler) | Public source, pinned lock file, SBOM entry | Recorded; vulnerability review open |
-| PHP production packages in `gohorizon/laravel` | `packages/laravel/composer.json`, `packages/laravel/composer.lock` (generated), `THIRD_PARTY_NOTICES`, `licenses/php/` | See `THIRD_PARTY_NOTICES` | Public source, generated lock file, SBOM entry | Recorded; lock file is gitignored |
+| Go modules compiled into the GoHorizon binary | `go.mod`, `go.sum`, `THIRD_PARTY_NOTICES`, `licenses/go/` | See `THIRD_PARTY_NOTICES` | Public source, pinned versions, lock file, SBOM entry | Recorded; CI and scheduled vulnerability audits added |
+| npm production packages in the dashboard bundle | `web/package-lock.json`, `THIRD_PARTY_NOTICES`, `licenses/npm/` | MIT (React, React DOM, scheduler) | Public source, pinned lock file, SBOM entry | Recorded; CI and scheduled vulnerability audits added |
+| PHP production packages in `gohorizon/laravel` | `packages/laravel/composer.json`, `packages/laravel/composer.lock` (generated), `THIRD_PARTY_NOTICES`, `licenses/php/` | See `THIRD_PARTY_NOTICES` | Public source, generated lock file, SBOM entry | Recorded; lock file is gitignored; CI and scheduled vulnerability audits added |
 | `go-sql-driver/mysql` | `docs/architecture/licence-provenance-audit.md` section 3.1 | MPL-2.0 | Public source, unmodified; notice drafted; counsel review open | **OPEN (legal)** |
 | Commercial enterprise service | Private repository | Proprietary EULA | Separate component to assess before sale | **OPEN (engineering/legal)** |
 
@@ -36,6 +36,5 @@ technical documentation. It does not claim that every supplier is secure or comp
 
 ## 4. Open items
 
-- **OPEN (engineering):** choose the vulnerability monitoring tool or process.
 - **OPEN (engineering):** assess the commercial enterprise service before launch.
 - **OPEN (legal):** review third-party notices and MPL-2.0 notice text.

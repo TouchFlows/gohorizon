@@ -33,6 +33,7 @@ var RequiredEvidence = []Evidence{
 	{Path: "docs/cra/eu-declaration-of-conformity-template.md", Markers: []string{"NOT A COMPLETED DECLARATION"}},
 	{Path: "docs/cra/self-assessment-module-a.md", Markers: []string{"NOT A COMPLETED SELF-ASSESSMENT"}},
 	{Path: "docs/cra/supplier-due-diligence.md", Markers: []string{"Third-party component due diligence"}},
+	{Path: "docs/cra/release-signing-key.md", Markers: []string{"Ed25519", "CRA_SIGNING_PRIVATE_KEY", "Fingerprint"}},
 	{Path: "docs/cra/release-checklist.md", Markers: []string{"24-hour and 72-hour"}},
 }
 
