@@ -46,11 +46,19 @@ It does not certify compliance.
 go run ./cmd/cragate check
 ```
 
+For a commercial release, use the release mode. It also fails when
+`packages/laravel/composer.lock` is missing or has no production packages, so the
+release cannot ship without PHP components:
+
+```sh
+go run ./cmd/cragate check -release
+```
+
 Generate a CycloneDX SBOM for a release candidate with the existing Go toolchain and
 the lock files in this repository (no new tools or dependencies):
 
 ```sh
-go run ./cmd/cragate sbom -version 0.1.0-m1 -out gohorizon-sbom.cdx.json
+go run ./cmd/cragate sbom -release -version 0.1.0-m1 -out gohorizon-sbom.cdx.json
 ```
 
 The gate is in CI as a documentation check. Passing it only proves that the evidence

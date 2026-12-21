@@ -64,3 +64,13 @@ func Check(root string) []string {
 	}
 	return problems
 }
+
+// CheckRelease returns the evidence problems plus the release requirement that
+// the SBOM must include PHP production components.
+func CheckRelease(root string) []string {
+	problems := Check(root)
+	if err := requirePHPComponents(root); err != nil {
+		problems = append(problems, err.Error())
+	}
+	return problems
+}

@@ -60,6 +60,27 @@ func TestSBOMWritesJSONFile(t *testing.T) {
 	}
 }
 
+func TestReleaseCheckFlagFailsWithoutEvidence(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"check", "-release", "-root", t.TempDir()}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "missing required evidence") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+func TestReleaseSBOMFailsWithoutComposerLock(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sbom", "-release", "-root", t.TempDir(), "-version", "1.0.0"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "packages/laravel/composer.lock") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
 func TestUsageExitCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run(nil, &stdout, &stderr); code != 2 {

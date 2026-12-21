@@ -43,11 +43,30 @@ type Component struct {
 	PURL    string `json:"purl,omitempty"`
 }
 
+const missingPHPComponents = "release SBOM requires PHP components: packages/laravel/composer.lock is missing or has no production packages"
+
 // GenerateSBOM builds a CycloneDX SBOM for the repository at root with the
 // existing Go toolchain and the committed npm and Composer lock files.
+// A missing Composer lock file is allowed here so a clean checkout works; use
+// GenerateReleaseSBOM for a release.
 func GenerateSBOM(root, version string) (SBOM, error) {
+	return generateSBOM(root, version, false)
+}
+
+// GenerateReleaseSBOM builds an SBOM that must include the PHP production
+// components. It fails when packages/laravel/composer.lock is absent or empty.
+func GenerateReleaseSBOM(root, version string) (SBOM, error) {
+	return generateSBOM(root, version, true)
+}
+
+func generateSBOM(root, version string, requirePHP bool) (SBOM, error) {
 	if strings.TrimSpace(version) == "" {
 		return SBOM{}, fmt.Errorf("version is empty")
+	}
+	if requirePHP {
+		if err := requirePHPComponents(root); err != nil {
+			return SBOM{}, err
+		}
 	}
 	goMods, err := goComponents(root)
 	if err != nil {
@@ -175,6 +194,19 @@ type composerLock struct {
 	} `json:"packages"`
 }
 
+// requirePHPComponents fails when the PHP production components are absent.
+// A release SBOM or release gate must not silently leave them out.
+func requirePHPComponents(root string) error {
+	components, err := composerComponents(root)
+	if err != nil {
+		return err
+	}
+	if len(components) == 0 {
+		return fmt.Errorf("%s", missingPHPComponents)
+	}
+	return nil
+}
+
 // composerComponents lists the production PHP packages in the Laravel adapter.
 func composerComponents(root string) ([]Component, error) {
 	data, err := os.ReadFile(filepath.Join(root, "packages", "laravel", "composer.lock"))
@@ -196,7 +228,8 @@ func composerComponents(root string) ([]Component, error) {
 		if pkg.Name == "" || pkg.Version == "" {
 			continue
 		}
-		purl := "pkg:composer/" + pkg.Name + "@" + pkg.Version
+		version := strings.TrimPrefix(pkg.Version, "v")
+		purl := "pkg:composer/" + pkg.Name + "@" + version
 		if seen[purl] {
 			continue
 		}
@@ -204,7 +237,7 @@ func composerComponents(root string) ([]Component, error) {
 		components = append(components, Component{
 			Type:    "library",
 			Name:    pkg.Name,
-			Version: strings.TrimPrefix(pkg.Version, "v"),
+			Version: version,
 			PURL:    purl,
 		})
 	}

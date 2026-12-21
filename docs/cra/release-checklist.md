@@ -11,11 +11,12 @@ below are closed or accepted in writing.
 ## Automated gate
 
 ```sh
-go run ./cmd/cragate check
+go run ./cmd/cragate check -release
 ```
 
 The gate fails when a required evidence file is missing, is empty, or misses its
-required marker. It does not prove compliance.
+required marker, and when `packages/laravel/composer.lock` is missing or has no
+production packages. It does not prove compliance.
 
 ## Evidence required in the repository
 
@@ -38,7 +39,7 @@ required marker. It does not prove compliance.
 
 - [ ] Version identifier set in `internal/version/version.go` and in release notes.
 - [ ] PHP dependencies installed so `packages/laravel/composer.lock` exists (it is gitignored).
-- [ ] SBOM generated: `go run ./cmd/cragate sbom -version <version> -out <file>`.
+- [ ] SBOM generated: `go run ./cmd/cragate sbom -release -version <version> -out <file>`.
 - [ ] SBOM includes Go, npm and PHP components.
 - [ ] SBOM stored with the release and its hash recorded.
 - [ ] `go test -race -count=1 ./...` passes.

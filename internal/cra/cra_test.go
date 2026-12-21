@@ -147,3 +147,107 @@ func TestGenerateSBOMRejectsEmptyVersion(t *testing.T) {
 		t.Fatal("empty version was accepted")
 	}
 }
+
+func writeEvidenceSet(t *testing.T, root string) {
+	t.Helper()
+	for _, ev := range RequiredEvidence {
+		path := filepath.Join(root, filepath.FromSlash(ev.Path))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		content := strings.Join(ev.Markers, "\n") + "\n"
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+}
+
+func TestCheckReleaseRejectsMissingComposerLock(t *testing.T) {
+	root := t.TempDir()
+	writeEvidenceSet(t, root)
+	problems := CheckRelease(root)
+	if len(problems) != 1 || !strings.Contains(problems[0], "packages/laravel/composer.lock") {
+		t.Fatalf("problems = %v; want one missing PHP lock problem", problems)
+	}
+}
+
+func TestCheckReleaseAcceptsComposerLock(t *testing.T) {
+	root := t.TempDir()
+	writeEvidenceSet(t, root)
+	dir := filepath.Join(root, "packages", "laravel")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	lock := `{"packages":[{"name":"laravel/framework","version":"v13.43.0"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "composer.lock"), []byte(lock), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if problems := CheckRelease(root); len(problems) > 0 {
+		t.Fatalf("release check failed with a lock file: %v", problems)
+	}
+}
+
+// writeSBOMFixture creates a self-contained module with a committed npm lock
+// and, when withComposer is true, a PHP lock file.
+func writeSBOMFixture(t *testing.T, withComposer bool) string {
+	t.Helper()
+	root := t.TempDir()
+	write := func(rel, content string) {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	write("go.mod", "module example.com/fixture\n\ngo 1.26.0\n")
+	write("cmd/gohorizon/main.go", "package main\n\nfunc main() {}\n")
+	write("web/package-lock.json", `{"packages":{"":{"name":"fixture"},"node_modules/react":{"version":"19.3.1"}}}`)
+	if withComposer {
+		write("packages/laravel/composer.lock", `{"packages":[{"name":"laravel/framework","version":"v13.43.0"}]}`)
+	}
+	return root
+}
+
+func TestGenerateSBOMAllowsCleanCheckoutWithoutComposerLock(t *testing.T) {
+	root := writeSBOMFixture(t, false)
+	sbom, err := GenerateSBOM(root, "clean")
+	if err != nil {
+		t.Fatalf("GenerateSBOM on clean checkout: %v", err)
+	}
+	sawNPM := false
+	for _, c := range sbom.Components {
+		if strings.HasPrefix(c.PURL, "pkg:composer/") {
+			t.Fatalf("clean checkout without lock has PHP component: %+v", c)
+		}
+		if strings.HasPrefix(c.PURL, "pkg:npm/") {
+			sawNPM = true
+		}
+	}
+	if !sawNPM {
+		t.Fatal("clean checkout SBOM has no npm component")
+	}
+}
+
+func TestGenerateReleaseSBOMRejectsMissingComposerLock(t *testing.T) {
+	root := writeSBOMFixture(t, false)
+	_, err := GenerateReleaseSBOM(root, "release")
+	if err == nil || !strings.Contains(err.Error(), "packages/laravel/composer.lock") {
+		t.Fatalf("err = %v; want missing composer.lock error", err)
+	}
+}
+
+func TestGenerateReleaseSBOMIncludesPHPComponents(t *testing.T) {
+	root := writeSBOMFixture(t, true)
+	sbom, err := GenerateReleaseSBOM(root, "release")
+	if err != nil {
+		t.Fatalf("GenerateReleaseSBOM: %v", err)
+	}
+	for _, c := range sbom.Components {
+		if c.PURL == "pkg:composer/laravel/framework@13.43.0" {
+			return
+		}
+	}
+	t.Fatalf("release SBOM has no PHP component: %+v", sbom.Components)
+}
