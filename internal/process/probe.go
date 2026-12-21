@@ -49,16 +49,6 @@ func (p ProcInfo) Flag(name string) string {
 	return ""
 }
 
-// ArgAfter returns the argument that follows word, such as the pipeline after gohorizon:consume.
-func (p ProcInfo) ArgAfter(word string) string {
-	for i, arg := range p.Cmdline {
-		if arg == word && i+1 < len(p.Cmdline) {
-			return p.Cmdline[i+1]
-		}
-	}
-	return ""
-}
-
 func parseProcStat(data []byte, pid int) (ProcInfo, error) {
 	info := ProcInfo{PID: pid}
 	// /proc/<pid>/stat: "pid (comm) state ppid ..." — comm may contain spaces and

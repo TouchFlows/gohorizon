@@ -192,9 +192,9 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 	if !slugRE.MatchString(a.Environment) {
 		errs.add("%s.environment: %q must match %s", label, a.Environment, slugRE)
 	}
-	native := len(a.Pipelines) > 0
+	native := len(a.Pipelines) > 0 || len(a.Routes) > 0
 	if len(a.Supervisors) == 0 && !native {
-		errs.add("%s: an application needs supervisors (PHP-managed) or pipelines (native)", label)
+		errs.add("%s: an application needs supervisors (PHP-managed), pipelines or routes (native)", label)
 	}
 	// A native-only application runs no PHP, so the PHP fields below do not apply to it.
 	if len(a.Supervisors) > 0 {
@@ -228,33 +228,8 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			seenSupervisors[sup.ID] = label
 		}
 
-		switch sup.Kind {
-		case SupervisorKindQueue:
-			if len(sup.Queues) == 0 {
-				errs.add("%s.queues: at least one queue is required", supLabel)
-			}
-			if len(sup.Pipelines) > 0 {
-				errs.add("%s.pipelines: only a supervisor of kind \"stream\" consumes pipelines; this one runs queue:work", supLabel)
-			}
-		case SupervisorKindStream:
-			if len(sup.Pipelines) == 0 {
-				errs.add("%s.pipelines: a supervisor of kind \"stream\" needs at least one pipeline", supLabel)
-			}
-			if len(sup.Queues) > 0 {
-				errs.add("%s.queues: a supervisor of kind \"stream\" consumes pipelines, not queues", supLabel)
-			}
-			seenPipelines := map[string]bool{}
-			for _, p := range sup.Pipelines {
-				if !slugRE.MatchString(p) {
-					errs.add("%s.pipelines: %q is not a valid pipeline name (lowercase letters, digits and dashes)", supLabel, p)
-				}
-				if seenPipelines[p] {
-					errs.add("%s.pipelines: %q is listed twice", supLabel, p)
-				}
-				seenPipelines[p] = true
-			}
-		default:
-			errs.add("%s.kind: unknown kind %q (\"queue\" or \"stream\")", supLabel, sup.Kind)
+		if len(sup.Queues) == 0 {
+			errs.add("%s.queues: at least one queue is required", supLabel)
 		}
 		seenQueues := map[string]bool{}
 		for _, q := range sup.Queues {
@@ -268,26 +243,11 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 
 		switch sup.Balance.Strategy {
-		case "fixed", "simple", "auto":
+		case "fixed":
+		case "simple", "auto":
+			errs.add("%s.balance.strategy: %q is not implemented yet; Milestone 4 adds balancing, v1 supports \"fixed\"", supLabel, sup.Balance.Strategy)
 		default:
-			errs.add("%s.balance.strategy: unknown strategy %q (\"fixed\", \"simple\" or \"auto\")", supLabel, sup.Balance.Strategy)
-		}
-		if b := sup.Balance; b.Balanced() {
-			if sup.Workers.Min < 1 {
-				errs.add("%s.workers.min: must be at least 1 under the %s strategy; a pool that may reach zero leaves its queues unserved (docs/adr/0021)", supLabel, b.Strategy)
-			}
-			if b.MaxShift < 1 || (sup.Workers.Max > 0 && b.MaxShift > sup.Workers.Max) {
-				errs.add("%s.balance.max_shift: must be between 1 and workers.max (%d)", supLabel, sup.Workers.Max)
-			}
-			if b.TimeToClear < 1 {
-				errs.add("%s.balance.time_to_clear: must be at least 1 second", supLabel)
-			}
-			if b.Cooldown < 0 {
-				errs.add("%s.balance.cooldown: must be zero or positive", supLabel)
-			}
-			if b.DefaultRuntimeMS < 1 {
-				errs.add("%s.balance.default_runtime_ms: must be at least 1", supLabel)
-			}
+			errs.add("%s.balance.strategy: unknown strategy %q (v1 supports \"fixed\")", supLabel, sup.Balance.Strategy)
 		}
 
 		if sup.Workers.Max <= 0 {
@@ -304,7 +264,7 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		} else if sup.Balance.Strategy == "fixed" && sup.Workers.Min != sup.Workers.Max {
 			// fixed runs exactly min workers, so a larger max would accept a pool that can
 			// never grow. It becomes meaningful when balancing arrives.
-			errs.add("%s.workers: max (%d) must equal min (%d) under the fixed strategy, which runs exactly min workers; use \"simple\" or \"auto\" to let the pool grow (docs/adr/0021)",
+			errs.add("%s.workers: max (%d) must equal min (%d) under the fixed strategy, which runs exactly min workers; scaling arrives with balancing in Milestone 4",
 				supLabel, sup.Workers.Max, sup.Workers.Min)
 		}
 
@@ -345,7 +305,7 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 	}
 
-	if len(a.Pipelines) > 0 {
+	if hasLocalPipeline(a.Pipelines) {
 		switch {
 		case a.Database.DSNEnv == "" && a.Database.DSNFile == "":
 			errs.add("%s.database: required when a pipeline is configured; set dsn_env (the environment variable holding the application DSN) or dsn_file (a file holding it)", label)
@@ -367,18 +327,21 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			seenPipelines[pipeline.Name] = true
 		}
 
-		if !pipelineTableRE.MatchString(pipeline.Table) {
+		if !pipeline.External && !pipelineTableRE.MatchString(pipeline.Table) {
 			errs.add("%s.table: %q must be a bare table name (letters, digits, underscore)", pipelineLabel, pipeline.Table)
 		}
 
 		if len(pipeline.Handlers) == 0 {
 			errs.add("%s.handlers: at least one handler is required", pipelineLabel)
 		}
+		if pipeline.External && pipeline.Table != "" {
+			errs.add("%s.table: an external pipeline's worker owns its table; remove table", pipelineLabel)
+		}
 		seenHandlers := map[string]bool{}
 		for _, handler := range pipeline.Handlers {
 			// The same alphabet the envelope accepts, because the name has to survive the wire
 			// and the runner routes on it.
-			if !queueRE.MatchString(handler) {
+			if !pipeline.External && !queueRE.MatchString(handler) {
 				errs.add("%s.handlers: %q is not a valid handler name", pipelineLabel, handler)
 			}
 			if seenHandlers[handler] {
@@ -399,6 +362,83 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			errs.add("%s.claim_idle_seconds: must be between 0 and 86400, got %d", pipelineLabel, pipeline.ClaimIdleSeconds)
 		}
 	}
+	validateRoutes(a, label, errs)
+}
+
+// hasLocalPipeline reports whether any pipeline runs its handlers in this process, which is what needs a database.
+func hasLocalPipeline(pipelines []Pipeline) bool {
+	for i := range pipelines {
+		if !pipelines[i].External {
+			return true
+		}
+	}
+	return false
+}
+
+// validateRoutes checks that every route names a source that no pipeline reads, and that each routed handler reaches
+// an external pipeline listing it. A handler run in this process cannot also be routed, because the envelope would
+// go to two consumers.
+func validateRoutes(a *Application, label string, errs *ValidationError) {
+	pipelines := map[string]*Pipeline{}
+	local := map[string]bool{}
+	for i := range a.Pipelines {
+		pipeline := &a.Pipelines[i]
+		pipelines[pipeline.Name] = pipeline
+		if !pipeline.External {
+			for _, handler := range pipeline.Handlers {
+				local[handler] = true
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	for i := range a.Routes {
+		route := a.Routes[i]
+		routeLabel := fmt.Sprintf("%s.routes[%d]", label, i)
+		switch {
+		case !slugRE.MatchString(route.From):
+			errs.add("%s.from: %q must match %s", routeLabel, route.From, slugRE)
+		case pipelines[route.From] != nil:
+			errs.add("%s.from: %q is also a configured pipeline; a route source is read only by the router", routeLabel, route.From)
+		case seen[route.From]:
+			errs.add("%s.from: %q has more than one route block; list every handler in one block", routeLabel, route.From)
+		}
+		seen[route.From] = true
+		if len(route.Handlers) == 0 {
+			errs.add("%s.handlers: at least one handler is required", routeLabel)
+		}
+		for handler, target := range route.Handlers {
+			handlerLabel := fmt.Sprintf("%s.handlers[%s]", routeLabel, handler)
+			if !queueRE.MatchString(handler) {
+				errs.add("%s: %q is not a valid handler name", handlerLabel, handler)
+			}
+			if local[handler] {
+				errs.add("%s: a pipeline in this process already runs %q; a handler is either local or routed", handlerLabel, handler)
+			}
+			if target == route.From {
+				errs.add("%s: target %q is the route's own source, which would loop", handlerLabel, target)
+				continue
+			}
+			pipeline := pipelines[target]
+			switch {
+			case pipeline == nil:
+				errs.add("%s: target %q is not a configured pipeline", handlerLabel, target)
+			case !pipeline.External:
+				errs.add("%s: target %q must set external: true; only an external worker can run a routed handler", handlerLabel, target)
+			case !containsString(pipeline.Handlers, handler):
+				errs.add("%s: target %q does not list handler %q", handlerLabel, target, handler)
+			}
+		}
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate is the Memory validator for a single queue:work --memory value.

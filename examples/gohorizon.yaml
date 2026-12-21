@@ -70,19 +70,13 @@ applications:
           - emails
           - notifications
 
-        # "fixed" runs exactly workers.min. "simple" and "auto" move the pool between
-        # workers.min and workers.max with the backlog (docs/adr/0021): simple keeps
-        # the round robin below, auto gives new workers to the queue with the most
-        # work per worker. Their settings, with defaults:
-        #   time_to_clear: 60        seconds the pool should need to clear its backlog
-        #   max_shift: 1             workers added or removed per decision
-        #   cooldown: 30             seconds between two changes
-        #   default_runtime_ms: 1000 job duration assumed without metrics history
+        # v1 supports "fixed" only. Milestone 4 adds simple/auto balancing.
         balance:
           strategy: fixed
 
         # Fixed allocation runs exactly this many workers, one queue per slot, so max
-        # must match min. Under simple or auto, min (at least 1) and max bound the pool.
+        # must match min. Validation rejects a larger max; balancing (Milestone 4) is
+        # what makes it mean something.
         workers:
           min: 3
           max: 3
@@ -100,19 +94,3 @@ applications:
         # job in flight. Validation enforces this.
         shutdown_grace: 120
         restart_backoff: 5
-
-      # A stream supervisor runs `php artisan gohorizon:consume <pipeline> --name=<worker>` instead of
-      # queue:work: the PHP consumer of the job wire contract (docs/architecture/job-wire-contract.md). The
-      # application must provide that command. queue:work's options (sleep, tries, memory, max_jobs,
-      # max_time, rest, backoff) do not apply; the envelope carries its own timeout and attempts, and the
-      # consumer stops between batches on queue:restart or SIGTERM. worker.timeout still bounds
-      # shutdown_grace, so set it to the longest envelope timeout.
-      # - id: galera-stream
-      #   kind: stream
-      #   pipelines: [galera]
-      #   workers:
-      #     min: 2
-      #     max: 2
-      #   worker:
-      #     timeout: 120
-      #   shutdown_grace: 150

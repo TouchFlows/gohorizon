@@ -1,0 +1,180 @@
+// Package route moves envelopes from one pipeline's job stream to the stream of the worker that handles them.
+//
+// A producer (Laravel) publishes every job to a source pipeline. The router reads that stream as one consumer group,
+// and for each envelope copies the entry to the stream named by the envelope's handler. The copy is made before the
+// source entry is acknowledged, so a crash in between delivers the job twice rather than not at all. Workers must
+// therefore treat idempotency_key as the deduplication key.
+//
+// An entry the router cannot route is dead-lettered on the source pipeline, where it can be inspected and requeued.
+// An entry whose copy fails is left pending, so it is retried on the next claim.
+package route
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/gohorizon/gohorizon/internal/redis"
+	"github.com/gohorizon/gohorizon/pkg/jobs"
+)
+
+// Streams is the part of the Redis job layer the router uses. *redis.Client satisfies it.
+type Streams interface {
+	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
+	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
+	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
+	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
+	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
+	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
+}
+
+// Spec describes one router. Routes maps a handler name to the pipeline whose stream runs that handler.
+type Spec struct {
+	Application string
+	Source      string
+	Group       string
+	Consumer    string
+	Routes      map[string]string
+	Batch       int64
+	Block       time.Duration
+	ClaimIdle   time.Duration
+	Logger      *slog.Logger
+}
+
+// Router copies envelopes from its source stream to the streams their handlers read.
+type Router struct {
+	streams Streams
+	spec    Spec
+}
+
+// New checks the spec and returns a router that is not yet running.
+func New(streams Streams, spec Spec) (*Router, error) {
+	switch {
+	case streams == nil:
+		return nil, errors.New("router requires a stream")
+	case spec.Application == "":
+		return nil, errors.New("router requires an application")
+	case spec.Source == "":
+		return nil, errors.New("router requires a source pipeline")
+	case spec.Group == "":
+		return nil, errors.New("router requires a consumer group")
+	case spec.Consumer == "":
+		return nil, errors.New("router requires a consumer name")
+	case len(spec.Routes) == 0:
+		return nil, errors.New("router requires at least one route")
+	}
+	for handler, target := range spec.Routes {
+		if handler == "" || target == "" {
+			return nil, errors.New("router has a route without a handler or target pipeline")
+		}
+		if target == spec.Source {
+			return nil, fmt.Errorf("route %q copies into its own source pipeline %q, which would loop", handler, target)
+		}
+	}
+	if spec.Batch <= 0 {
+		spec.Batch = 64
+	}
+	if spec.Block <= 0 {
+		spec.Block = 2 * time.Second
+	}
+	if spec.ClaimIdle <= 0 {
+		spec.ClaimIdle = 30 * time.Second
+	}
+	if spec.Logger == nil {
+		spec.Logger = slog.Default()
+	}
+	return &Router{streams: streams, spec: spec}, nil
+}
+
+// Run reads the source stream until ctx is done. A failed read is logged and retried after a pause, so a Redis
+// outage does not stop the loop for good.
+func (r *Router) Run(ctx context.Context) error {
+	if err := r.streams.EnsureJobsGroup(ctx, r.spec.Source, r.spec.Group); err != nil {
+		return fmt.Errorf("router for %q: %w", r.spec.Source, err)
+	}
+	for ctx.Err() == nil {
+		messages, err := r.streams.ReadJobsGroup(ctx, r.spec.Source, r.spec.Group, r.spec.Consumer, ">", r.spec.Batch, r.spec.Block)
+		if err != nil {
+			r.spec.Logger.Warn("router read failed", "source", r.spec.Source, "error", err)
+			if !wait(ctx, time.Second) {
+				break
+			}
+			continue
+		}
+		if len(messages) == 0 {
+			messages, err = r.streams.ClaimJobsGroup(ctx, r.spec.Source, r.spec.Group, r.spec.Consumer, r.spec.ClaimIdle, r.spec.Batch)
+			if err != nil {
+				r.spec.Logger.Warn("router claim failed", "source", r.spec.Source, "error", err)
+			}
+		}
+		for _, message := range messages {
+			r.route(ctx, message)
+		}
+	}
+	return nil
+}
+
+// route moves one entry. It returns nothing: the outcome is either an acknowledgement, a discard, or a pending
+// entry that the next claim retries, and each of those is logged or counted where it happens.
+func (r *Router) route(ctx context.Context, message redis.StreamMessage) {
+	payload, ok := message.Fields["payload"]
+	if !ok {
+		r.deadLetter(ctx, message.ID, "", "entry has no payload field")
+		return
+	}
+	envelope, err := jobs.Decode([]byte(payload))
+	if err != nil {
+		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope does not decode: %v", err))
+		return
+	}
+	if err := envelope.Validate(); err != nil {
+		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope is invalid: %v", err))
+		return
+	}
+	if envelope.Application != r.spec.Application {
+		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope is for application %q, not %q", envelope.Application, r.spec.Application))
+		return
+	}
+	target, ok := r.spec.Routes[envelope.Handler]
+	if !ok {
+		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("no route for handler %q", envelope.Handler))
+		return
+	}
+
+	if _, err := r.streams.EnqueueJob(ctx, target, payload); err != nil {
+		r.spec.Logger.Warn("router copy failed; entry stays pending", "source", r.spec.Source, "target", target, "job_id", envelope.JobID, "error", err)
+		return
+	}
+	if _, err := r.streams.AckJobs(ctx, r.spec.Source, r.spec.Group, message.ID); err != nil {
+		r.spec.Logger.Warn("router acknowledge failed; the job may be copied twice", "source", r.spec.Source, "job_id", envelope.JobID, "error", err)
+	}
+}
+
+// deadLetter parks an entry the router cannot route. One delivery is the attempt limit, because the router never
+// retries an entry it could not route: waiting would not make a missing route appear.
+func (r *Router) deadLetter(ctx context.Context, id, payload, reason string) {
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Source, r.spec.Group, id, 1, reason, unroutableCategory, payload)
+	if err != nil {
+		r.spec.Logger.Warn("router could not dead-letter an entry; it stays pending", "source", r.spec.Source, "entry", id, "reason", reason, "error", err)
+		return
+	}
+	if moved {
+		r.spec.Logger.Warn("router dead-lettered an entry", "source", r.spec.Source, "entry", id, "reason", reason)
+	}
+}
+
+// unroutableCategory is the dead-letter category of every entry the router parks.
+const unroutableCategory = "unroutable"
+
+func wait(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

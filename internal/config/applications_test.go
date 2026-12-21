@@ -69,7 +69,7 @@ func TestAConfigWithNoSupervisedApplicationIsRefused(t *testing.T) {
 func TestANativeApplicationNeedsPipelinesOrSupervisors(t *testing.T) {
 	bare := "\n  - id: tenant-empty\n    environment: production\n"
 	_, err := parseValidate(t, minimal+bare)
-	if err == nil || !strings.Contains(err.Error(), "needs supervisors (PHP-managed) or pipelines (native)") {
+	if err == nil || !strings.Contains(err.Error(), "needs supervisors (PHP-managed), pipelines or routes (native)") {
 		t.Fatalf("Validate = %v, want an application with neither supervisors nor pipelines refused", err)
 	}
 }

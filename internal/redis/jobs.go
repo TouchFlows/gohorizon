@@ -562,3 +562,18 @@ func (c *Client) DeadJobs(ctx context.Context, pipeline, before string, count in
 	}
 	return listed, nil
 }
+
+// EnqueueJob appends one envelope to a pipeline's job stream, in the form the Laravel publisher writes. The
+// stream is not trimmed: an entry leaves only when a consumer acknowledges it, so a router that moves entries
+// between streams never loses one to retention.
+func (c *Client) EnqueueJob(ctx context.Context, pipeline, payload string) (string, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	id, err := c.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": payload}}).Result()
+	if err != nil {
+		return "", fmt.Errorf("enqueue job on %s: %w", stream, err)
+	}
+	return id, nil
+}

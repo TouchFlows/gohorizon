@@ -18,6 +18,7 @@ import (
 	"github.com/gohorizon/gohorizon/internal/errtext"
 	"github.com/gohorizon/gohorizon/internal/health"
 	"github.com/gohorizon/gohorizon/internal/jobs"
+	"github.com/gohorizon/gohorizon/internal/jobs/route"
 	"github.com/gohorizon/gohorizon/internal/metrics"
 	"github.com/gohorizon/gohorizon/internal/process"
 	"github.com/gohorizon/gohorizon/internal/redis"
@@ -144,12 +145,11 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
-	// balancers are the supervisors whose pool follows the load (docs/adr/0021). Only the queue sampler reads
-	// and updates them, so they need no lock.
-	balancers []*balancer
 	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
 	// They are started and stopped with the managers and hold no lock of their own.
 	pipelines []*jobs.Runner
+	// routers copy envelopes from a route's source pipeline to the external pipelines that run its handlers.
+	routers []*route.Router
 
 	inspector     queueInspector
 	failer        failedJobStore
@@ -385,7 +385,6 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			Environment:   app.Environment,
 			SupervisorID:  sup.ID,
 			Launch: process.LaunchSpec{
-				Kind:       sup.Kind,
 				PHP:        app.PHP,
 				Artisan:    app.Artisan,
 				Dir:        app.Path,
@@ -399,7 +398,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 				Rest:       sup.Worker.Rest,
 				Backoff:    sup.Worker.Backoff,
 			},
-			Queues:         sup.Lanes(),
+			Queues:         sup.Queues,
 			Desired:        sup.Workers.Min,
 			ShutdownGrace:  sup.ShutdownGraceDuration(),
 			RestartBackoff: sup.RestartBackoffDuration(),
@@ -411,9 +410,6 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
 		}
 		s.managers = append(s.managers, manager)
-		if sup.Balance.Balanced() {
-			s.balancers = append(s.balancers, newBalancer(sup, manager))
-		}
 	}
 
 	// The native job runtime (docs/adr/0015). The guard runs before a runner exists, so a
@@ -422,13 +418,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	open := func(ctx context.Context, keys redis.Keys) (nativeStore, error) {
 		return redis.Open(ctx, redisConfig, keys)
 	}
-	runners, opened, err := openNativeRuntimes(ctx, cfg.NativeApplications(), app, client, open, settings.handlersFor, s.owner+"-jobs", log)
+	runners, routers, opened, err := openNativeRuntimes(ctx, cfg.NativeApplications(), app, client, open, settings.handlersFor, s.owner+"-jobs", log)
 	s.nativeClients = opened
 	if err != nil {
 		s.closeClients()
 		return nil, err
 	}
 	s.pipelines = append(s.pipelines, runners...)
+	s.routers = append(s.routers, routers...)
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
 	// database cannot be opened, history is disabled with a warning and the workers
@@ -482,6 +479,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 // client satisfies it; a test can supply a fake, so the start-up path runs without a server.
 type nativeStore interface {
 	jobs.Stream
+	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
 	JobPersistence(ctx context.Context) (redis.Persistence, error)
 	Close() error
 }
@@ -495,36 +493,67 @@ type nativeOpener func(ctx context.Context, keys redis.Keys) (nativeStore, error
 // open, so its pipelines read only its own keys. Each store is checked by the persistence guard before
 // a runner exists. It returns the stores it opened beyond primary, so the caller closes them even when
 // the start is refused.
-func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary *config.Application, primaryStore nativeStore, open nativeOpener, handlersFor func(string) map[string]jobsapi.Handler, consumer string, log *slog.Logger) ([]*jobs.Runner, []nativeStore, error) {
+func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary *config.Application, primaryStore nativeStore, open nativeOpener, handlersFor func(string) map[string]jobsapi.Handler, consumer string, log *slog.Logger) ([]*jobs.Runner, []*route.Router, []nativeStore, error) {
 	var runners []*jobs.Runner
+	var routers []*route.Router
 	var opened []nativeStore
 	for _, native := range apps {
 		keys, err := redis.NewKeys(native.ID, native.Environment)
 		if err != nil {
-			return nil, opened, err
+			return nil, nil, opened, err
 		}
 		store := primaryStore
 		if native != primary {
 			store, err = open(ctx, keys)
 			if err != nil {
-				return nil, opened, err
+				return nil, nil, opened, err
 			}
 			opened = append(opened, store)
 		}
 		persistence, err := store.JobPersistence(ctx)
 		if err != nil {
-			return nil, opened, fmt.Errorf("jobs runtime of %q: %w", native.ID, err)
+			return nil, nil, opened, fmt.Errorf("jobs runtime of %q: %w", native.ID, err)
 		}
 		if err := persistence.RequireForJobs(); err != nil {
-			return nil, opened, err
+			return nil, nil, opened, err
 		}
 		built, err := buildRunners(native, keys, handlersFor(native.ID), store, consumer, log)
 		if err != nil {
-			return nil, opened, err
+			return nil, nil, opened, err
 		}
 		runners = append(runners, built...)
+		routed, err := buildRouters(native, keys, store, consumer, log)
+		if err != nil {
+			return nil, nil, opened, err
+		}
+		routers = append(routers, routed...)
 	}
-	return runners, opened, nil
+	return runners, routers, opened, nil
+}
+
+// buildRouters creates one router per route source. Its consumer group is the one a runner of that stream would
+// use, so the router is the only reader of a source that no pipeline of this application configures.
+func buildRouters(app *config.Application, keys redis.Keys, streams route.Streams, consumer string, log *slog.Logger) ([]*route.Router, error) {
+	routers := make([]*route.Router, 0, len(app.Routes))
+	for _, source := range app.Routes {
+		group, err := keys.JobsGroup(source.From)
+		if err != nil {
+			return nil, err
+		}
+		router, err := route.New(streams, route.Spec{
+			Application: app.ID,
+			Source:      source.From,
+			Group:       group,
+			Consumer:    consumer,
+			Routes:      source.Handlers,
+			Logger:      log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("route from %q: %w", source.From, err)
+		}
+		routers = append(routers, router)
+	}
+	return routers, nil
 }
 
 // buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
@@ -533,6 +562,10 @@ func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary
 func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]jobsapi.Handler, streams jobs.Stream, consumer string, log *slog.Logger) ([]*jobs.Runner, error) {
 	runners := make([]*jobs.Runner, 0, len(app.Pipelines))
 	for _, pipeline := range app.Pipelines {
+		if pipeline.External {
+			// An external pipeline is read by its own worker, so this process builds no runner for it.
+			continue
+		}
 		routed := make(map[string]jobsapi.Handler, len(pipeline.Handlers))
 		for _, name := range pipeline.Handlers {
 			handler, ok := handlers[name]
@@ -568,6 +601,15 @@ func buildRunners(app *config.Application, keys redis.Keys, handlers map[string]
 // startPipelines runs the configured pipelines until ctx ends. They are tracked by the
 // service's wait group, so Run does not return while a handler is still writing.
 func (s *Service) startPipelines(ctx context.Context, wg *sync.WaitGroup) {
+	for _, router := range s.routers {
+		wg.Add(1)
+		go func(router *route.Router) {
+			defer wg.Done()
+			if err := router.Run(ctx); err != nil {
+				s.log.Error("job router stopped", "error", err)
+			}
+		}(router)
+	}
 	for _, runner := range s.pipelines {
 		wg.Add(1)
 		go func(runner *jobs.Runner) {
@@ -1071,7 +1113,6 @@ func (s *Service) sampleQueues(ctx context.Context) {
 	if recovered {
 		s.log.Info("queue depth inspection recovered")
 	}
-	s.balancePools(ctx, depths)
 }
 
 // inspectRefusal is the descriptor's reason when queue depth must not be read at all, or "" when
@@ -1143,11 +1184,6 @@ func configuredQueues(app *config.Application) []string {
 	seen := make(map[string]bool)
 	var queues []string
 	for _, sup := range app.Supervisors {
-		// A stream supervisor's pipelines are not Laravel queues; reading a list of that name would report the
-		// depth of an unrelated queue (the galera pipeline and the galera queue share a name in production).
-		if sup.Kind == config.SupervisorKindStream {
-			continue
-		}
 		for _, queue := range sup.Queues {
 			if !seen[queue] {
 				seen[queue] = true
@@ -1522,12 +1558,12 @@ func unservedQueues(queues []string, workers int) []string {
 // silently serves half its list is a configuration mistake nobody would notice
 // (docs/adr/0005).
 func warnIfShortPool(log *slog.Logger, sup *config.Supervisor) {
-	unserved := unservedQueues(sup.Lanes(), sup.Workers.Min)
+	unserved := unservedQueues(sup.Queues, sup.Workers.Min)
 	if len(unserved) == 0 {
 		return
 	}
 	log.Warn("pool is shorter than its queue list; these queues get no worker of their own",
-		"supervisor", sup.ID, "workers", sup.Workers.Min, "queues", len(sup.Lanes()),
+		"supervisor", sup.ID, "workers", sup.Workers.Min, "queues", len(sup.Queues),
 		"unserved", strings.Join(unserved, ","))
 }
 

@@ -144,6 +144,9 @@ type Application struct {
 	// application with none runs no native jobs, which is the default: the runtime is additive
 	// and off until it is configured.
 	Pipelines []Pipeline `yaml:"pipelines"`
+	// Routes copy envelopes from a source pipeline to the external pipelines whose workers run their handlers.
+	// An application with routes and no pipelines still runs the native runtime's start-up guard.
+	Routes []Route `yaml:"routes"`
 }
 
 // Database references the application's own schema. The service writes through a user with no
@@ -191,6 +194,9 @@ func readDSNFile(path string) (string, error) {
 // Pipeline is one native job pipeline: a stream this service reads, the handlers it may route
 // to, and the pool that executes them.
 type Pipeline struct {
+	// External marks a pipeline whose handlers run in another process, a worker that pulls from this stream. GoHorizon
+	// runs no handler for it, so it needs neither a table nor handlers that this build implements.
+	External bool `yaml:"external"`
 	// Name is the pipeline's identifier and the whole stream address: the envelope's pipeline
 	// field and the `jobs:{name}` key segment, so there is no separate stream setting to drift
 	// from it.
@@ -211,17 +217,20 @@ type Pipeline struct {
 	ClaimIdleSeconds int `yaml:"claim_idle_seconds"`
 }
 
+// Route sends the envelopes of one source pipeline to the external pipelines that run their handlers. The source
+// is read only by the router, so it must not also be a configured pipeline.
+type Route struct {
+	From string `yaml:"from"`
+	// Handlers maps each handler name to the external pipeline whose worker runs it.
+	Handlers map[string]string `yaml:"handlers"`
+}
+
 type Supervisor struct {
-	ID string `yaml:"id"`
-	// Kind is what each worker runs: "queue" (the default) runs `artisan queue:work` on a Laravel queue, "stream"
-	// runs `artisan gohorizon:consume` on a job wire contract pipeline (docs/architecture/job-wire-contract.md).
-	Kind   string   `yaml:"kind"`
-	Queues []string `yaml:"queues"`
-	// Pipelines are the job streams a "stream" supervisor's workers consume, allocated to slots as queues are.
-	Pipelines []string `yaml:"pipelines"`
-	Balance   Balance  `yaml:"balance"`
-	Workers   Workers  `yaml:"workers"`
-	Worker    Worker   `yaml:"worker"`
+	ID      string   `yaml:"id"`
+	Queues  []string `yaml:"queues"`
+	Balance Balance  `yaml:"balance"`
+	Workers Workers  `yaml:"workers"`
+	Worker  Worker   `yaml:"worker"`
 	// ShutdownGrace is the number of seconds between SIGTERM and SIGKILL.
 	ShutdownGrace int `yaml:"shutdown_grace"`
 	// RestartBackoff is the base number of seconds before restarting a crashed worker.
@@ -230,20 +239,6 @@ type Supervisor struct {
 
 type Balance struct {
 	Strategy string `yaml:"strategy"`
-	// The fields below apply to "simple" and "auto" only (docs/adr/0021).
-	// TimeToClear is the number of seconds the pool should need to clear its backlog.
-	TimeToClear int `yaml:"time_to_clear"`
-	// MaxShift is the most workers one decision adds or removes.
-	MaxShift int `yaml:"max_shift"`
-	// Cooldown is the number of seconds the pool holds after a change.
-	Cooldown int `yaml:"cooldown"`
-	// DefaultRuntimeMS is the job duration assumed for a queue with no metrics history.
-	DefaultRuntimeMS int `yaml:"default_runtime_ms"`
-}
-
-// Balanced reports whether the pool size moves between workers.min and workers.max.
-func (b Balance) Balanced() bool {
-	return b.Strategy == "simple" || b.Strategy == "auto"
 }
 
 type Workers struct {
@@ -271,12 +266,6 @@ const (
 	DefaultMemory         = Memory("128")
 	DefaultShutdownGrace  = 120
 	DefaultRestartBackoff = 5
-
-	// Balancing defaults (docs/adr/0021).
-	DefaultTimeToClear = 60
-	DefaultMaxShift    = 1
-	DefaultCooldown    = 30
-	DefaultRuntimeMS   = 1000
 
 	// DefaultSessionHours bounds a sign-in for a day when the configuration is silent.
 	DefaultSessionHours = 12
@@ -387,23 +376,6 @@ func (c *Config) normalize() {
 			if sup.Balance.Strategy == "" {
 				sup.Balance.Strategy = "fixed"
 			}
-			if sup.Balance.Balanced() {
-				if sup.Balance.TimeToClear == 0 {
-					sup.Balance.TimeToClear = DefaultTimeToClear
-				}
-				if sup.Balance.MaxShift == 0 {
-					sup.Balance.MaxShift = DefaultMaxShift
-				}
-				if sup.Balance.Cooldown == 0 {
-					sup.Balance.Cooldown = DefaultCooldown
-				}
-				if sup.Balance.DefaultRuntimeMS == 0 {
-					sup.Balance.DefaultRuntimeMS = DefaultRuntimeMS
-				}
-			}
-			if sup.Kind == "" {
-				sup.Kind = SupervisorKindQueue
-			}
 		}
 	}
 }
@@ -425,24 +397,11 @@ func (c *Config) Application() *Application {
 func (c *Config) NativeApplications() []*Application {
 	var apps []*Application
 	for i := range c.Applications {
-		if len(c.Applications[i].Pipelines) > 0 {
+		if len(c.Applications[i].Pipelines) > 0 || len(c.Applications[i].Routes) > 0 {
 			apps = append(apps, &c.Applications[i])
 		}
 	}
 	return apps
-}
-
-const (
-	SupervisorKindQueue  = "queue"
-	SupervisorKindStream = "stream"
-)
-
-// Lanes is what the supervisor allocates its worker slots over: its queues, or its pipelines for a stream supervisor.
-func (s *Supervisor) Lanes() []string {
-	if s.Kind == SupervisorKindStream {
-		return s.Pipelines
-	}
-	return s.Queues
 }
 
 func (s *Supervisor) ShutdownGraceDuration() time.Duration {

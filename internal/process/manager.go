@@ -26,8 +26,7 @@ type Spec struct {
 	Launch LaunchSpec
 	// Queues is the allocation order: slot N gets Queues[N % len(Queues)].
 	Queues []string
-	// Desired is the initial pool size (workers.min). Resize changes it for a balanced supervisor
-	// (docs/adr/0021).
+	// Desired is the fixed pool size for Milestone 1 (workers.min).
 	Desired int
 
 	ShutdownGrace  time.Duration
@@ -81,12 +80,9 @@ type Manager struct {
 	scan  func() ([]ProcInfo, error)
 	tick  time.Duration
 
-	mu    sync.Mutex
-	slots []*instance
-	// slotQueue is the queue each slot serves, kept in step with slots. A slot keeps its queue for life, so
-	// balancing never moves a running worker to another queue (docs/adr/0021).
-	slotQueue   []string
-	overflow    []*instance // workers leaving the pool: adopted surplus, and slots a resize removed
+	mu          sync.Mutex
+	slots       []*instance
+	overflow    []*instance // adopted processes beyond the desired pool
 	stopping    bool
 	started     bool
 	adopted     int
@@ -134,20 +130,14 @@ func New(spec Spec) (*Manager, error) {
 		return nil, err
 	}
 
-	slotQueue := make([]string, spec.Desired)
-	for slot := range slotQueue {
-		slotQueue[slot] = spec.Queues[slot%len(spec.Queues)]
-	}
-
 	return &Manager{
-		slotQueue: slotQueue,
-		spec:      spec,
-		log:       spec.Logger.With("supervisor", spec.SupervisorID, "application", spec.ApplicationID),
-		now:       spec.Now,
-		probe:     spec.Probe,
-		scan:      spec.Scan,
-		tick:      spec.Tick,
-		slots:     make([]*instance, spec.Desired),
+		spec:  spec,
+		log:   spec.Logger.With("supervisor", spec.SupervisorID, "application", spec.ApplicationID),
+		now:   spec.Now,
+		probe: spec.Probe,
+		scan:  spec.Scan,
+		tick:  spec.Tick,
+		slots: make([]*instance, spec.Desired),
 	}, nil
 }
 
@@ -267,15 +257,6 @@ func (m *Manager) tickOnce() {
 			m.afterExitLocked(inst, now)
 		}
 	}
-
-	// A worker that left the pool and has exited is forgotten; it is never restarted.
-	kept := m.overflow[:0]
-	for _, inst := range m.overflow {
-		if !inst.exited {
-			kept = append(kept, inst)
-		}
-	}
-	m.overflow = kept
 
 	if !m.stopping {
 		for slot := range m.slots {
@@ -526,112 +507,7 @@ func (m *Manager) allStopped() bool {
 }
 
 func (m *Manager) queueForSlot(slot int) string {
-	return m.slotQueue[slot]
-}
-
-// Resize changes the pool to n workers (docs/adr/0021). New slots start on the next tick. A removed worker leaves
-// the pool at once and is stopped gracefully: SIGTERM, then SIGKILL after the shutdown grace, as on shutdown.
-// weights, each queue's estimated work, decide which queue gains or loses a worker; nil keeps the round robin of
-// docs/adr/0005. Running workers never change queue.
-func (m *Manager) Resize(n int, weights map[string]float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.stopping || n < 0 {
-		return
-	}
-	for len(m.slots) < n {
-		queue := m.queueToGrowLocked(weights)
-		m.slots = append(m.slots, nil)
-		m.slotQueue = append(m.slotQueue, queue)
-	}
-	for len(m.slots) > n {
-		m.removeSlotLocked(m.slotToShrinkLocked(weights))
-	}
-	m.spec.Desired = len(m.slots)
-	m.persistLocked()
-}
-
-func (m *Manager) queueCountsLocked() map[string]int {
-	counts := make(map[string]int, len(m.spec.Queues))
-	for _, queue := range m.slotQueue {
-		counts[queue]++
-	}
-	return counts
-}
-
-// queueToGrowLocked picks the queue a new slot serves: the round robin without weights; with them, a queue that
-// has no worker first, then the one with the most estimated work per worker.
-func (m *Manager) queueToGrowLocked(weights map[string]float64) string {
-	if weights == nil {
-		return m.spec.Queues[len(m.slots)%len(m.spec.Queues)]
-	}
-	counts := m.queueCountsLocked()
-	best, bestShare := "", -1.0
-	for _, queue := range m.spec.Queues {
-		if counts[queue] == 0 {
-			return queue
-		}
-		if share := weights[queue] / float64(counts[queue]+1); share > bestShare {
-			best, bestShare = queue, share
-		}
-	}
-	return best
-}
-
-// slotToShrinkLocked picks the slot to remove: the last one without weights; with them, a slot of the queue with
-// the least estimated work per worker, never a queue's last worker while every queue can keep one. Among that
-// queue's slots it prefers one with no live process, then the newest.
-func (m *Manager) slotToShrinkLocked(weights map[string]float64) int {
-	last := len(m.slots) - 1
-	if weights == nil {
-		return last
-	}
-	counts := m.queueCountsLocked()
-	keepCoverage := len(m.slots) > len(m.spec.Queues)
-	victim, victimShare := "", 0.0
-	for _, queue := range m.spec.Queues {
-		if counts[queue] == 0 || (keepCoverage && counts[queue] < 2) {
-			continue
-		}
-		if share := weights[queue] / float64(counts[queue]); victim == "" || share <= victimShare {
-			victim, victimShare = queue, share
-		}
-	}
-	if victim == "" {
-		return last
-	}
-	chosen := -1
-	for slot := last; slot >= 0; slot-- {
-		if m.slotQueue[slot] != victim {
-			continue
-		}
-		if inst := m.slots[slot]; inst == nil || inst.exited {
-			return slot
-		}
-		if chosen < 0 {
-			chosen = slot
-		}
-	}
-	if chosen < 0 {
-		return last
-	}
-	return chosen
-}
-
-func (m *Manager) removeSlotLocked(slot int) {
-	if inst := m.slots[slot]; inst != nil && !inst.exited {
-		if inst.rec.State != StateStopping {
-			m.stopLocked(inst)
-		}
-		m.overflow = append(m.overflow, inst)
-	}
-	m.slots = append(m.slots[:slot], m.slots[slot+1:]...)
-	m.slotQueue = append(m.slotQueue[:slot], m.slotQueue[slot+1:]...)
-	for i := slot; i < len(m.slots); i++ {
-		if m.slots[i] != nil {
-			m.slots[i].rec.Slot = i
-		}
-	}
+	return m.spec.Queues[slot%len(m.spec.Queues)]
 }
 
 func (m *Manager) backoffFor(streak int) time.Duration {
@@ -732,17 +608,13 @@ func (m *Manager) adopt() {
 			continue
 		}
 		uuid := strings.TrimPrefix(name, prefix)
-		queue := info.Flag("queue")
-		if queue == "" {
-			queue = info.ArgAfter(StreamCommand)
-		}
 		candidates = append(candidates, candidate{
 			rec: Record{
 				ApplicationID: m.spec.ApplicationID,
 				Environment:   m.spec.Environment,
 				SupervisorID:  m.spec.SupervisorID,
 				UUID:          uuid,
-				Queue:         queue,
+				Queue:         info.Flag("queue"),
 				Name:          name,
 				PID:           info.PID,
 				StartTicks:    info.StartTicks,

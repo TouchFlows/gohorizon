@@ -227,7 +227,7 @@ func TestValidateRejectsEachDocumentedProblem(t *testing.T) {
 		{"missing redis connection", func(s string) string {
 			return strings.Replace(s, "redis_connection: default", "redis_connection: \"\"", 1)
 		}, "redis_connection"},
-		{"unknown strategy", func(s string) string { return strings.Replace(s, "strategy: fixed", "strategy: predictive", 1) }, "unknown strategy"},
+		{"unsupported strategy", func(s string) string { return strings.Replace(s, "strategy: fixed", "strategy: auto", 1) }, "not implemented yet"},
 		{"negative timeout", func(s string) string { return strings.Replace(s, "timeout: 60", "timeout: -5", 1) }, "worker.timeout"},
 		{"bad memory", func(s string) string { return strings.Replace(s, "memory: 256", "memory: 120%", 1) }, "percentage"},
 		{"grace too short", func(s string) string { return strings.Replace(s, "shutdown_grace: 120", "shutdown_grace: 30", 1) }, "shutdown_grace"},
@@ -236,15 +236,6 @@ func TestValidateRejectsEachDocumentedProblem(t *testing.T) {
 		{"bad queue name", func(s string) string {
 			return strings.Replace(s, "queues: [default, emails]", "queues: [default, \"e mails\"]", 1)
 		}, "not a valid queue name"},
-		{"unknown supervisor kind", func(s string) string {
-			return strings.Replace(s, "      - id: default-supervisor\n", "      - id: default-supervisor\n        kind: cron\n", 1)
-		}, "unknown kind"},
-		{"stream supervisor with queues", func(s string) string {
-			return strings.Replace(s, "      - id: default-supervisor\n", "      - id: default-supervisor\n        kind: stream\n", 1)
-		}, "needs at least one pipeline"},
-		{"queue supervisor with pipelines", func(s string) string {
-			return strings.Replace(s, "queues: [default, emails]", "queues: [default, emails]\n        pipelines: [galera]", 1)
-		}, "only a supervisor of kind"},
 		{"no password_env", func(s string) string { return strings.Replace(s, "  password_env: GOHORIZON_REDIS_PASSWORD\n", "", 1) }, "password_env"},
 		{"trusted proxy that is not an address", func(s string) string {
 			return strings.Replace(s, "  metrics: true\n", "  metrics: true\n  trusted_proxies:\n    - proxy.internal\n", 1)
@@ -427,89 +418,5 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 				t.Fatalf("Validate = %v, want an error containing %q", err, tc.want)
 			}
 		})
-	}
-}
-
-func TestParseBalancedSupervisorAppliesDefaults(t *testing.T) {
-	src := strings.Replace(minimal, "strategy: fixed", "strategy: auto", 1)
-	src = strings.Replace(src, "max: 2", "max: 8", 1)
-	cfg, err := Parse([]byte(src))
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate: %v", err)
-	}
-	b := cfg.Application().Supervisors[0].Balance
-	if !b.Balanced() || b.TimeToClear != DefaultTimeToClear || b.MaxShift != DefaultMaxShift ||
-		b.Cooldown != DefaultCooldown || b.DefaultRuntimeMS != DefaultRuntimeMS {
-		t.Errorf("balance = %+v, want auto with the documented defaults", b)
-	}
-}
-
-func TestValidateRejectsABalancedPoolThatCannotWork(t *testing.T) {
-	balanced := strings.Replace(strings.Replace(minimal, "strategy: fixed", "strategy: simple", 1), "max: 2", "max: 8", 1)
-	for _, tc := range []struct{ name, from, to, want string }{
-		{"min of zero", "min: 2", "min: 0", "must be at least 1 under the simple strategy"},
-		{"shift above max", "strategy: simple", "strategy: simple\n          max_shift: 9", "max_shift"},
-		{"negative cooldown", "strategy: simple", "strategy: simple\n          cooldown: -1", "cooldown"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := Parse([]byte(strings.Replace(balanced, tc.from, tc.to, 1)))
-			if err != nil {
-				t.Fatalf("Parse: %v", err)
-			}
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("Validate = %v, want an error containing %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestParseStreamSupervisor(t *testing.T) {
-	src := strings.Replace(minimal, "        queues: [default, emails]\n", "        kind: stream\n        pipelines: [galera, ingest]\n", 1)
-	cfg, err := Parse([]byte(src))
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate: %v", err)
-	}
-	sup := cfg.Application().Supervisors[0]
-	if sup.Kind != SupervisorKindStream {
-		t.Errorf("kind = %q, want stream", sup.Kind)
-	}
-	if got := strings.Join(sup.Lanes(), ","); got != "galera,ingest" {
-		t.Errorf("lanes = %q, want the pipelines", got)
-	}
-
-	for _, tc := range []struct{ name, pipelines, want string }{
-		{"bad pipeline name", "[Galera_Writes]", "not a valid pipeline name"},
-		{"duplicate pipeline", "[galera, galera]", "listed twice"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bad := strings.Replace(src, "pipelines: [galera, ingest]", "pipelines: "+tc.pipelines, 1)
-			cfg, err := Parse([]byte(bad))
-			if err != nil {
-				t.Fatalf("Parse: %v", err)
-			}
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("Validate = %v, want an error containing %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestSupervisorKindDefaultsToQueue(t *testing.T) {
-	cfg, err := Parse([]byte(minimal))
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	sup := cfg.Application().Supervisors[0]
-	if sup.Kind != SupervisorKindQueue {
-		t.Errorf("kind = %q, want queue", sup.Kind)
-	}
-	if got := strings.Join(sup.Lanes(), ","); got != "default,emails" {
-		t.Errorf("lanes = %q, want the queues", got)
 	}
 }

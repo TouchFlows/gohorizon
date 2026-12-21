@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -29,6 +30,11 @@ func newFakeNativeStore(persistence redis.Persistence) *fakeNativeStore {
 
 func (f *fakeNativeStore) JobPersistence(context.Context) (redis.Persistence, error) {
 	return f.persistence, nil
+}
+
+// EnqueueJob is unused by these start-up tests, which only check the guard and the runners.
+func (f *fakeNativeStore) EnqueueJob(context.Context, string, string) (string, error) {
+	return "", errors.New("the start-up fake does not enqueue")
 }
 
 func (f *fakeNativeStore) Close() error {
@@ -65,7 +71,7 @@ func TestEachNativeApplicationRunsOnItsOwnStoreAndHandlers(t *testing.T) {
 		return nil
 	}
 
-	runners, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, primary, open, handlersFor, "owner-jobs", discardLogger())
+	runners, _, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, primary, open, handlersFor, "owner-jobs", discardLogger())
 	if err != nil {
 		t.Fatalf("openNativeRuntimes: %v", err)
 	}
@@ -106,7 +112,7 @@ func TestATenantsHandlersDoNotReachAnotherApplication(t *testing.T) {
 	}
 	open := func(context.Context, redis.Keys) (nativeStore, error) { return newFakeNativeStore(durableStore), nil }
 
-	_, _, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
+	_, _, _, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
 	if err == nil || !strings.Contains(err.Error(), `application "production"`) {
 		t.Fatalf("openNativeRuntimes = %v, want production refused for naming a handler only tenant-admo registers", err)
 	}
@@ -127,7 +133,7 @@ func TestAGuardRefusalReturnsTheStoresAlreadyOpened(t *testing.T) {
 	refused := newFakeNativeStore(redis.Persistence{AOFEnabled: false, MaxMemoryPolicy: "noeviction"})
 	open := func(context.Context, redis.Keys) (nativeStore, error) { return refused, nil }
 
-	runners, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
+	runners, _, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, tenant}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
 	if err == nil || !strings.Contains(err.Error(), "aof_enabled:0") {
 		t.Fatalf("openNativeRuntimes = %v, want the guard to refuse a Redis without AOF", err)
 	}
@@ -162,7 +168,7 @@ func TestAnOpenFailureReturnsTheStoresOpenedBeforeIt(t *testing.T) {
 		return opened, nil
 	}
 
-	_, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, first, second}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
+	_, _, extra, err := openNativeRuntimes(context.Background(), []*config.Application{production, first, second}, production, newFakeNativeStore(durableStore), open, handlersFor, "owner-jobs", discardLogger())
 	if err == nil {
 		t.Fatal("openNativeRuntimes succeeded although tenant-other could not be opened")
 	}
