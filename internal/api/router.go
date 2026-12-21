@@ -782,6 +782,14 @@ func supervisorOf(report health.Report, uuid string) (string, bool) {
 // password get the same answer, and a caller that keeps failing waits out the limiter.
 func signIn(store *auth.Store, log *slog.Logger, auditor *audit.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A bad bearer credential is refused the same way GET /api/v1/session refuses it,
+		// before the password is read or counted against the sign-in limiter.
+		if result := store.Bearer(r); result.Presented && !result.OK {
+			recordBearerRefusal(r, store, auditor, result)
+			w.Header().Set("Cache-Control", "no-store")
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
 		var body struct {
 			Name     string `json:"name"`
 			Password string `json:"password"`
@@ -880,18 +888,32 @@ func currentSession(store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
 	}
 }
 
+// recordSignOut writes the sign-out line for the identity that ended the session.
+func recordSignOut(r *http.Request, store *auth.Store, auditor *audit.Logger, identity auth.Identity) {
+	auditor.Record(r, audit.Event{
+		Action:  audit.ActionSignOut,
+		Outcome: audit.OutcomeAllowed,
+		User:    identity.Name,
+		Role:    identity.Role,
+		Address: store.ClientAddress(r),
+	})
+}
+
 func signOut(store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Who ended the session is read before it is ended: afterwards there is nothing left
-		// to name. A sign-out with no valid session has no actor, and records nothing.
-		if identity, ok := store.Current(r); ok {
-			auditor.Record(r, audit.Event{
-				Action:  audit.ActionSignOut,
-				Outcome: audit.OutcomeAllowed,
-				User:    identity.Name,
-				Role:    identity.Role,
-				Address: store.ClientAddress(r),
-			})
+		// to name. A sign-out with no valid session has no actor and records no sign-out, but
+		// a refused bearer credential is recorded even though the cookie is still cleared
+		// (docs/adr/0018).
+		result := store.Bearer(r)
+		if result.Presented {
+			if result.OK {
+				recordSignOut(r, store, auditor, result.Identity)
+			} else {
+				recordBearerRefusal(r, store, auditor, result)
+			}
+		} else if identity, ok := store.Current(r); ok {
+			recordSignOut(r, store, auditor, identity)
 		}
 		store.End(w, r)
 		w.Header().Set("Cache-Control", "no-store")

@@ -46,7 +46,8 @@ failed job — which is the first thing worth restricting and the first thing wo
    machine token is an `allowed` line naming the token (or the asserted user, with the token
    in `detail`), the role, method and path. A bearer credential that fails authentication is a
    `refused` line with the reason, and the token name and id when the secret matched a token;
-   it carries no role. One operator action by a machine token is one line from its handler,
+   this covers every route that sees a bearer header, including `POST` and `DELETE /api/v1/session`.
+   It carries no role. One operator action by a machine token is one line from its handler,
    with the action's target and the token on that line (docs/adr/0018, docs/adr/0020).
 
 ## Consequences

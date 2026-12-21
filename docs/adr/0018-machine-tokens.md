@@ -42,8 +42,10 @@ read and operator permissions, revocation without a restart, a rotation overlap,
    token-authenticated read is a `token-request` record with the token identity, method and path (the target);
    a delegated read names the asserted user as actor and keeps the token in `detail`. Every bearer credential
    that fails authentication is a `token-request` refused record with the reason, and the token name and id
-   when the secret matched a token; the secret itself is never logged. Session-cookie reads are not recorded
-   under `token-request` (docs/adr/0010, docs/adr/0020).
+   when the secret matched a token; that includes `POST` and `DELETE /api/v1/session`. `POST` answers a refused
+   bearer as `401 authentication required`, the same as `GET`; `DELETE` still clears the cookie and answers `204`.
+   The secret itself is never logged. Session-cookie reads are not recorded under `token-request`
+   (docs/adr/0010, docs/adr/0020).
 
 ## Consequences and open points
 

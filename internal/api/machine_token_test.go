@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -90,9 +91,13 @@ func keyedToken(t *testing.T, tokens *auth.MachineTokens, permission string) (au
 	return record, secret, private
 }
 
-// getWithHeaders sends a GET with the given headers, from a fixed client address.
-func getWithHeaders(handler http.Handler, target string, headers map[string]string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodGet, target, nil)
+// requestWithHeaders sends a request with the given headers, from a fixed client address.
+func requestWithHeaders(handler http.Handler, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	request := httptest.NewRequest(method, target, reader)
 	request.RemoteAddr = "192.0.2.10:5555"
 	for name, value := range headers {
 		request.Header.Set(name, value)
@@ -100,6 +105,11 @@ func getWithHeaders(handler http.Handler, target string, headers map[string]stri
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, request)
 	return recorder
+}
+
+// getWithHeaders sends a GET with the given headers, from a fixed client address.
+func getWithHeaders(handler http.Handler, target string, headers map[string]string) *httptest.ResponseRecorder {
+	return requestWithHeaders(handler, http.MethodGet, target, "", headers)
 }
 
 // postRetry asks for a failed job's retry, which an operator may do and a viewer may not.
@@ -364,6 +374,84 @@ func TestRefusedBearerAttemptsAreAuditedWithoutTheSecret(t *testing.T) {
 	}
 	if refused[2]["path"] != "/api/v1/session" || refused[2]["detail"] != "unknown token" {
 		t.Errorf("record = %v, want the session route's refusal", refused[2])
+	}
+	if strings.Contains(logged.String(), unknownSecret) || strings.Contains(logged.String(), revokedSecret) {
+		t.Fatal("the audit log contains a bearer secret")
+	}
+}
+
+// TestRefusedBearerOnSessionActionsIsAudited: POST and DELETE /api/v1/session record a refused
+// bearer credential as token-request. POST answers it like GET does and does not sign in;
+// DELETE still clears the cookie and answers 204.
+func TestRefusedBearerOnSessionActionsIsAudited(t *testing.T) {
+	handler, tokens, logged := tokenRouterLogged(t)
+	unknownSecret := "gho_unknown-secret"
+	record, revokedSecret, err := tokens.Create(context.Background(), "ci", auth.PermissionRead, "mark")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := tokens.Revoke(context.Background(), record.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	if recorder := requestWithHeaders(handler, http.MethodDelete, "/api/v1/session", "", map[string]string{"Authorization": "Bearer " + unknownSecret}); recorder.Code != http.StatusNoContent {
+		t.Fatalf("unknown bearer on DELETE /session: status = %d, want 204", recorder.Code)
+	}
+	if recorder := requestWithHeaders(handler, http.MethodDelete, "/api/v1/session", "", map[string]string{"Authorization": "Bearer " + revokedSecret}); recorder.Code != http.StatusNoContent {
+		t.Fatalf("revoked bearer on DELETE /session: status = %d, want 204", recorder.Code)
+	}
+
+	const credentials = `{"name":"alice","password":"s3cret"}`
+	get := getWithHeaders(handler, "/api/v1/session", map[string]string{"Authorization": "Bearer " + unknownSecret})
+	post := requestWithHeaders(handler, http.MethodPost, "/api/v1/session", credentials, map[string]string{"Authorization": "Bearer " + unknownSecret})
+	if post.Code != http.StatusUnauthorized || post.Body.String() != get.Body.String() || post.Header().Get("Cache-Control") != get.Header().Get("Cache-Control") {
+		t.Fatalf("unknown bearer on POST /session answered %d %s (cache %q); want the GET answer %d %s (cache %q)",
+			post.Code, post.Body.String(), post.Header().Get("Cache-Control"), get.Code, get.Body.String(), get.Header().Get("Cache-Control"))
+	}
+	for _, cookie := range post.Result().Cookies() {
+		if cookie.Name == auth.SessionCookie && cookie.Value != "" {
+			t.Fatalf("a refused bearer on sign-in set a session cookie: %v", cookie)
+		}
+	}
+	if recorder := requestWithHeaders(handler, http.MethodPost, "/api/v1/session", credentials, map[string]string{"Authorization": "Bearer " + revokedSecret}); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked bearer on POST /session: status = %d, want 401", recorder.Code)
+	}
+
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionSignIn && event["outcome"] == audit.OutcomeAllowed {
+			t.Fatalf("a refused bearer still signed in: %v", event)
+		}
+	}
+	var refused []map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionTokenRequest && event["outcome"] == audit.OutcomeRefused {
+			refused = append(refused, event)
+		}
+	}
+	if len(refused) != 5 {
+		t.Fatalf("refused token-request records = %d, want one per attempt:\n%s", len(refused), logged.String())
+	}
+	want := []struct {
+		method, detail, user string
+	}{
+		{http.MethodDelete, "unknown token", ""},
+		{http.MethodDelete, "token revoked", tokenLabel("ci", record.ID)},
+		{http.MethodGet, "unknown token", ""},
+		{http.MethodPost, "unknown token", ""},
+		{http.MethodPost, "token revoked", tokenLabel("ci", record.ID)},
+	}
+	for i, tc := range want {
+		line := refused[i]
+		if line["method"] != tc.method || line["path"] != "/api/v1/session" || line["detail"] != tc.detail {
+			t.Errorf("record = %v, want %s /api/v1/session refused with %q", line, tc.method, tc.detail)
+		}
+		if tc.user == "" {
+			if _, hasUser := line["user"]; hasUser {
+				t.Errorf("an unknown token carries a user: %v", line)
+			}
+		} else if line["user"] != tc.user {
+			t.Errorf("record = %v, want user %q", line, tc.user)
+		}
 	}
 	if strings.Contains(logged.String(), unknownSecret) || strings.Contains(logged.String(), revokedSecret) {
 		t.Fatal("the audit log contains a bearer secret")

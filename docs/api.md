@@ -40,8 +40,10 @@ A request with a bearer header is judged by that token alone: a session cookie i
 ignored, and a refused token is refused rather than falling back to the cookie. Tokens are created, rotated and
 revoked on the host with `gohorizon token`, and an operator-action token's assertion key is registered or replaced
 with `gohorizon token create|rekey --assertion-key` (docs/adr/0018, docs/adr/0020). Every token-authenticated
-read and every refused bearer credential writes a `token-request` audit record; a delegated action writes one
-record with the target and `detail` naming the token (docs/adr/0010). Do not build automation on session cookies.
+read and every refused bearer credential writes a `token-request` audit record. That includes `POST /api/v1/session`,
+which answers a bad bearer with `401 authentication required` like `GET` does, and `DELETE /api/v1/session`, which
+records the refusal but still clears the cookie and answers `204`. A delegated action writes one record with the target
+and `detail` naming the token (docs/adr/0010). Do not build automation on session cookies.
 
 **Roles.** Reads need any signed-in role. Restart, failed-job retry and failed-job delete need the `operator` role
 or above. Capability refresh needs the `administrator` role.
