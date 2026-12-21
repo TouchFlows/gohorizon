@@ -305,7 +305,7 @@ func refreshCapabilities(provider Provider, store *auth.Store, auditor *audit.Lo
 			User:    me.Name,
 			Role:    me.Role,
 			Address: store.ClientAddress(r),
-			Detail:  capabilityReadResult(read),
+			Detail:  withVia(capabilityReadResult(read), me),
 		})
 		writeDescriptor(w, read, len(provider.NativePipelines()) > 0)
 	}
@@ -378,7 +378,7 @@ func refuseCapabilityRefresh(w http.ResponseWriter, r *http.Request, store *auth
 		User:    me.Name,
 		Role:    me.Role,
 		Address: store.ClientAddress(r),
-		Detail:  reason,
+		Detail:  withVia(reason, me),
 	})
 	w.Header().Set("Cache-Control", "no-store")
 	writeError(w, http.StatusTooManyRequests, reason)

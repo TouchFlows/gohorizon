@@ -44,9 +44,12 @@ Three things must be true before that changes:
 6. **Reads need no assertion.** A read token, or an operator token making a read, is answered as today. The
    assertion is required only for an operator action, because only an operator action needs a responsible
    person.
-7. **Audit.** An accepted delegated request is recorded with the token name and id and the asserted user, as
-   the actor, the role used, and the action. A refused one is recorded with the reason: unknown user, bad
-   signature, expired assertion, replayed id, wrong instance or token.
+7. **Audit.** An accepted delegated request is recorded once, by the action handler, with the asserted user
+   as the actor, the role used, the action and its target, and `detail` naming the token
+   (`delegated by token <name> (<id>)`), so the token and the target are on one line. A delegated read is a
+   `token-request` record with the asserted user as actor and the token in `detail`. A refused one is recorded
+   with the reason: unknown user, bad signature, expired assertion, replayed id, wrong instance or token;
+   refusals also keep the token that acted in `detail` when it is known (docs/adr/0010, docs/adr/0018).
 8. **Removing the gate.** When this is accepted and built, the refusal added in docs/adr/0018 for operator
    actions made with a machine token is replaced by the checks above. No other route changes.
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gohorizon/gohorizon/internal/audit"
 	"github.com/gohorizon/gohorizon/internal/auth"
 	"github.com/gohorizon/gohorizon/internal/health"
 )
@@ -52,8 +53,8 @@ func tokenRouterLogged(t *testing.T) (http.Handler, *auth.MachineTokens, *bytes.
 		t.Fatalf("New: %v", err)
 	}
 	var logged bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logged, nil))
-	provider := &stubProvider{report: health.Report{Status: "ok"}}
+	log := slog.New(slog.NewJSONHandler(&logged, nil))
+	provider := &stubProvider{report: health.Report{Status: "ok"}, caps: descriptor()}
 	return NewRouter(provider, log, WithAuth(store)), tokens, &logged
 }
 
@@ -87,6 +88,18 @@ func keyedToken(t *testing.T, tokens *auth.MachineTokens, permission string) (au
 		t.Fatalf("CreateWithKey: %v", err)
 	}
 	return record, secret, private
+}
+
+// getWithHeaders sends a GET with the given headers, from a fixed client address.
+func getWithHeaders(handler http.Handler, target string, headers map[string]string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, target, nil)
+	request.RemoteAddr = "192.0.2.10:5555"
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder
 }
 
 // postRetry asks for a failed job's retry, which an operator may do and a viewer may not.
@@ -179,18 +192,181 @@ func TestARevokedTokenIsRefusedAtTheNextRequest(t *testing.T) {
 }
 
 // TestAnAssertedOperatorMayRetryThroughAnOperatorToken: an operator token acts for the operator an
-// assertion names, and the audit line records both the person and the token.
+// assertion names, and one audit line records the person, the token and the target.
 func TestAnAssertedOperatorMayRetryThroughAnOperatorToken(t *testing.T) {
 	handler, tokens, logged := tokenRouterLogged(t)
 	record, secret, key := keyedToken(t, tokens, auth.PermissionOperator)
 
 	request := bearerHeaders(secret, assertionFor(t, key, record, "alice", "a-1"))
 	recorder := postRetry(handler, request)
-	if recorder.Code == http.StatusForbidden {
-		t.Fatalf("an asserted operator was refused: %d %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("an asserted operator answered %d %s; want 202", recorder.Code, recorder.Body.String())
 	}
-	if !strings.Contains(logged.String(), "delegated by token ci") {
-		t.Fatalf("the audit line does not record the token that acted:\n%s", logged.String())
+
+	var allowed []map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionFailedJobRetry && event["outcome"] == audit.OutcomeAllowed {
+			allowed = append(allowed, event)
+		}
+	}
+	if len(allowed) != 1 {
+		t.Fatalf("allowed failed-job-retry records = %d, want one:\n%s", len(allowed), logged.String())
+	}
+	line := allowed[0]
+	if line["user"] != "alice" || line["role"] != auth.RoleOperator {
+		t.Fatalf("record = %v, want alice as operator", line)
+	}
+	if detail := line["detail"]; detail != "queue unknown; delegated by token ci ("+record.ID+")" {
+		t.Fatalf("detail = %v, want the target and the token on one line", detail)
+	}
+}
+
+// TestATokenReadIsAuditedWithTheTokenAndTarget: every read authenticated by a machine token is a
+// token-request audit line naming the token and the request target (docs/adr/0018).
+func TestATokenReadIsAuditedWithTheTokenAndTarget(t *testing.T) {
+	handler, tokens, logged := tokenRouterLogged(t)
+	record, secret, err := tokens.Create(context.Background(), "dashboard", auth.PermissionRead, "mark")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	for _, target := range []string{"/api/v1/health", "/api/v1/session"} {
+		recorder := getWithHeaders(handler, target, map[string]string{"Authorization": "Bearer " + secret})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200 (body %s)", target, recorder.Code, recorder.Body)
+		}
+	}
+
+	var reads []map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionTokenRequest && event["outcome"] == audit.OutcomeAllowed {
+			reads = append(reads, event)
+		}
+	}
+	if len(reads) != 2 {
+		t.Fatalf("allowed token-request records = %d, want one per read:\n%s", len(reads), logged.String())
+	}
+	for i, target := range []string{"/api/v1/health", "/api/v1/session"} {
+		line := reads[i]
+		if line["user"] != "token dashboard ("+record.ID+")" || line["role"] != auth.RoleViewer {
+			t.Errorf("record = %v, want the read token as a viewer", line)
+		}
+		if line["method"] != http.MethodGet || line["path"] != target {
+			t.Errorf("record = %v, want GET %s", line, target)
+		}
+		if line["address"] != "192.0.2.10" {
+			t.Errorf("address = %v, want the client address", line["address"])
+		}
+	}
+	if strings.Contains(logged.String(), secret) {
+		t.Fatal("the audit log contains the token secret")
+	}
+}
+
+// TestADelegatedTokenReadRecordsTheAssertedUserAndToken: a read with a valid assertion names the
+// person as the actor and keeps the token in the detail.
+func TestADelegatedTokenReadRecordsTheAssertedUserAndToken(t *testing.T) {
+	handler, tokens, logged := tokenRouterLogged(t)
+	record, secret, key := keyedToken(t, tokens, auth.PermissionRead)
+
+	recorder := getWithHeaders(handler, "/api/v1/health", bearerHeaders(secret, assertionFor(t, key, record, "alice", "read-1")))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body)
+	}
+
+	var read map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionTokenRequest && event["outcome"] == audit.OutcomeAllowed {
+			read = event
+		}
+	}
+	if read == nil {
+		t.Fatalf("no allowed token-request record:\n%s", logged.String())
+	}
+	if read["user"] != "alice" || read["role"] != auth.RoleViewer {
+		t.Errorf("record = %v, want alice capped to viewer by the read token", read)
+	}
+	if detail, _ := read["detail"].(string); detail != "delegated by token ci ("+record.ID+")" {
+		t.Errorf("detail = %q, want the token that acted", read["detail"])
+	}
+}
+
+// TestSessionReadsAreNotAuditedAsTokenRequests: the dashboard polls reads with a cookie, and the
+// contract covers machine tokens, not session reads.
+func TestSessionReadsAreNotAuditedAsTokenRequests(t *testing.T) {
+	handler, _, logged := tokenRouterLogged(t)
+	signedIn := serve(handler, http.MethodPost, "/api/v1/session", `{"name":"alice","password":"s3cret"}`)
+	if signedIn.Code != http.StatusOK {
+		t.Fatalf("sign-in: status = %d", signedIn.Code)
+	}
+	cookie := sessionCookie(t, signedIn)
+	if recorder := serve(handler, http.MethodGet, "/api/v1/health", "", cookie); recorder.Code != http.StatusOK {
+		t.Fatalf("health: status = %d", recorder.Code)
+	}
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionTokenRequest {
+			t.Fatalf("a session read produced a token-request record: %v", event)
+		}
+	}
+}
+
+// TestRefusedBearerAttemptsAreAuditedWithoutTheSecret: a bearer credential that does not
+// authenticate is recorded with its reason and, when the secret matched a token, the token name
+// and id. The secret itself never enters the log.
+func TestRefusedBearerAttemptsAreAuditedWithoutTheSecret(t *testing.T) {
+	handler, tokens, logged := tokenRouterLogged(t)
+	unknownSecret := "gho_unknown-secret"
+	if recorder := getWithHeaders(handler, "/api/v1/health", map[string]string{"Authorization": "Bearer " + unknownSecret}); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown bearer on health: status = %d, want 401", recorder.Code)
+	}
+
+	record, revokedSecret, err := tokens.Create(context.Background(), "ci", auth.PermissionRead, "mark")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := tokens.Revoke(context.Background(), record.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if recorder := getWithHeaders(handler, "/api/v1/health", map[string]string{"Authorization": "Bearer " + revokedSecret}); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked bearer on health: status = %d, want 401", recorder.Code)
+	}
+	if recorder := getWithHeaders(handler, "/api/v1/session", map[string]string{"Authorization": "Bearer " + unknownSecret}); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown bearer on session: status = %d, want 401", recorder.Code)
+	}
+
+	var refused []map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionTokenRequest && event["outcome"] == audit.OutcomeRefused {
+			refused = append(refused, event)
+		}
+	}
+	if len(refused) != 3 {
+		t.Fatalf("refused token-request records = %d, want one per refused attempt:\n%s", len(refused), logged.String())
+	}
+
+	unknown := refused[0]
+	if unknown["detail"] != "unknown token" || unknown["method"] != http.MethodGet || unknown["path"] != "/api/v1/health" {
+		t.Errorf("record = %v, want an unknown-token refusal for GET /api/v1/health", unknown)
+	}
+	if _, hasUser := unknown["user"]; hasUser {
+		t.Errorf("an unknown token carries a user: %v", unknown)
+	}
+	if _, hasRole := unknown["role"]; hasRole {
+		t.Errorf("a refused bearer carries a role: %v", unknown)
+	}
+
+	revoked := refused[1]
+	if revoked["detail"] != "token revoked" || revoked["user"] != "token ci ("+record.ID+")" {
+		t.Errorf("record = %v, want a revoked refusal naming the token", revoked)
+	}
+	if revoked["address"] != "192.0.2.10" {
+		t.Errorf("address = %v, want the client address", revoked["address"])
+	}
+	if refused[2]["path"] != "/api/v1/session" || refused[2]["detail"] != "unknown token" {
+		t.Errorf("record = %v, want the session route's refusal", refused[2])
+	}
+	if strings.Contains(logged.String(), unknownSecret) || strings.Contains(logged.String(), revokedSecret) {
+		t.Fatal("the audit log contains a bearer secret")
 	}
 }
 
@@ -220,16 +396,28 @@ func TestAReadTokenCannotBeLiftedByAnAssertion(t *testing.T) {
 // TestAnAssertionCannotBeUsedTwice: the second request with the same assertion is refused, and the
 // refusal says nothing about the user.
 func TestAnAssertionCannotBeUsedTwice(t *testing.T) {
-	handler, tokens, _ := tokenRouterLogged(t)
+	handler, tokens, logged := tokenRouterLogged(t)
 	record, secret, key := keyedToken(t, tokens, auth.PermissionOperator)
 	headers := bearerHeaders(secret, assertionFor(t, key, record, "alice", "a-1"))
 
-	if first := postRetry(handler, headers); first.Code == http.StatusForbidden {
+	if first := postRetry(handler, headers); first.Code != http.StatusAccepted {
 		t.Fatalf("the first use was refused: %d %s", first.Code, first.Body.String())
 	}
 	second := postRetry(handler, headers)
 	if second.Code != http.StatusForbidden || !strings.Contains(second.Body.String(), "delegated request refused") {
 		t.Fatalf("a replayed assertion answered %d %s; want 403 delegated request refused", second.Code, second.Body.String())
+	}
+	var refused map[string]any
+	for _, event := range auditRecords(t, logged) {
+		if event["action"] == audit.ActionFailedJobRetry && event["outcome"] == audit.OutcomeRefused {
+			refused = event
+		}
+	}
+	if refused == nil || refused["user"] != "alice" || refused["role"] != auth.RoleOperator {
+		t.Fatalf("refusal record = %v, want alice as operator", refused)
+	}
+	if detail := refused["detail"]; detail != "the assertion id was already used; delegated by token ci ("+record.ID+")" {
+		t.Fatalf("detail = %v, want the reason and the token on one line", detail)
 	}
 }
 

@@ -152,7 +152,7 @@ operator duty documented by Community.
 | T11 | Application database credentials exposed or misused by Community | Medium | High | Credentials come from `dsn_env` or `dsn_file`, not the YAML; the database user has no DDL rights and is scoped to one schema (ADR 0015); Enterprise has no direct database connection by design | Community core (scoped access); deployment (secret handling, DB grants) | Medium |
 | T12 | Command or argument injection into PHP CLI through API input | Low | High | Worker restart accepts only an id from the health report; failed-job ids must be one non-option argument without control characters; application/environment/pipeline names are pattern-validated; processes are spawned as argument lists, not a shell; capability gating withholds commands the deployment cannot run (ADR 0003, ADR 0011, ADR 0012, ADR 0014) | Community core | Low |
 | T13 | Operator host compromise (filesystem, environment, processes) | Medium | High | Dedicated `gohorizon` user; storage directory 0750; token database and audit file 0600; configuration and secrets readable only by the service account and administrators; systemd unit; log rotation (Annex II). Host compromise gives tokens, keys and audit access, so host hardening is an operator duty | Deployment (host hardening); Community core (file modes, dedicated user) | High (accepted for a compromised host) |
-| T14 | Audit evidence loss or tampering hides actions | Medium | Medium | Audit records are one JSON line per record in `audit.log` and the service log; session actions, operator actions and refusals for an authenticated identity are recorded with actor, role and token where delegated; token CLI changes are refused if `audit.log` cannot be opened; the service refuses to start without it. The log is append-only in practice, not tamper-evident. Token-authenticated reads and refused bearer attempts that never resolve to an identity are not audited per request, although the design contract says every token request is audited (ADR 0010, ADR 0018, ADR 0020) | Community core (records, coverage); deployment (ship and protect the log) | Medium |
+| T14 | Audit evidence loss or tampering hides actions | Medium | Medium | Audit records are one JSON line per record in `audit.log` and the service log; session actions, operator actions and refusals for an authenticated identity are recorded with actor, role and token where delegated; token-authenticated reads and refused bearer attempts are recorded as `token-request` with token identity, method and path and the refusal reason; each delegated action is one line with the token and target; token CLI changes are refused if `audit.log` cannot be opened; the service refuses to start without it. The log is append-only in practice, not tamper-evident (ADR 0010, ADR 0018, ADR 0020) | Community core (records, coverage); deployment (ship and protect the log) | Medium |
 | T15 | Contract drift or version mismatch between Enterprise and Community | Medium | Medium | `/api/v1` and `pkg/jobs` are versioned public contracts with a 12-month support window after a new major version; Enterprise pins the contract version it targets; breaking changes need `/api/v2` (ADR 0019, `api.md`) | Community core (contract compatibility) + commercial service (version pinning) | Medium |
 | T16 | Enterprise-to-Community traffic is intercepted or points at a wrong or attacker-controlled endpoint | Medium | High | Community has no built-in TLS listener; use a TLS-terminating reverse proxy or an isolated trusted network, and configure the Enterprise client to verify certificates. Enterprise should pin the expected `instance_id` from health and review its instance inventory. Tokens and assertions travel in headers | Deployment (TLS proxy, network); commercial service (certificate validation, endpoint list) | High if TLS is not enforced; Medium with TLS and instance pinning |
 | T17 | `/metrics` leaks operational state without authentication | Medium | Medium | `/metrics` is intentionally unauthenticated for Prometheus; restrict network access or scrape through the proxy; it exposes counters, queue depths and capability state, not job payloads or credentials | Deployment (network access); Community core (data minimisation) | Medium |
@@ -171,8 +171,8 @@ and in deployment documentation:
 - [ ] **Token and key custody:** document how Enterprise stores its token secret and
       assertion private key; test revocation and rotation in release evidence (T1, T2).
 - [ ] **User lifecycle and audit:** document manual user alignment; alert on
-      `the asserted user is not configured` lines; decide and implement token-read audit
-      coverage if the design contract requires it (T5, T14).
+      `the asserted user is not configured` lines and review `token-request` refusals
+      (T5, T14).
 - [ ] **Enterprise data handling:** define what Enterprise mirrors, its retention,
       encryption and access rules; do not copy raw job payloads (T7).
 - [ ] **Commercial release evidence:** SBOM, signing and vulnerability audit for the
@@ -231,9 +231,6 @@ Marked **ASSUMPTION** where the repository does not record the fact:
 - Decide whether to rate-limit bearer-token failures (currently none, ADR 0018) and
   whether `POST /api/v1/capabilities/refresh` can be delegated (currently
   administrator-only and no token can be administrator; ADR 0018, ADR 0020).
-- Decide whether token-authenticated reads and refused bearer attempts need audit
-  lines to meet the contract in `open-core-design.md` §3.1; current code records
-  operator actions and refusals for an authenticated identity (ADR 0018, ADR 0020).
 - Add a commercial-service SBOM, signing and vulnerability-audit workflow.
 - Add the commercial service to the CRA technical documentation evidence set when the
   private repository exists (`technical-documentation.md` §3).

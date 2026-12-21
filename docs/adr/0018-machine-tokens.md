@@ -37,8 +37,13 @@ read and operator permissions, revocation without a restart, a rotation overlap,
    revokes the old token at once. A revoked or expired token cannot be rotated.
 9. **Operator actions need a person.** A machine token's operator action is refused until the delegated user
    assertion is approved and built (§3.1). Read actions are unaffected.
-10. **Ownership.** Each token records the operating-system account that ran the command as its creator, and
-   the time it was created. The audit line for a request names the token by its name and id.
+10. **Ownership and audit.** Each token records the operating-system account that ran the command as its creator,
+   and the time it was created. The audit line for a request names the token by its name and id. Every
+   token-authenticated read is a `token-request` record with the token identity, method and path (the target);
+   a delegated read names the asserted user as actor and keeps the token in `detail`. Every bearer credential
+   that fails authentication is a `token-request` refused record with the reason, and the token name and id
+   when the secret matched a token; the secret itself is never logged. Session-cookie reads are not recorded
+   under `token-request` (docs/adr/0010, docs/adr/0020).
 
 ## Consequences and open points
 

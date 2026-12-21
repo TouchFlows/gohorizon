@@ -117,7 +117,7 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 			// The session routes are the way in, so they answer without one. Everything
 			// else that reports operational state sits behind the gate below.
 			r.Post("/session", signIn(store, log, auditor))
-			r.Get("/session", currentSession(store))
+			r.Get("/session", currentSession(store, auditor))
 			r.Delete("/session", signOut(store, auditor))
 		} else {
 			// The dashboard asks who it is talking to before it draws a page, and an open
@@ -140,7 +140,7 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 		// roles exist to avoid, so an open service simply has no administrative route.
 		if store := options.auth; store != nil {
 			r.Group(func(r chi.Router) {
-				r.Use(requireSession(store))
+				r.Use(requireSession(store, auditor))
 				// Each route names the action its refusals are recorded under, so a token missing
 				// from a retry is never filed as a restart (docs/adr/0010).
 				r.With(
@@ -184,7 +184,7 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 
 		r.Group(func(r chi.Router) {
 			if store := options.auth; store != nil {
-				r.Use(requireSession(store))
+				r.Use(requireSession(store, auditor))
 			}
 			r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 				report := provider.Report()
@@ -296,12 +296,62 @@ func metricsHistory(provider Provider, log *slog.Logger) http.HandlerFunc {
 	}
 }
 
-// requireSession refuses anything but a valid session. The answer is JSON like the rest
-// of the API, so a client can tell an unauthenticated call from an unavailable one.
-func requireSession(store *auth.Store) func(http.Handler) http.Handler {
+// tokenLabel names a machine token as an audit line names it: the token name and id.
+func tokenLabel(name, id string) string {
+	return "token " + name + " (" + id + ")"
+}
+
+// recordBearerRefusal writes the audit line for a bearer credential that did not authenticate.
+// The reason goes to the log only; the client answer stays the same.
+func recordBearerRefusal(r *http.Request, store *auth.Store, auditor *audit.Logger, result auth.BearerResult) {
+	user := ""
+	if result.Token.ID != "" {
+		user = tokenLabel(result.Token.Name, result.Token.ID)
+	}
+	auditor.Record(r, audit.Event{
+		Action:  audit.ActionTokenRequest,
+		Outcome: audit.OutcomeRefused,
+		User:    user,
+		Address: store.ClientAddress(r),
+		Detail:  result.Reason,
+	})
+}
+
+// recordTokenRead records a read that a machine token authenticated: token identity, method and
+// path (added by the logger), and the target (docs/adr/0018). The actor is the asserted user when
+// the request carries a valid assertion, with the token in the detail; a token acting alone is
+// named by its token label. Session-cookie reads are not recorded, because the contract covers
+// machine tokens and the dashboard polls reads continuously.
+func recordTokenRead(r *http.Request, store *auth.Store, auditor *audit.Logger, identity auth.Identity) {
+	auditor.Record(r, audit.Event{
+		Action:  audit.ActionTokenRequest,
+		Outcome: audit.OutcomeAllowed,
+		User:    identity.Name,
+		Role:    identity.Role,
+		Address: store.ClientAddress(r),
+		Detail:  withVia("", identity),
+	})
+}
+
+// requireSession refuses anything but a valid session or machine token. The answer is JSON like the
+// rest of the API, so a client can tell an unauthenticated call from an unavailable one. A refused
+// bearer credential is recorded with its reason, and a token-authenticated read is recorded as
+// token-request (docs/adr/0018, docs/adr/0020).
+func requireSession(store *auth.Store, auditor *audit.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if _, ok := store.Current(r); !ok {
+			result := store.Bearer(r)
+			if result.Presented {
+				if !result.OK {
+					recordBearerRefusal(r, store, auditor, result)
+					w.Header().Set("Cache-Control", "no-store")
+					writeError(w, http.StatusUnauthorized, "authentication required")
+					return
+				}
+				if r.Method == http.MethodGet || r.Method == http.MethodHead {
+					recordTokenRead(r, store, auditor, result.Identity)
+				}
+			} else if _, ok := store.Current(r); !ok {
 				w.Header().Set("Cache-Control", "no-store")
 				writeError(w, http.StatusUnauthorized, "authentication required")
 				return
@@ -345,16 +395,6 @@ func requireRole(store *auth.Store, minimum, action string, auditor *audit.Logge
 					return
 				}
 			}
-			if identity.Via != "" {
-				auditor.Record(r, audit.Event{
-					Action:  action,
-					Outcome: audit.OutcomeAllowed,
-					User:    identity.Name,
-					Role:    identity.Role,
-					Address: store.ClientAddress(r),
-					Detail:  "delegated by " + identity.Via,
-				})
-			}
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -388,7 +428,7 @@ func refuseMachineAction(w http.ResponseWriter, r *http.Request, store *auth.Sto
 			User:    identity.Name,
 			Role:    identity.Role,
 			Address: store.ClientAddress(r),
-			Detail:  err.Error(),
+			Detail:  withVia(err.Error(), identity),
 		})
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusForbidden, err.Error())
@@ -399,11 +439,19 @@ func refuseMachineAction(w http.ResponseWriter, r *http.Request, store *auth.Sto
 			User:    identity.Name,
 			Role:    identity.Role,
 			Address: store.ClientAddress(r),
-			Detail:  assertionErr.Reason,
+			Detail:  withVia(assertionErr.Reason, identity),
 		})
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusForbidden, "delegated request refused")
 	case errors.Is(err, auth.ErrTokenRefused):
+		auditor.Record(r, audit.Event{
+			Action:  action,
+			Outcome: audit.OutcomeRefused,
+			User:    identity.Name,
+			Role:    identity.Role,
+			Address: store.ClientAddress(r),
+			Detail:  withVia("machine token refused", identity),
+		})
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusUnauthorized, "authentication required")
 	default:
@@ -413,17 +461,21 @@ func refuseMachineAction(w http.ResponseWriter, r *http.Request, store *auth.Sto
 			User:    identity.Name,
 			Role:    identity.Role,
 			Address: store.ClientAddress(r),
-			Detail:  "could not check the delegated request: " + err.Error(),
+			Detail:  withVia("could not check the delegated request: "+err.Error(), identity),
 		})
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusInternalServerError, "could not check the delegated request")
 	}
 }
 
-// withVia adds the token a delegated request acts through to a refusal's audit detail.
+// withVia adds the token a delegated request acts through to an audit detail, so one line carries
+// both the token and the action's target (docs/adr/0020).
 func withVia(detail string, identity auth.Identity) string {
 	if identity.Via == "" {
 		return detail
+	}
+	if detail == "" {
+		return "delegated by " + identity.Via
 	}
 	return detail + "; delegated by " + identity.Via
 }
@@ -535,7 +587,7 @@ func requireCapability(provider Provider, operation, action string, store *auth.
 				User:    me.Name,
 				Role:    me.Role,
 				Address: store.ClientAddress(r),
-				Detail:  reason,
+				Detail:  withVia(reason, me),
 			})
 			w.Header().Set("Cache-Control", "no-store")
 			writeError(w, http.StatusServiceUnavailable, reason)
@@ -559,7 +611,7 @@ func restartWorker(provider Provider, store *auth.Store, log *slog.Logger, audit
 				User:    identity.Name,
 				Role:    identity.Role,
 				Address: store.ClientAddress(r),
-				Detail:  detail,
+				Detail:  withVia(detail, identity),
 			})
 			w.Header().Set("Cache-Control", "no-store")
 			writeError(w, status, message)
@@ -584,7 +636,7 @@ func restartWorker(provider Provider, store *auth.Store, log *slog.Logger, audit
 			User:    identity.Name,
 			Role:    identity.Role,
 			Address: store.ClientAddress(r),
-			Detail:  "supervisor " + supervisorID,
+			Detail:  withVia("supervisor "+supervisorID, identity),
 		})
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusAccepted, map[string]string{"worker": uuid, "supervisor": supervisorID})
@@ -643,7 +695,7 @@ func refuseFailedJobAction(w http.ResponseWriter, r *http.Request, store *auth.S
 		User:    me.Name,
 		Role:    me.Role,
 		Address: store.ClientAddress(r),
-		Detail:  detail,
+		Detail:  withVia(detail, me),
 	})
 	w.Header().Set("Cache-Control", "no-store")
 	writeError(w, status, message)
@@ -666,7 +718,7 @@ func allowFailedJobAction(w http.ResponseWriter, r *http.Request, store *auth.St
 		User:    me.Name,
 		Role:    me.Role,
 		Address: store.ClientAddress(r),
-		Detail:  detail,
+		Detail:  withVia(detail, me),
 	})
 	w.Header().Set("Cache-Control", "no-store")
 }
@@ -798,13 +850,26 @@ func signIn(store *auth.Store, log *slog.Logger, auditor *audit.Logger) http.Han
 
 // currentSession answers who the caller is, and is how the dashboard decides between the
 // sign-in screen and the pages.
-func currentSession(store *auth.Store) http.HandlerFunc {
+func currentSession(store *auth.Store, auditor *audit.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		identity, ok := store.Current(r)
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "authentication required")
-			return
+		var identity auth.Identity
+		result := store.Bearer(r)
+		if result.Presented {
+			if !result.OK {
+				recordBearerRefusal(r, store, auditor, result)
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			recordTokenRead(r, store, auditor, result.Identity)
+			identity = result.Identity
+		} else {
+			var ok bool
+			identity, ok = store.Current(r)
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
 		}
 		// A session started before mutations existed has no token; reading the session is
 		// where the bundle learns who it is, so this is where it picks one up.

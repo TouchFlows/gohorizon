@@ -285,13 +285,66 @@ func (s *Store) End(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// BearerResult is what an Authorization: Bearer header resolved to. Presented says the request
+// carried a bearer credential; OK says it authenticated. Reason is for an audit line only and
+// must never be sent to the client. Token is the matching token when the secret was known, even
+// if the token was refused, so the audit can name it.
+type BearerResult struct {
+	Presented bool
+	OK        bool
+	Identity  Identity
+	Token     TokenRecord
+	Reason    string
+}
+
+// Bearer answers the bearer credential on r, if it carries one. It makes the same decision as
+// Current, with the reason a credential was refused so the caller can audit it. A request with
+// no Authorization: Bearer header is not a bearer request.
+func (s *Store) Bearer(r *http.Request) BearerResult {
+	header := r.Header.Get("Authorization")
+	if !strings.HasPrefix(header, "Bearer ") {
+		return BearerResult{}
+	}
+	result := BearerResult{Presented: true}
+	secret := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+	if s.tokens == nil {
+		result.Reason = "machine tokens are not configured"
+		return result
+	}
+	record, reason, err := s.tokens.authenticate(r.Context(), secret)
+	if err != nil {
+		result.Token = record
+		result.Reason = reason
+		return result
+	}
+	result.Token = record
+	result.OK = true
+	if header := r.Header.Get(AssertionHeader); header != "" {
+		if identity, _, err := s.delegate(r.Context(), record, header, s.now()); err == nil {
+			result.Identity = identity
+			return result
+		}
+	}
+	result.Identity = Identity{
+		Name:      "token " + record.Name + " (" + record.ID + ")",
+		Role:      RoleFor(record.Permission),
+		ExpiresAt: record.ExpiresAt,
+		Machine:   true,
+	}
+	return result
+}
+
 // Current returns the identity the request carries, if the cookie is present, correctly
 // signed, unexpired and not revoked.
 func (s *Store) Current(r *http.Request) (Identity, bool) {
 	// A bearer header decides the request on its own: a request that presents one is answered by
 	// the machine token or refused, and never falls back to a session cookie it also carries.
 	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
-		return s.machineIdentity(r, strings.TrimSpace(strings.TrimPrefix(header, "Bearer ")))
+		result := s.Bearer(r)
+		if !result.OK {
+			return Identity{}, false
+		}
+		return result.Identity, true
 	}
 	token, ok := s.token(r)
 	if !ok {
@@ -317,32 +370,6 @@ func (s *Store) Current(r *http.Request) (Identity, bool) {
 		return Identity{}, false
 	}
 	return Identity{Name: claims.Subject, Role: user.Role, ExpiresAt: claims.expiry().UTC()}, true
-}
-
-// machineIdentity answers a bearer secret with the token it belongs to, as the identity its
-// permission is answered with. A refused secret answers nothing, like a session that is not there.
-// A valid assertion makes the identity the user it names, so the handler records who acted; an
-// assertion that does not verify leaves the token's own identity, and the operator-action gate
-// refuses with the reason. The assertion id is not consumed here: Operate does that once.
-func (s *Store) machineIdentity(r *http.Request, secret string) (Identity, bool) {
-	if s.tokens == nil || secret == "" {
-		return Identity{}, false
-	}
-	record, err := s.tokens.Authenticate(r.Context(), secret)
-	if err != nil {
-		return Identity{}, false
-	}
-	if header := r.Header.Get(AssertionHeader); header != "" {
-		if identity, _, err := s.delegate(r.Context(), record, header, s.now()); err == nil {
-			return identity, true
-		}
-	}
-	return Identity{
-		Name:      "token " + record.Name + " (" + record.ID + ")",
-		Role:      RoleFor(record.Permission),
-		ExpiresAt: record.ExpiresAt,
-		Machine:   true,
-	}, true
 }
 
 // claims is what the token says: who it is for and how long it lives. It deliberately says

@@ -42,6 +42,12 @@ failed job — which is the first thing worth restricting and the first thing wo
 6. **A record cannot fail the action it describes.** The write is a log call with nothing to
    return; a lost line must not turn a successful sign-in into an error. Shipping, rotation
    and retention are the operator's, through whatever reads the service log.
+7. **Machine-token requests are recorded under `token-request`.** A read authenticated by a
+   machine token is an `allowed` line naming the token (or the asserted user, with the token
+   in `detail`), the role, method and path. A bearer credential that fails authentication is a
+   `refused` line with the reason, and the token name and id when the secret matched a token;
+   it carries no role. One operator action by a machine token is one line from its handler,
+   with the action's target and the token on that line (docs/adr/0018, docs/adr/0020).
 
 ## Consequences
 
@@ -53,5 +59,5 @@ failed job — which is the first thing worth restricting and the first thing wo
   round trip; there is no cached identity to invalidate when the configuration changes.
 - Once deferred here, delivered elsewhere: the authorisation middleware and the first endpoint
   it guards are docs/adr/0011. Still deferred with their owners: a queryable audit history (and
-  the store it would need), and audit records for actions other than sessions and the worker
-  restart — those arrive with the actions.
+  the store it would need), and a record for each future action — those arrive with the
+  actions.

@@ -193,6 +193,6 @@ func recordNativeJob(r *http.Request, store *auth.Store, auditor *audit.Logger, 
 		User:    me.Name,
 		Role:    me.Role,
 		Address: store.ClientAddress(r),
-		Detail:  detail,
+		Detail:  withVia(detail, me),
 	})
 }

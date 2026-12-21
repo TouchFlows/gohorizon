@@ -52,6 +52,11 @@ const (
 	ActionTokenRotate = "token-rotate"
 	ActionTokenRekey  = "token-rekey"
 	ActionTokenRevoke = "token-revoke"
+	// ActionTokenRequest is a request authenticated by a machine token, or a bearer credential
+	// refused before it established an identity (docs/adr/0018, docs/adr/0020). The line names
+	// the token; a delegated request names the asserted user too, and a refusal gives the
+	// reason in the detail. The token secret is never part of a record.
+	ActionTokenRequest = "token-request"
 )
 
 // Outcomes a record can carry: the action happened, it was refused, the caller was held back by

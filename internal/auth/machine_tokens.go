@@ -271,19 +271,37 @@ func (m *MachineTokens) List(ctx context.Context) ([]TokenRecord, error) {
 // Authenticate resolves a presented secret to the token it belongs to. It refuses a secret that is
 // unknown, revoked, past its overlap, or minted for another instance, all with ErrTokenRefused.
 func (m *MachineTokens) Authenticate(ctx context.Context, secret string) (TokenRecord, error) {
+	record, _, err := m.authenticate(ctx, secret)
+	return record, err
+}
+
+// authenticate is Authenticate with the reason a secret was refused, for the audit line. It
+// returns the stored record when the secret matched a token even if that token is refused, so the
+// audit can name it; an unknown secret returns no record. The reason is for logs only.
+func (m *MachineTokens) authenticate(ctx context.Context, secret string) (TokenRecord, string, error) {
+	if secret == "" {
+		return TokenRecord{}, "empty bearer token", ErrTokenRefused
+	}
 	if !strings.HasPrefix(secret, tokenPrefix) {
-		return TokenRecord{}, ErrTokenRefused
+		return TokenRecord{}, "not a machine token", ErrTokenRefused
 	}
 	record, err := scanToken(m.db.QueryRowContext(ctx, selectColumns+` WHERE secret_hash = ?`, hashSecret(secret)))
 	if err != nil {
-		return TokenRecord{}, ErrTokenRefused
+		if errors.Is(err, sql.ErrNoRows) {
+			return TokenRecord{}, "unknown token", ErrTokenRefused
+		}
+		return TokenRecord{}, "could not read machine token", ErrTokenRefused
 	}
 	now := m.now()
-	if record.InstanceID != m.instanceID || !record.RevokedAt.IsZero() ||
-		(!record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt)) {
-		return TokenRecord{}, ErrTokenRefused
+	switch {
+	case record.InstanceID != m.instanceID:
+		return record, "token minted for another instance", ErrTokenRefused
+	case !record.RevokedAt.IsZero():
+		return record, "token revoked", ErrTokenRefused
+	case !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt):
+		return record, "token expired", ErrTokenRefused
 	}
-	return record, nil
+	return record, "", nil
 }
 
 // ErrTokenNotFound is returned when an id names no token.
