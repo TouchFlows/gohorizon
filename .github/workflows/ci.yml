@@ -234,6 +234,9 @@ jobs:
           /tmp/prometheus-${PROMTOOL_VERSION}.linux-amd64/promtool test rules \
             deployments/prometheus/gohorizon.rules.test.yml
 
+      - name: CRA evidence gate
+        run: go run ./cmd/cragate check
+
       - name: go test
         run: go test -race -count=1 ./...
 
