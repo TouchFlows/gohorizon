@@ -25,6 +25,7 @@ No product from TouchFlows is an in-scope CRA product on the market today.
 | Document | Purpose |
 |---|---|
 | [scope-and-classification.md](scope-and-classification.md) | Product scope, delivery model, category, conformity route, open decisions |
+| [product-register.md](product-register.md) | CRA product register with delivery model, role, category and support record |
 | [risk-assessment.md](risk-assessment.md) | Cybersecurity risk assessment for the planned commercial edition |
 | [technical-documentation.md](technical-documentation.md) | Annex VII technical file index and evidence map |
 | [support-period-and-versioning.md](support-period-and-versioning.md) | Support period, version identification, update path, advisories |
@@ -32,6 +33,8 @@ No product from TouchFlows is an in-scope CRA product on the market today.
 | [incident-reporting-runbook.md](incident-reporting-runbook.md) | Reporting procedure with 24-hour and 72-hour deadlines and templates |
 | [annex-ii-user-instructions.md](annex-ii-user-instructions.md) | Draft Annex II user security instructions |
 | [eu-declaration-of-conformity-template.md](eu-declaration-of-conformity-template.md) | EU declaration of conformity template (not a completed declaration) |
+| [self-assessment-module-a.md](self-assessment-module-a.md) | Module A self-assessment record template (not completed) |
+| [supplier-due-diligence.md](supplier-due-diligence.md) | Third-party component and service due diligence record |
 | [release-checklist.md](release-checklist.md) | Gate that must pass before a commercial release |
 
 ## How to run the release gate

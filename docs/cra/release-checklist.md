@@ -21,6 +21,7 @@ required marker. It does not prove compliance.
 
 - [ ] `docs/cra/README.md`
 - [ ] `docs/cra/scope-and-classification.md`
+- [ ] `docs/cra/product-register.md`
 - [ ] `docs/cra/risk-assessment.md`
 - [ ] `docs/cra/technical-documentation.md`
 - [ ] `docs/cra/support-period-and-versioning.md`
@@ -28,6 +29,8 @@ required marker. It does not prove compliance.
 - [ ] `docs/cra/incident-reporting-runbook.md` (24-hour and 72-hour deadlines)
 - [ ] `docs/cra/annex-ii-user-instructions.md` (Annex II)
 - [ ] `docs/cra/eu-declaration-of-conformity-template.md` (template only, not signed)
+- [ ] `docs/cra/self-assessment-module-a.md` (template only, not completed)
+- [ ] `docs/cra/supplier-due-diligence.md`
 - [ ] `docs/cra/release-checklist.md`
 - [ ] `SECURITY.md`
 

@@ -17,6 +17,21 @@ GoHorizon commercial edition placed on the EU market:
 
 **OPEN (legal):** confirm the definitions and the decision tree with counsel.
 
+## 1a. Decision tree
+
+1. Did an actively exploited vulnerability or severe incident affect a commercial edition placed on the EU market?
+   - **No:** record the event, close the report, and review the decision at triage.
+   - **Yes:** go to step 2.
+2. Did awareness start within the last 24 hours?
+   - **Yes:** submit the early warning now. Go to step 3.
+   - **No:** submit the late early warning now and record the delay. Go to step 3.
+3. Has a corrective or mitigating measure been decided or released?
+   - **Yes:** send the main notification if not sent. Plan the final report.
+   - **No:** send the main notification within 72 hours of awareness. Continue containment and fix.
+4. When is the final report due?
+   - **Exploited vulnerability:** within 14 days after a corrective or mitigating measure is available.
+   - **Severe incident:** within one month after the 72-hour notification.
+
 ## 2. Deadlines
 
 | Event | Deadline | Recipient |

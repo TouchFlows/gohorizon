@@ -23,6 +23,7 @@ var RequiredEvidence = []Evidence{
 	{Path: "SECURITY.md", Markers: []string{"Reporting a vulnerability"}},
 	{Path: "docs/cra/README.md", Markers: []string{"pre-launch preparation"}},
 	{Path: "docs/cra/scope-and-classification.md", Markers: []string{"Customer self-hosting", "not sold"}},
+	{Path: "docs/cra/product-register.md", Markers: []string{"Product rows", "Pre-launch preparation only"}},
 	{Path: "docs/cra/risk-assessment.md", Markers: []string{"risk assessment"}},
 	{Path: "docs/cra/technical-documentation.md", Markers: []string{"Annex VII"}},
 	{Path: "docs/cra/support-period-and-versioning.md", Markers: []string{"support period", "Version identification"}},
@@ -30,6 +31,8 @@ var RequiredEvidence = []Evidence{
 	{Path: "docs/cra/incident-reporting-runbook.md", Markers: []string{"24 hours", "72 hours"}},
 	{Path: "docs/cra/annex-ii-user-instructions.md", Markers: []string{"Annex II"}},
 	{Path: "docs/cra/eu-declaration-of-conformity-template.md", Markers: []string{"NOT A COMPLETED DECLARATION"}},
+	{Path: "docs/cra/self-assessment-module-a.md", Markers: []string{"NOT A COMPLETED SELF-ASSESSMENT"}},
+	{Path: "docs/cra/supplier-due-diligence.md", Markers: []string{"Third-party component due diligence"}},
 	{Path: "docs/cra/release-checklist.md", Markers: []string{"24-hour and 72-hour"}},
 }
 
