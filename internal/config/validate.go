@@ -341,7 +341,7 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		for _, handler := range pipeline.Handlers {
 			// The same alphabet the envelope accepts, because the name has to survive the wire
 			// and the runner routes on it.
-			if !pipeline.External && !queueRE.MatchString(handler) {
+			if !queueRE.MatchString(handler) {
 				errs.add("%s.handlers: %q is not a valid handler name", pipelineLabel, handler)
 			}
 			if seenHandlers[handler] {

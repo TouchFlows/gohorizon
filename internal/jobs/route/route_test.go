@@ -17,12 +17,14 @@ import (
 
 type enqueued struct{ pipeline, payload string }
 
-// fakeStreams records what the router did. enqueueErr makes every copy fail, so the entry must stay pending.
+// fakeStreams records what the router did. enqueueErr makes every copy fail, so the entry must stay pending;
+// ackErr makes every acknowledgement fail, so a copied entry stays pending for redelivery.
 type fakeStreams struct {
 	enqueued    []enqueued
 	acked       []string
 	deadLetters []string
 	enqueueErr  error
+	ackErr      error
 }
 
 func (f *fakeStreams) EnsureJobsGroup(context.Context, string, string) error { return nil }
@@ -33,6 +35,9 @@ func (f *fakeStreams) ClaimJobsGroup(context.Context, string, string, string, ti
 	return nil, nil
 }
 func (f *fakeStreams) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
+	if f.ackErr != nil {
+		return 0, f.ackErr
+	}
 	f.acked = append(f.acked, ids...)
 	return len(ids), nil
 }
@@ -138,6 +143,27 @@ func TestRouteLeavesAFailedCopyPending(t *testing.T) {
 
 	if len(streams.acked) != 0 || len(streams.deadLetters) != 0 {
 		t.Fatalf("acked %v and dead-lettered %v, want the entry left pending", streams.acked, streams.deadLetters)
+	}
+}
+
+func TestRouteLeavesACopiedEntryPendingWhenTheAcknowledgementFails(t *testing.T) {
+	streams := &fakeStreams{ackErr: errors.New("redis is down")}
+	router, err := New(streams, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	payload := envelopeJSON(t, "talkwalker.messages", "touchflows-connect")
+
+	router.route(context.Background(), redis.StreamMessage{ID: "7-0", Fields: map[string]string{"payload": payload}})
+
+	if len(streams.enqueued) != 1 || streams.enqueued[0].pipeline != "talkwalker" || streams.enqueued[0].payload != payload {
+		t.Fatalf("enqueued = %+v, want one copy to talkwalker with the same bytes", streams.enqueued)
+	}
+	if len(streams.acked) != 0 {
+		t.Fatalf("acked = %v, want none: the source entry stays pending", streams.acked)
+	}
+	if len(streams.deadLetters) != 0 {
+		t.Fatalf("dead-lettered = %v, want none", streams.deadLetters)
 	}
 }
 

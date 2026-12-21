@@ -403,6 +403,7 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 		{"no table", "      - name: ingest\n        handlers: [a]\n", "table"},
 		{"a claim window past a day", "      - name: ingest\n        handlers: [a]\n        table: records\n        claim_idle_seconds: 86401\n", "claim_idle_seconds"},
 		{"a table that is not an identifier", "      - name: ingest\n        handlers: [a]\n        table: \"records; DROP TABLE users\"\n", "bare table name"},
+		{"an invalid handler name on an external pipeline", "      - name: ingest\n        external: true\n        handlers: [\"a b\"]\n", "not a valid handler name"},
 	}
 
 	for _, tc := range cases {
