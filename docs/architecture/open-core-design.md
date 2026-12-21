@@ -484,6 +484,11 @@ Reasons: results would add a second persisted stream and a second contract for e
 application's own tables already hold the effect. Revisit only when a concrete producer needs a result it
 cannot read from its own data. **Decided (product owner):** not in the initial contract.
 
+**Revisited (product owner, 2026-12-16):** a result stream is approved for producers that trigger further work on
+completion, the Talkwalker task routing in `docs/architecture/php-task-routing.md`. Results are appended in the same step as
+the acknowledgement or dead-letter, so each completed entry has exactly one result. Not yet built: it changes the wire
+contract and needs its own contract section and tests.
+
 ### 10.9 Roadmap for the contract
 
 | Step | Work | Changes wire or data? | Needs |
