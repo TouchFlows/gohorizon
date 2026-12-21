@@ -22,6 +22,8 @@ delivery and maintenance.
 Trust boundaries: operator browser to HTTP API, commercial management service to
 Community HTTP API (machine token and delegated assertions), GoHorizon to Redis,
 GoHorizon to the application database and PHP CLI, release build to customer host.
+The enterprise service flows, actors and threats are detailed in
+[enterprise-service-threat-model.md](enterprise-service-threat-model.md).
 
 ## 2. Threats and risks
 
@@ -36,8 +38,8 @@ Likelihood and impact are qualitative (low / medium / high).
 | R5 | Redis compromise or untrusted network producer | Medium | High | TLS option for Redis; namespaced keys; trusted-network assumption for producers is documented | **OPEN (engineering):** document network isolation in Annex II; reassess per-application Redis ACLs |
 | R6 | Job payload or envelope handling flaw | Medium | Medium | Envelope validation, JSON Schema validation, permanent rejection of bad payloads, bounded payload size | Existing; add to test evidence |
 | R7 | Supply-chain compromise of Go, npm or PHP dependencies | Medium | High | Lock files, dependency notices, SBOM per release (new), dependency updates, daily scheduled vulnerability audit plus audit on each push and pull request | **OPEN (engineering):** assign the response owner and fix time for failed audits |
-| R8 | Insecure update path or version confusion | Medium | Medium | Immutable release artifacts planned; version in CLI and health; signed/checksummed artifacts not yet defined | **OPEN (engineering/business):** define release signing and update instructions |
-| R9 | New enterprise service adds attack surface | Medium | High | Separate process, public contracts only, no Redis access, audited delegated actions | **OPEN (engineering):** threat model the enterprise service before launch |
+| R8 | Insecure update path or version confusion | Medium | Medium | Version in CLI and health; release checklist; Ed25519 signing of `SHA256SUMS` with `cragate sign`/`verify`, SBOM and release manifest in the `v*` release workflow | **OPEN (business/engineering):** provision the release signing key (public key is a placeholder), decide key rotation/revocation and the update channel |
+| R9 | New enterprise service adds attack surface | Medium | High | Separate process, public contracts only, no Redis access, audited delegated actions; threat model in `enterprise-service-threat-model.md` | Threat model written (`docs/cra/enterprise-service-threat-model.md`); **OPEN (engineering):** verify the commercial service against it before launch |
 | R10 | Incident evidence loss or late report | Low | High | Structured audit log, runbook in this folder | **OPEN (legal/engineering):** ENISA SRP access and CSIRT France contact |
 | R11 | Default configuration is insecure | Medium | Medium | Validation refuses unsafe combinations; auth off by default is a deployment choice | **OPEN (business):** decide secure default for commercial packaging |
 | R12 | Personal or customer data in logs, streams or dead letters | Medium | High | Runbook warns about payload content; dead-letter payloads kept only as needed | Document retention and access in Annex II |

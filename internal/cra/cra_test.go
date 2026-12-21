@@ -22,6 +22,26 @@ func TestCheckPassesOnRepositoryEvidence(t *testing.T) {
 	}
 }
 
+func TestCheckRequiresEnterpriseThreatModel(t *testing.T) {
+	root := t.TempDir()
+	writeEvidenceSet(t, root)
+	path := filepath.Join(root, "docs", "cra", "enterprise-service-threat-model.md")
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove threat model: %v", err)
+	}
+	want := "missing required evidence: docs/cra/enterprise-service-threat-model.md"
+	found := false
+	for _, problem := range Check(root) {
+		if problem == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("a missing enterprise service threat model passed the gate")
+	}
+}
+
 func TestCheckReportsMissingFile(t *testing.T) {
 	root := t.TempDir()
 	problems := Check(root)

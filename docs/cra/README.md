@@ -27,6 +27,7 @@ No product from TouchFlows is an in-scope CRA product on the market today.
 | [scope-and-classification.md](scope-and-classification.md) | Product scope, delivery model, category, conformity route, open decisions |
 | [product-register.md](product-register.md) | CRA product register with delivery model, role, category and support record |
 | [risk-assessment.md](risk-assessment.md) | Cybersecurity risk assessment for the planned commercial edition |
+| [enterprise-service-threat-model.md](enterprise-service-threat-model.md) | Threat model for the planned commercial enterprise service (assets, trust boundaries, threats, residual risk, assumptions) |
 | [technical-documentation.md](technical-documentation.md) | Annex VII technical file index and evidence map |
 | [support-period-and-versioning.md](support-period-and-versioning.md) | Support period, version identification, update path, advisories |
 | [vulnerability-handling.md](vulnerability-handling.md) | Vulnerability handling and coordinated disclosure policy |

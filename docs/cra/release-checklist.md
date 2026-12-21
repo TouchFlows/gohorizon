@@ -24,6 +24,7 @@ production packages. It does not prove compliance.
 - [ ] `docs/cra/scope-and-classification.md`
 - [ ] `docs/cra/product-register.md`
 - [ ] `docs/cra/risk-assessment.md`
+- [ ] `docs/cra/enterprise-service-threat-model.md`
 - [ ] `docs/cra/technical-documentation.md`
 - [ ] `docs/cra/support-period-and-versioning.md`
 - [ ] `docs/cra/vulnerability-handling.md`

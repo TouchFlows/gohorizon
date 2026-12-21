@@ -25,6 +25,7 @@ var RequiredEvidence = []Evidence{
 	{Path: "docs/cra/scope-and-classification.md", Markers: []string{"Customer self-hosting", "not sold"}},
 	{Path: "docs/cra/product-register.md", Markers: []string{"Product rows", "Pre-launch preparation only"}},
 	{Path: "docs/cra/risk-assessment.md", Markers: []string{"risk assessment"}},
+	{Path: "docs/cra/enterprise-service-threat-model.md", Markers: []string{"Threat model", "Trust boundaries", "Residual risk"}},
 	{Path: "docs/cra/technical-documentation.md", Markers: []string{"Annex VII"}},
 	{Path: "docs/cra/support-period-and-versioning.md", Markers: []string{"support period", "Version identification"}},
 	{Path: "docs/cra/vulnerability-handling.md", Markers: []string{"Reporting a vulnerability"}},
