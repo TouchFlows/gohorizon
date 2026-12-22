@@ -64,7 +64,7 @@ flowchart LR
 
     HSTREAM -.->|"planned: consumer claims and acks with the job contract scripts"| EXT
     EXT -.->|"planned: shared writer to its own target"| DB
-    SUP -.->|"open: whether GoHorizon supervises external consumers"| EXT
+    SUP -.->|"planned: starts and controls external workers"| EXT
     COMM -.->|"planned: HTTP API only, never Redis"| API
 
     USER -->|"sign in, open dashboard"| DASH
@@ -98,8 +98,9 @@ pipeline's envelopes to the external pipelines that run their handlers (`interna
 
 Planned, not built: the Laravel worker on the other side. It reads its handler stream with raw
 Redis commands, validates each envelope, runs its own write and acknowledges it. The
-supervisor spawns only `queue:work` processes today, so it does not yet start or control these
-workers. Whether it will is an open decision.
+supervisor spawns only `queue:work` processes today. Planned: the supervisor will start and
+control these workers as a second kind of supervised process, so restarts and stops go through
+GoHorizon.
 
 ## Community and commercial split (planned)
 
