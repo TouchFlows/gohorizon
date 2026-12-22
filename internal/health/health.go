@@ -33,6 +33,26 @@ type Report struct {
 	// plane is a state to look at, not a failed health check, and /metrics is where a rule
 	// reads it (docs/adr/0015).
 	Jobs []JobPipeline `json:"jobs,omitempty"`
+	// Routers are the route sources' read loops, each with whether it is running, when it last
+	// read successfully, how many consecutive reads failed, and the pending entries in its source
+	// group now. They are body-only like jobs: a route source that stopped is a state to act on,
+	// not a failed health check (docs/adr/0004).
+	Routers []Router `json:"routers,omitempty"`
+}
+
+// Router is one route source's read loop as health publishes it. Pending is the current number of
+// entries in the source group that were read and not acknowledged; it is absent when Redis could not
+// be read at this report. FailedReads counts consecutive failed reads or claims, reset by a
+// successful read. LastSuccessAt is when the loop last read successfully, in unix seconds, 0 before
+// its first success.
+type Router struct {
+	Application   string    `json:"application"`
+	Pipeline      string    `json:"pipeline"`
+	Running       bool      `json:"running"`
+	LastSuccessAt int64     `json:"last_success_at,omitempty"`
+	FailedReads   int       `json:"failed_reads"`
+	LastError     string    `json:"last_error,omitempty"`
+	Pending       *JobCount `json:"pending,omitempty"`
 }
 
 // JobCount is one count of native deliveries and the window it covers. The two are printed

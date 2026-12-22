@@ -479,6 +479,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 // client satisfies it; a test can supply a fake, so the start-up path runs without a server.
 type nativeStore interface {
 	jobs.Stream
+	PendingJobs(ctx context.Context, pipeline, group string) (int, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
 	JobPersistence(ctx context.Context) (redis.Persistence, error)
 	Close() error
@@ -1638,6 +1639,7 @@ func (s *Service) Report() health.Report {
 	}
 
 	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
+	report.Routers = routerHealth(s.routers)
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1716,6 +1718,31 @@ func routePipelines(routers []*route.Router) []health.JobPipeline {
 		pipelines = append(pipelines, row)
 	}
 	return pipelines
+}
+
+// routerHealth turns each router's read loop and pending count into the report's router rows. The
+// pending reads share one deadline for the same reason jobPipelines shares one.
+func routerHealth(routers []*route.Router) []health.Router {
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
+	rows := make([]health.Router, 0, len(routers))
+	for _, router := range routers {
+		stats := router.Stats()
+		row := health.Router{
+			Application:   router.Application(),
+			Pipeline:      router.Pipeline(),
+			Running:       stats.Running,
+			LastSuccessAt: unixSeconds(stats.LastSuccess),
+			FailedReads:   stats.FailedReads,
+			LastError:     errtext.Clip(stats.LastError),
+		}
+		if pending, err := router.PendingJobs(ctx); err == nil {
+			current := health.Current(pending)
+			row.Pending = &current
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // backlogReadTimeout bounds the reads of every pipeline's dead-letter backlog in one report. A

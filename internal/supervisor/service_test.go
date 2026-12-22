@@ -2344,6 +2344,10 @@ func (f *fixtureJobsStream) ClaimJobsGroup(context.Context, string, string, stri
 	return nil, nil
 }
 
+func (f *fixtureJobsStream) PendingJobs(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
 func (f *fixtureJobsStream) AckJobs(_ context.Context, pipeline, _ string, ids ...string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

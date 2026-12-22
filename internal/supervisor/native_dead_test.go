@@ -50,6 +50,7 @@ type routeDeadStream struct {
 	discarded    int
 	deadLettered int
 	backlog      int
+	pending      int
 }
 
 func (s *routeDeadStream) DeadJobPayload(context.Context, string, string) (string, string, bool, error) {
@@ -72,6 +73,9 @@ func (s *routeDeadStream) DeadLetteredJobs(context.Context, string) (int, error)
 }
 func (s *routeDeadStream) DeadLetterBacklog(context.Context, string) (int, error) {
 	return s.backlog, nil
+}
+func (s *routeDeadStream) PendingJobs(context.Context, string, string) (int, error) {
+	return s.pending, nil
 }
 
 func routeDeadService(t *testing.T, stream *routeDeadStream) *Service {
@@ -152,7 +156,7 @@ func TestRouteSourceDeadLettersReachTheReport(t *testing.T) {
 		routingStream: routingStream{&fixtureJobsStream{
 			deadList: []redis.DeadEntry{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 1, Category: "unroutable"}},
 		}},
-		handled: 5, deadLettered: 2, backlog: 1,
+		handled: 5, deadLettered: 2, backlog: 1, pending: 4,
 	}
 	routers := routeDeadService(t, stream).routers
 	service := &Service{
@@ -177,6 +181,19 @@ func TestRouteSourceDeadLettersReachTheReport(t *testing.T) {
 	}
 	if row.DeadLetterBacklog == nil || *row.DeadLetterBacklog != health.Current(1) {
 		t.Errorf("dead-letter backlog = %v, want current 1", row.DeadLetterBacklog)
+	}
+	if len(report.Routers) != 1 {
+		t.Fatalf("routers = %+v, want the route source row", report.Routers)
+	}
+	routerRow := report.Routers[0]
+	if routerRow.Application != "touchflows-connect" || routerRow.Pipeline != "ingest" {
+		t.Fatalf("router row = %+v, want the route source", routerRow)
+	}
+	if routerRow.Running || routerRow.FailedReads != 0 || routerRow.LastSuccessAt != 0 {
+		t.Errorf("router row = %+v, want a stopped router with no failed reads yet", routerRow)
+	}
+	if routerRow.Pending == nil || *routerRow.Pending != health.Current(4) {
+		t.Errorf("router pending = %v, want current 4", routerRow.Pending)
 	}
 }
 

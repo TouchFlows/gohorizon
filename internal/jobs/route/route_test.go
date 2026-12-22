@@ -27,6 +27,10 @@ type fakeStreams struct {
 	deadLetters []string
 	enqueueErr  error
 	ackErr      error
+	pending     int
+	readErr     error
+	readBlockAt int
+	readCalls   int
 
 	deadEntries  []redis.DeadEntry
 	deadPayloads map[string]string
@@ -39,11 +43,22 @@ type fakeStreams struct {
 }
 
 func (f *fakeStreams) EnsureJobsGroup(context.Context, string, string) error { return nil }
-func (f *fakeStreams) ReadJobsGroup(context.Context, string, string, string, string, int64, time.Duration) ([]redis.StreamMessage, error) {
+func (f *fakeStreams) ReadJobsGroup(ctx context.Context, _, _, _, _ string, _ int64, _ time.Duration) ([]redis.StreamMessage, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	f.readCalls++
+	if f.readBlockAt > 0 && f.readCalls >= f.readBlockAt {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return nil, nil
 }
 func (f *fakeStreams) ClaimJobsGroup(context.Context, string, string, string, time.Duration, int64) ([]redis.StreamMessage, error) {
 	return nil, nil
+}
+func (f *fakeStreams) PendingJobs(context.Context, string, string) (int, error) {
+	return f.pending, nil
 }
 func (f *fakeStreams) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
 	if f.ackErr != nil {
@@ -285,6 +300,75 @@ func TestRouterRefusesToRequeueADeadLetterItWouldDeadLetterAgain(t *testing.T) {
 				t.Errorf("requeued = %+v, want nothing moved", streams.requeuedDead)
 			}
 		})
+	}
+}
+
+func TestRouterStatsReportRunningSuccessAndFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	streams := &fakeStreams{readBlockAt: 2}
+	router, err := New(streams, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- router.Run(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		stats := router.Stats()
+		if stats.Running && !stats.LastSuccess.IsZero() && stats.FailedReads == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("router never reported a running loop with a successful read: %+v", stats)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats := router.Stats(); stats.Running {
+		t.Errorf("router stats = %+v, want stopped after Run returned", stats)
+	}
+
+	failCtx, cancelFail := context.WithCancel(context.Background())
+	broken, err := New(&fakeStreams{readErr: errors.New("redis is down")}, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	failDone := make(chan error, 1)
+	go func() { failDone <- broken.Run(failCtx) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		stats := broken.Stats()
+		if stats.Running && stats.FailedReads == 1 && stats.LastError == "redis is down" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("router never reported the failed read: %+v", stats)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelFail()
+	if err := <-failDone; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	broken.noteSuccess(time.Now())
+	if stats := broken.Stats(); stats.FailedReads != 0 || stats.LastError != "" || stats.LastSuccess.IsZero() {
+		t.Errorf("recovered stats = %+v, want the streak and error cleared", stats)
+	}
+}
+
+func TestRouterPendingJobsReadsTheSourceGroup(t *testing.T) {
+	streams := &fakeStreams{pending: 7}
+	router, err := New(streams, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, err := router.PendingJobs(context.Background())
+	if err != nil || got != 7 {
+		t.Fatalf("PendingJobs = %d, %v; want 7, nil", got, err)
 	}
 }
 

@@ -93,6 +93,15 @@ const (
 	// The read status is written for every pipeline, so an unreadable backlog is a 0 an alert can
 	// see, not a missing sample it cannot tell from an empty stream.
 	metricJobsDeadLetterBacklogReadOK = "gohorizon_jobs_dead_letter_backlog_read_ok"
+	// Each route source's read loop: running says the loop is alive, last success dates its
+	// heartbeat, failed reads is the streak behind a Redis outage, and pending is what the source
+	// group holds unacknowledged now. Pending is absent when Redis could not be read; the read_ok
+	// gauge beside it makes that failure visible instead of looking like an empty group.
+	metricRouterRunning       = "gohorizon_router_running"
+	metricRouterLastSuccess   = "gohorizon_router_last_success_timestamp_seconds"
+	metricRouterFailedReads   = "gohorizon_router_failed_reads"
+	metricRouterPending       = "gohorizon_router_pending"
+	metricRouterPendingReadOK = "gohorizon_router_pending_read_ok"
 )
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
@@ -322,6 +331,46 @@ func exposition(report health.Report, now time.Time) string {
 		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
 
+	// One row per route source, in name order: a stopped loop is a zero on the running gauge, its
+	// last success goes stale, and a pending count that is absent is a failed read rather than an
+	// empty group.
+	routers := sortedRouters(report.Routers)
+	writeFamily(&b, metricRouterRunning, "gauge",
+		"1 when the route source's read loop is running, 0 when it has stopped or failed to start.")
+	for _, router := range routers {
+		running := 0
+		if router.Running {
+			running = 1
+		}
+		writeSample(&b, metricRouterRunning, running, "application", router.Application, "pipeline", router.Pipeline)
+	}
+	writeFamily(&b, metricRouterLastSuccess, "gauge",
+		"Unix seconds when the route source's read loop last read successfully, 0 when it never has.")
+	for _, router := range routers {
+		writeSample(&b, metricRouterLastSuccess, int(router.LastSuccessAt), "application", router.Application, "pipeline", router.Pipeline)
+	}
+	writeFamily(&b, metricRouterFailedReads, "gauge",
+		"Consecutive failed reads or claims of the route source since the last one that succeeded.")
+	for _, router := range routers {
+		writeSample(&b, metricRouterFailedReads, router.FailedReads, "application", router.Application, "pipeline", router.Pipeline)
+	}
+	writeFamily(&b, metricRouterPending, "gauge",
+		"Entries in the route source's consumer group that were read and not acknowledged now. No sample means Redis could not be read at the scrape.")
+	for _, router := range routers {
+		if router.Pending != nil {
+			writeSample(&b, metricRouterPending, router.Pending.Total, "application", router.Application, "pipeline", router.Pipeline)
+		}
+	}
+	writeFamily(&b, metricRouterPendingReadOK, "gauge",
+		"Whether the route source's pending count could be read at the scrape: 1 when it was, 0 when Redis did not answer.")
+	for _, router := range routers {
+		ok := 0
+		if router.Pending != nil {
+			ok = 1
+		}
+		writeSample(&b, metricRouterPendingReadOK, ok, "application", router.Application, "pipeline", router.Pipeline)
+	}
+
 	// Every supervisor gets a sample: an alert on this gauge needs a zero to compare, and
 	// the count is known whether or not anyone is crash looping.
 	writeFamily(&b, metricCrashLooping, "gauge",
@@ -344,6 +393,19 @@ func exposition(report health.Report, now time.Time) string {
 func sortedPipelines(pipelines []health.JobPipeline) []health.JobPipeline {
 	ordered := slices.Clone(pipelines)
 	slices.SortFunc(ordered, func(a, b health.JobPipeline) int {
+		if c := strings.Compare(a.Application, b.Application); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Pipeline, b.Pipeline)
+	})
+	return ordered
+}
+
+// sortedRouters orders the route sources by application and pipeline, so two scrapes of the same
+// state are the same bytes whatever order the configuration lists them in.
+func sortedRouters(routers []health.Router) []health.Router {
+	ordered := slices.Clone(routers)
+	slices.SortFunc(ordered, func(a, b health.Router) int {
 		if c := strings.Compare(a.Application, b.Application); c != 0 {
 			return c
 		}

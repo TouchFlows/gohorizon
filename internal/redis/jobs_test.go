@@ -84,6 +84,13 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 	}
 
 	// Nothing was acknowledged, so the entries are pending for runner-a.
+	pending, err := client.PendingJobs(ctx, "provider-ingestion", group)
+	if err != nil {
+		t.Fatalf("PendingJobs: %v", err)
+	}
+	if pending != 2 {
+		t.Errorf("pending = %d, want the 2 unacknowledged entries", pending)
+	}
 	time.Sleep(2 * time.Millisecond)
 	claimed, err := client.ClaimJobsGroup(ctx, "provider-ingestion", group, "runner-b", time.Millisecond, 10)
 	if err != nil {
@@ -98,6 +105,9 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 
 	if _, err := client.AckJobs(ctx, "provider-ingestion", group, claimed[0].ID, claimed[1].ID); err != nil {
 		t.Fatalf("AckJobs: %v", err)
+	}
+	if pending, err := client.PendingJobs(ctx, "provider-ingestion", group); err != nil || pending != 0 {
+		t.Errorf("PendingJobs after the ack = %d, %v; want 0, nil", pending, err)
 	}
 	time.Sleep(2 * time.Millisecond)
 	after, err := client.ClaimJobsGroup(ctx, "provider-ingestion", group, "runner-c", time.Millisecond, 10)

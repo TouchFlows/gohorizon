@@ -16,6 +16,7 @@ import (
 // with one worker stuck in a crash loop.
 func prometheusReport() health.Report {
 	pending, reserved := 5, 0
+	pendingCurrent := health.Current(4)
 	return health.Report{
 		Status:       "ok",
 		Lock:         health.Lock{Held: true},
@@ -30,6 +31,9 @@ func prometheusReport() health.Report {
 		Jobs: []health.JobPipeline{
 			{Application: "production", Pipeline: "reports"}, // configured second, written first here to prove the order
 			{Application: "production", Pipeline: "provider-ingestion", Handled: health.Lifetime(9), Failed: health.SinceStart(2), Discarded: health.Lifetime(1), DeadLettered: health.Lifetime(4)},
+		},
+		Routers: []health.Router{
+			{Application: "touchflows-connect", Pipeline: "ingest", Running: true, LastSuccessAt: 1763600000, FailedReads: 1, Pending: &pendingCurrent},
 		},
 		Supervisors: []health.Supervisor{{
 			ID:      "default",
@@ -137,6 +141,34 @@ func TestMetricsExpositionServesTheOperationalState(t *testing.T) {
 	// Queues are ordered by name, so a scrape of the same state is the same bytes.
 	if strings.Index(body, `queue="default"`) > strings.Index(body, `queue="reports"`) {
 		t.Errorf("queues are not in name order:\n%s", body)
+	}
+}
+
+// TestMetricsExpositionReportsRouterHealth is the route-source half: the loop's running state,
+// heartbeat, failed-read streak and pending count are exported per source, and an unread pending
+// count is a read_ok of 0 rather than a zero that looks like an empty group.
+func TestMetricsExpositionReportsRouterHealth(t *testing.T) {
+	body := exposition(prometheusReport(), time.Unix(1763600000, 0))
+	for _, want := range []string{
+		"# TYPE gohorizon_router_running gauge\ngohorizon_router_running{application=\"touchflows-connect\",pipeline=\"ingest\"} 1\n",
+		"# TYPE gohorizon_router_last_success_timestamp_seconds gauge\ngohorizon_router_last_success_timestamp_seconds{application=\"touchflows-connect\",pipeline=\"ingest\"} 1763600000\n",
+		"# TYPE gohorizon_router_failed_reads gauge\ngohorizon_router_failed_reads{application=\"touchflows-connect\",pipeline=\"ingest\"} 1\n",
+		"# TYPE gohorizon_router_pending gauge\ngohorizon_router_pending{application=\"touchflows-connect\",pipeline=\"ingest\"} 4\n",
+		"# TYPE gohorizon_router_pending_read_ok gauge\ngohorizon_router_pending_read_ok{application=\"touchflows-connect\",pipeline=\"ingest\"} 1\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("exposition missing:\n%s", want)
+		}
+	}
+
+	unread := prometheusReport()
+	unread.Routers[0].Pending = nil
+	body = exposition(unread, time.Unix(1763600000, 0))
+	if strings.Contains(body, "gohorizon_router_pending{") {
+		t.Error("exposition has a pending sample for a read that failed")
+	}
+	if !strings.Contains(body, "gohorizon_router_pending_read_ok{application=\"touchflows-connect\",pipeline=\"ingest\"} 0\n") {
+		t.Error("exposition lacks a pending read_ok of 0 for a failed read")
 	}
 }
 

@@ -264,6 +264,21 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 	return streamMessages(messages), nil
 }
 
+// PendingJobs reports how many entries of one pipeline's stream are pending for its group now:
+// entries a consumer read and did not acknowledge. A missing stream or group is an error, because
+// the router has not created them yet and no count exists to report.
+func (c *Client) PendingJobs(ctx context.Context, pipeline, group string) (int, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	pending, err := c.rdb.XPending(ctx, stream, group).Result()
+	if err != nil {
+		return 0, fmt.Errorf("read pending entries of group %q on %s: %w", group, stream, err)
+	}
+	return int(pending.Count), nil
+}
+
 // maxDeadLetterReasonBytes bounds the reason a dead-lettered entry carries. The reason is a
 // handler's error text, which a handler does not bound, and a dead-letter entry should stay the
 // size of the job it records.

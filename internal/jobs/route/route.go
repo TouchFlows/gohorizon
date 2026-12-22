@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	jobstore "github.com/gohorizon/gohorizon/internal/jobs"
@@ -26,6 +27,7 @@ type Streams interface {
 	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
 	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
 	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
+	PendingJobs(ctx context.Context, pipeline, group string) (int, error)
 	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
 	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
@@ -48,10 +50,23 @@ type Spec struct {
 	Logger      *slog.Logger
 }
 
+// Stats is how the router's read loop is doing now and since it started.
+// FailedReads counts consecutive failed reads or claims: a successful read resets it. LastError
+// holds the latest read or start failure, cleared by the next successful read.
+type Stats struct {
+	Running     bool
+	LastSuccess time.Time
+	FailedReads int
+	LastError   string
+}
+
 // Router copies envelopes from its source stream to the streams their handlers read.
 type Router struct {
 	streams Streams
 	spec    Spec
+
+	mu    sync.Mutex
+	stats Stats
 }
 
 // Application is the application that owns the source pipeline, so operators act only on the
@@ -104,21 +119,29 @@ func New(streams Streams, spec Spec) (*Router, error) {
 // outage does not stop the loop for good.
 func (r *Router) Run(ctx context.Context) error {
 	if err := r.streams.EnsureJobsGroup(ctx, r.spec.Source, r.spec.Group); err != nil {
+		r.noteError(err)
 		return fmt.Errorf("router for %q: %w", r.spec.Source, err)
 	}
+	r.noteRunning(true)
+	defer r.noteRunning(false)
 	for ctx.Err() == nil {
 		messages, err := r.streams.ReadJobsGroup(ctx, r.spec.Source, r.spec.Group, r.spec.Consumer, ">", r.spec.Batch, r.spec.Block)
 		if err != nil {
+			r.noteFailure(err)
 			r.spec.Logger.Warn("router read failed", "source", r.spec.Source, "error", err)
 			if !wait(ctx, time.Second) {
 				break
 			}
 			continue
 		}
+		r.noteSuccess(time.Now())
 		if len(messages) == 0 {
 			messages, err = r.streams.ClaimJobsGroup(ctx, r.spec.Source, r.spec.Group, r.spec.Consumer, r.spec.ClaimIdle, r.spec.Batch)
 			if err != nil {
+				r.noteFailure(err)
 				r.spec.Logger.Warn("router claim failed", "source", r.spec.Source, "error", err)
+			} else {
+				r.noteSuccess(time.Now())
 			}
 		}
 		for _, message := range messages {
@@ -126,6 +149,45 @@ func (r *Router) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Stats returns a snapshot of the router's read loop.
+func (r *Router) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+// PendingJobs reports how many entries of the source stream are pending for the router's group now.
+func (r *Router) PendingJobs(ctx context.Context) (int, error) {
+	return r.streams.PendingJobs(ctx, r.spec.Source, r.spec.Group)
+}
+
+func (r *Router) noteRunning(running bool) {
+	r.mu.Lock()
+	r.stats.Running = running
+	r.mu.Unlock()
+}
+
+func (r *Router) noteSuccess(at time.Time) {
+	r.mu.Lock()
+	r.stats.LastSuccess = at
+	r.stats.FailedReads = 0
+	r.stats.LastError = ""
+	r.mu.Unlock()
+}
+
+func (r *Router) noteError(err error) {
+	r.mu.Lock()
+	r.stats.LastError = err.Error()
+	r.mu.Unlock()
+}
+
+func (r *Router) noteFailure(err error) {
+	r.mu.Lock()
+	r.stats.FailedReads++
+	r.stats.LastError = err.Error()
+	r.mu.Unlock()
 }
 
 // route moves one entry. It returns nothing: the outcome is either an acknowledgement, a discard, or a pending
