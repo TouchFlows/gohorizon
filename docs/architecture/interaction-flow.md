@@ -36,7 +36,7 @@ flowchart LR
     end
 
     DB[("MariaDB or Galera<br/>application schema")]
-    EXT["Private external runner<br/>source API to database cluster"]
+    EXT["External runner<br/>Laravel worker reads envelopes,<br/>writes to its own target"]
     COMM["Commercial service<br/>separate private repo"]
     OPS["Prometheus and alerts"]
     USER(["Person in a browser<br/>viewer, operator, administrator"])
@@ -62,8 +62,9 @@ flowchart LR
     HSTREAM -->|"claim and ack"| RUNNER
     RUNNER -->|"idempotent write, scoped user"| DB
 
-    HSTREAM -.->|"planned: claim and ack over the job contract"| EXT
-    EXT -.->|"planned: writes to its own target"| DB
+    HSTREAM -.->|"planned: consumer claims and acks with the job contract scripts"| EXT
+    EXT -.->|"planned: shared writer to its own target"| DB
+    SUP -.->|"open: whether GoHorizon supervises external consumers"| EXT
     COMM -.->|"planned: HTTP API only, never Redis"| API
 
     USER -->|"sign in, open dashboard"| DASH
@@ -89,13 +90,16 @@ flowchart LR
 5. **Queue depth.** Every 15 seconds GoHorizon runs `gohorizon:inspect` in the application and reads pending, reserved and delayed counts.
 6. **Routing and execution.** The router copies each envelope to the stream of the handler it names, and the native runner runs built-in handlers in the same process. A handler's write is its own idempotency check.
 
-## Pluggable runners (planned)
+## External runners
 
-Today the only handlers are the ones compiled into GoHorizon. The job envelope and the Redis
-stream contract are public (`pkg/jobs`, `docs/architecture/job-wire-contract.md`), so a runner
-outside this repository can read the same streams. Control of an external runner by GoHorizon,
-and any source to any destination, are not built. The open-core design lists a plugin framework
-as not proposed, so this is a roadmap direction, not a commitment.
+Built today: a pipeline can be marked `external` in config, and a route copies a source
+pipeline's envelopes to the external pipelines that run their handlers (`internal/config`,
+`internal/jobs/route`). The Laravel `JobPublisher` in `gohorizon/laravel` writes the envelopes.
+
+Planned, not built: the Laravel worker on the other side. It reads its handler stream with raw
+Redis commands, validates each envelope, runs its own write and acknowledges it. The
+supervisor spawns only `queue:work` processes today, so it does not yet start or control these
+workers. Whether it will is an open decision.
 
 ## Community and commercial split (planned)
 
