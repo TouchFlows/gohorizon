@@ -36,7 +36,8 @@ flowchart LR
     end
 
     DB[("MariaDB or Galera<br/>application schema")]
-    EXT["External runner<br/>Laravel worker reads envelopes,<br/>writes to its own target"]
+    FETCH["External fetcher<br/>Go process, pulls from a source API"]
+    EXT["External Laravel workers<br/>process envelopes and save"]
     COMM["Commercial service<br/>separate private repo"]
     OPS["Prometheus and alerts"]
     USER(["Person in a browser<br/>viewer, operator, administrator"])
@@ -62,8 +63,9 @@ flowchart LR
     HSTREAM -->|"claim and ack"| RUNNER
     RUNNER -->|"idempotent write, scoped user"| DB
 
-    HSTREAM -.->|"planned: consumer claims and acks with the job contract scripts"| EXT
-    EXT -.->|"planned: shared writer to its own target"| DB
+    FETCH -.->|"planned: fetched work enters as envelopes, hand-off not yet specified"| SRC
+    HSTREAM -.->|"planned: workers claim and ack with the job contract scripts"| EXT
+    EXT -.->|"planned: save to its own target"| DB
     SUP -.->|"planned: starts and controls external workers"| EXT
     COMM -.->|"planned: HTTP API only, never Redis"| API
 
@@ -96,11 +98,11 @@ Built today: a pipeline can be marked `external` in config, and a route copies a
 pipeline's envelopes to the external pipelines that run their handlers (`internal/config`,
 `internal/jobs/route`). The Laravel `JobPublisher` in `gohorizon/laravel` writes the envelopes.
 
-Planned, not built: the Laravel worker on the other side. It reads its handler stream with raw
-Redis commands, validates each envelope, runs its own write and acknowledges it. The
-supervisor spawns only `queue:work` processes today. Planned: the supervisor will start and
-control these workers as a second kind of supervised process, so restarts and stops go through
-GoHorizon.
+Planned, not built: a split runner. A Go process fetches from the source API, and Laravel
+workers process the work and save it to the target. The workers read their handler stream with
+raw Redis commands, validate each envelope, save, and acknowledge it. How the fetched work gets
+into the stream is not yet specified, so that edge is a placeholder. The supervisor spawns only
+`queue:work` processes today. Planned: it will start and control these workers too.
 
 ## Community and commercial split (planned)
 
