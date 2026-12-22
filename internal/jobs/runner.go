@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -245,7 +243,7 @@ func (r *Runner) ClaimIdle() time.Duration { return r.spec.ClaimIdle }
 // read from Redis on each call, not kept in memory: an operator who trims the stream must be seen
 // by the next read.
 func (r *Runner) DeadLetterBacklog(ctx context.Context) (int, error) {
-	return r.streams.DeadLetterBacklog(ctx, r.spec.Pipeline)
+	return DeadLetterBacklog(ctx, r.streams, r.spec.Pipeline)
 }
 
 // ErrDeadJobNotFound means the dead-letter stream holds no such entry any more.
@@ -274,27 +272,7 @@ type NativePipeline struct {
 // payload is decoded and checked the way the runner checks a delivery first, and is requeued exactly
 // as stored (docs/adr/0017).
 func (r *Runner) RequeueDeadJob(ctx context.Context, id string) (requeued, sourceID string, err error) {
-	payload, sourceID, found, err := r.streams.DeadJobPayload(ctx, r.spec.Pipeline, id)
-	if err != nil {
-		return "", "", err
-	}
-	if !found {
-		return "", "", ErrDeadJobNotFound
-	}
-	if err := r.refuseUnrunnable(payload); err != nil {
-		return "", "", err
-	}
-	requeued, moved, err := r.streams.RequeueDeadJob(ctx, r.spec.Pipeline, id, payload)
-	if errors.Is(err, redis.ErrDeadJobChanged) {
-		return "", "", ErrDeadJobChanged
-	}
-	if err != nil {
-		return "", "", err
-	}
-	if !moved {
-		return "", "", ErrDeadJobNotFound
-	}
-	return requeued, sourceID, nil
+	return RequeueDeadJob(ctx, r.streams, r.spec.Pipeline, id, r.refuseUnrunnable)
 }
 
 // DeadJob is one dead-lettered entry as the dead-letter list shows it (docs/adr/0017). Category names the
@@ -326,52 +304,12 @@ const (
 // when it is set. It reads one entry more than the page holds, so a full page knows whether another
 // follows without a second read.
 func (r *Runner) ListDeadJobs(ctx context.Context, before string, limit int) (DeadJobsPage, error) {
-	if limit < 1 || limit > MaxDeadJobsLimit {
-		return DeadJobsPage{}, fmt.Errorf("dead-letter page size %d is outside 1 to %d", limit, MaxDeadJobsLimit)
-	}
-	entries, err := r.streams.DeadJobs(ctx, r.spec.Pipeline, before, int64(limit)+1)
-	if err != nil {
-		return DeadJobsPage{}, err
-	}
-	var page DeadJobsPage
-	if len(entries) > limit {
-		entries = entries[:limit]
-		page.NextBefore = entries[limit-1].ID
-	}
-	page.Jobs = make([]DeadJob, 0, len(entries))
-	for _, entry := range entries {
-		page.Jobs = append(page.Jobs, DeadJob{
-			ID:       entry.ID,
-			SourceID: entry.SourceID,
-			Attempts: entry.Attempts,
-			Category: entry.Category,
-			DeadAt:   deadAt(entry.ID),
-		})
-	}
-	return page, nil
-}
-
-// deadAt is the time a stream id was written: the id leads with its milliseconds. An id it cannot read
-// gives the zero time rather than failing a page that is otherwise good.
-func deadAt(id string) time.Time {
-	millis, _, _ := strings.Cut(id, "-")
-	ms, err := strconv.ParseInt(millis, 10, 64)
-	if err != nil {
-		return time.Time{}
-	}
-	return time.UnixMilli(ms).UTC()
+	return ListDeadJobs(ctx, r.streams, r.spec.Pipeline, before, limit)
 }
 
 // PurgeDeadJob removes one dead-lettered entry, and nothing else (docs/adr/0017).
 func (r *Runner) PurgeDeadJob(ctx context.Context, id string) error {
-	removed, err := r.streams.PurgeDeadJob(ctx, r.spec.Pipeline, id)
-	if err != nil {
-		return err
-	}
-	if !removed {
-		return ErrDeadJobNotFound
-	}
-	return nil
+	return PurgeDeadJob(ctx, r.streams, r.spec.Pipeline, id)
 }
 
 // refuseUnrunnable applies the checks handle applies to a delivery, so a requeue is refused for

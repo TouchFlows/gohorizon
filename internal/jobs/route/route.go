@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"time"
 
+	jobstore "github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
@@ -28,6 +29,10 @@ type Streams interface {
 	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
 	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
+	HandledJobs(ctx context.Context, pipeline string) (int, error)
+	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
+	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
+	jobstore.DeadStream
 }
 
 // Spec describes one router. Routes maps a handler name to the pipeline whose stream runs that handler.
@@ -48,6 +53,13 @@ type Router struct {
 	streams Streams
 	spec    Spec
 }
+
+// Application is the application that owns the source pipeline, so operators act only on the
+// stream in the application they named.
+func (r *Router) Application() string { return r.spec.Application }
+
+// Pipeline is the route's source pipeline: the stream this router reads and dead-letters.
+func (r *Router) Pipeline() string { return r.spec.Source }
 
 // New checks the spec and returns a router that is not yet running.
 func New(streams Streams, spec Spec) (*Router, error) {
@@ -150,6 +162,62 @@ func (r *Router) route(ctx context.Context, message redis.StreamMessage) {
 	if _, err := r.streams.AckJobs(ctx, r.spec.Source, r.spec.Group, message.ID); err != nil {
 		r.spec.Logger.Warn("router acknowledge failed; the job may be copied twice", "source", r.spec.Source, "job_id", envelope.JobID, "error", err)
 	}
+}
+
+// DeadLetterBacklog reads how many entries wait in the source pipeline's dead-letter stream now.
+func (r *Router) DeadLetterBacklog(ctx context.Context) (int, error) {
+	return jobstore.DeadLetterBacklog(ctx, r.streams, r.spec.Source)
+}
+
+// HandledJobs reads the source pipeline's lifetime count of copied entries the router acknowledged.
+func (r *Router) HandledJobs(ctx context.Context) (int, error) {
+	return r.streams.HandledJobs(ctx, r.spec.Source)
+}
+
+// DiscardedJobs reads the source pipeline's lifetime discarded count.
+func (r *Router) DiscardedJobs(ctx context.Context) (int, error) {
+	return r.streams.DiscardedJobs(ctx, r.spec.Source)
+}
+
+// DeadLetteredJobs reads the source pipeline's lifetime count of entries the router dead-lettered.
+func (r *Router) DeadLetteredJobs(ctx context.Context) (int, error) {
+	return r.streams.DeadLetteredJobs(ctx, r.spec.Source)
+}
+
+// ListDeadJobs reads one page of the source pipeline's dead-letter stream, newest first.
+func (r *Router) ListDeadJobs(ctx context.Context, before string, limit int) (jobstore.DeadJobsPage, error) {
+	return jobstore.ListDeadJobs(ctx, r.streams, r.spec.Source, before, limit)
+}
+
+// RequeueDeadJob moves one dead-lettered entry back to the source pipeline so the router routes it
+// again. It is refused when a redelivery would be dead-lettered again: a payload that does not
+// decode, another application's envelope, or a handler this router has no route for.
+func (r *Router) RequeueDeadJob(ctx context.Context, id string) (requeued, sourceID string, err error) {
+	return jobstore.RequeueDeadJob(ctx, r.streams, r.spec.Source, id, r.refuseUnroutable)
+}
+
+// refuseUnroutable applies the router's routing checks to a dead-lettered payload, so a requeue is
+// refused for what the router would dead-letter again.
+func (r *Router) refuseUnroutable(payload string) error {
+	envelope, err := jobs.Decode([]byte(payload))
+	if err != nil {
+		return fmt.Errorf("%w: %v", jobstore.ErrDeadJobRefused, err)
+	}
+	if err := envelope.Validate(); err != nil {
+		return fmt.Errorf("%w: envelope is invalid: %v", jobstore.ErrDeadJobRefused, err)
+	}
+	if envelope.Application != r.spec.Application {
+		return fmt.Errorf("%w: envelope belongs to application %s", jobstore.ErrDeadJobRefused, envelope.Application)
+	}
+	if _, ok := r.spec.Routes[envelope.Handler]; !ok {
+		return fmt.Errorf("%w: no route is configured for handler %q", jobstore.ErrDeadJobRefused, envelope.Handler)
+	}
+	return nil
+}
+
+// PurgeDeadJob removes one dead-lettered entry from the source pipeline's dead-letter stream.
+func (r *Router) PurgeDeadJob(ctx context.Context, id string) error {
+	return jobstore.PurgeDeadJob(ctx, r.streams, r.spec.Source, id)
 }
 
 // deadLetter parks an entry the router cannot route. One delivery is the attempt limit, because the router never

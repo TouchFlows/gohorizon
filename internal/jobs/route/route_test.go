@@ -11,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	jobstore "github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/redis"
 	"github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
 type enqueued struct{ pipeline, payload string }
+type requeuedDead struct{ pipeline, id, payload string }
 
 // fakeStreams records what the router did. enqueueErr makes every copy fail, so the entry must stay pending;
 // ackErr makes every acknowledgement fail, so a copied entry stays pending for redelivery.
@@ -25,6 +27,15 @@ type fakeStreams struct {
 	deadLetters []string
 	enqueueErr  error
 	ackErr      error
+
+	deadEntries  []redis.DeadEntry
+	deadPayloads map[string]string
+	deadSources  map[string]string
+	requeuedDead []requeuedDead
+	purgedDead   []string
+	handled      int
+	discarded    int
+	deadLettered int
 }
 
 func (f *fakeStreams) EnsureJobsGroup(context.Context, string, string) error { return nil }
@@ -54,6 +65,44 @@ func (f *fakeStreams) EnqueueJob(_ context.Context, pipeline, payload string) (s
 	}
 	f.enqueued = append(f.enqueued, enqueued{pipeline, payload})
 	return "1-0", nil
+}
+func (f *fakeStreams) HandledJobs(context.Context, string) (int, error)   { return f.handled, nil }
+func (f *fakeStreams) DiscardedJobs(context.Context, string) (int, error) { return f.discarded, nil }
+func (f *fakeStreams) DeadLetteredJobs(context.Context, string) (int, error) {
+	return f.deadLettered, nil
+}
+func (f *fakeStreams) DeadLetterBacklog(context.Context, string) (int, error) {
+	return len(f.deadEntries), nil
+}
+func (f *fakeStreams) DeadJobs(_ context.Context, _ string, before string, count int64) ([]redis.DeadEntry, error) {
+	entries := f.deadEntries
+	if before != "" {
+		for i, entry := range entries {
+			if entry.ID == before {
+				entries = entries[i+1:]
+				break
+			}
+		}
+	}
+	if int64(len(entries)) > count {
+		entries = entries[:count]
+	}
+	return entries, nil
+}
+func (f *fakeStreams) DeadJobPayload(_ context.Context, _ string, id string) (string, string, bool, error) {
+	payload, ok := f.deadPayloads[id]
+	if !ok {
+		return "", "", false, nil
+	}
+	return payload, f.deadSources[id], true, nil
+}
+func (f *fakeStreams) RequeueDeadJob(_ context.Context, pipeline, id, payload string) (string, bool, error) {
+	f.requeuedDead = append(f.requeuedDead, requeuedDead{pipeline: pipeline, id: id, payload: payload})
+	return "1-0", true, nil
+}
+func (f *fakeStreams) PurgeDeadJob(_ context.Context, _ string, id string) (bool, error) {
+	f.purgedDead = append(f.purgedDead, id)
+	return true, nil
 }
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -164,6 +213,78 @@ func TestRouteLeavesACopiedEntryPendingWhenTheAcknowledgementFails(t *testing.T)
 	}
 	if len(streams.deadLetters) != 0 {
 		t.Fatalf("dead-lettered = %v, want none", streams.deadLetters)
+	}
+}
+
+func TestRouterListsRequeuesAndPurgesSourceDeadLetters(t *testing.T) {
+	payload := envelopeJSON(t, "talkwalker.messages", "touchflows-connect")
+	streams := &fakeStreams{
+		deadEntries:  []redis.DeadEntry{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 1, Category: unroutableCategory}},
+		deadPayloads: map[string]string{"1789462200000-0": payload},
+		deadSources:  map[string]string{"1789462200000-0": "4-0"},
+	}
+	router, err := New(streams, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	page, err := router.ListDeadJobs(ctx, "", 10)
+	if err != nil {
+		t.Fatalf("ListDeadJobs: %v", err)
+	}
+	if len(page.Jobs) != 1 || page.Jobs[0].ID != "1789462200000-0" || page.Jobs[0].SourceID != "4-0" || page.Jobs[0].Category != unroutableCategory {
+		t.Fatalf("page = %+v, want the source dead letter", page)
+	}
+	if !page.Jobs[0].DeadAt.Equal(time.UnixMilli(1789462200000).UTC()) {
+		t.Errorf("dead_at = %v, want the stream id time", page.Jobs[0].DeadAt)
+	}
+
+	newID, sourceID, err := router.RequeueDeadJob(ctx, "1789462200000-0")
+	if err != nil {
+		t.Fatalf("RequeueDeadJob: %v", err)
+	}
+	if newID != "1-0" || sourceID != "4-0" {
+		t.Errorf("RequeueDeadJob = %q, %q; want the new entry and source id", newID, sourceID)
+	}
+	if len(streams.requeuedDead) != 1 || streams.requeuedDead[0].pipeline != "ingest" || streams.requeuedDead[0].payload != payload {
+		t.Errorf("requeued = %+v, want the stored payload back on the source stream", streams.requeuedDead)
+	}
+
+	if err := router.PurgeDeadJob(ctx, "1789462200000-0"); err != nil {
+		t.Fatalf("PurgeDeadJob: %v", err)
+	}
+	if len(streams.purgedDead) != 1 || streams.purgedDead[0] != "1789462200000-0" {
+		t.Errorf("purged = %v, want the source dead letter", streams.purgedDead)
+	}
+}
+
+func TestRouterRefusesToRequeueADeadLetterItWouldDeadLetterAgain(t *testing.T) {
+	cases := map[string]string{
+		"not an envelope":   `{"job_id":`,
+		"other application": envelopeJSON(t, "talkwalker.messages", "someone-else"),
+		"unknown handler":   envelopeJSON(t, "nobody.handles.this", "touchflows-connect"),
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			streams := &fakeStreams{
+				deadEntries:  []redis.DeadEntry{{ID: "9-0", SourceID: "4-0", Attempts: 1, Category: unroutableCategory}},
+				deadPayloads: map[string]string{"9-0": payload},
+				deadSources:  map[string]string{"9-0": "4-0"},
+			}
+			router, err := New(streams, testSpec())
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			_, _, err = router.RequeueDeadJob(context.Background(), "9-0")
+			if !errors.Is(err, jobstore.ErrDeadJobRefused) {
+				t.Fatalf("RequeueDeadJob error = %v, want ErrDeadJobRefused", err)
+			}
+			if len(streams.requeuedDead) != 0 {
+				t.Errorf("requeued = %+v, want nothing moved", streams.requeuedDead)
+			}
+		})
 	}
 }
 

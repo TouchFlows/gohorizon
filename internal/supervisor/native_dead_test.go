@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/gohorizon/gohorizon/internal/config"
+	"github.com/gohorizon/gohorizon/internal/health"
 	"github.com/gohorizon/gohorizon/internal/jobs"
 	"github.com/gohorizon/gohorizon/internal/redis"
+	"github.com/gohorizon/gohorizon/internal/telemetry"
 	jobsapi "github.com/gohorizon/gohorizon/pkg/jobs"
 )
 
@@ -35,6 +37,147 @@ func nativeService(t *testing.T, names ...string) *Service {
 		t.Fatalf("buildRunners: %v", err)
 	}
 	return &Service{pipelines: runners}
+}
+
+// routeDeadStream is the routing fixture with a stored route dead letter and the counters a report
+// reads, so the route-source path can be tested without Redis.
+type routeDeadStream struct {
+	routingStream
+	payload      string
+	requeued     []string
+	purged       []string
+	handled      int
+	discarded    int
+	deadLettered int
+	backlog      int
+}
+
+func (s *routeDeadStream) DeadJobPayload(context.Context, string, string) (string, string, bool, error) {
+	return s.payload, "4-0", true, nil
+}
+func (s *routeDeadStream) RequeueDeadJob(_ context.Context, pipeline, _, payload string) (string, bool, error) {
+	s.requeued = append(s.requeued, pipeline+" "+payload)
+	return "1-0", true, nil
+}
+func (s *routeDeadStream) PurgeDeadJob(_ context.Context, _, id string) (bool, error) {
+	s.purged = append(s.purged, id)
+	return true, nil
+}
+func (s *routeDeadStream) HandledJobs(context.Context, string) (int, error) { return s.handled, nil }
+func (s *routeDeadStream) DiscardedJobs(context.Context, string) (int, error) {
+	return s.discarded, nil
+}
+func (s *routeDeadStream) DeadLetteredJobs(context.Context, string) (int, error) {
+	return s.deadLettered, nil
+}
+func (s *routeDeadStream) DeadLetterBacklog(context.Context, string) (int, error) {
+	return s.backlog, nil
+}
+
+func routeDeadService(t *testing.T, stream *routeDeadStream) *Service {
+	t.Helper()
+	app := config.Application{
+		ID:          "touchflows-connect",
+		Environment: "production",
+		Routes: []config.Route{{
+			From:     "ingest",
+			Handlers: map[string]string{"talkwalker.messages": "talkwalker"},
+		}},
+		Pipelines: []config.Pipeline{{
+			Name:     "talkwalker",
+			External: true,
+			Handlers: []string{"talkwalker.messages"},
+		}},
+	}
+	keys, err := redis.NewKeys(app.ID, app.Environment)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	routers, err := buildRouters(&app, keys, stream, "owner-jobs", discardLogger())
+	if err != nil {
+		t.Fatalf("buildRouters: %v", err)
+	}
+	return &Service{routers: routers}
+}
+
+func TestRouteSourceDeadLettersAreOfferedAndActedOn(t *testing.T) {
+	payload := `{"protocol_version":1,"job_id":"job-1","application":"touchflows-connect","pipeline":"ingest","handler":"talkwalker.messages","idempotency_key":"key-1","payload":{"tenant":"acme"},"limits":{"timeout_seconds":30,"max_attempts":3}}`
+	stream := &routeDeadStream{
+		routingStream: routingStream{&fixtureJobsStream{
+			deadList: []redis.DeadEntry{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 1, Category: "unroutable"}},
+		}},
+		payload: payload,
+	}
+	service := routeDeadService(t, stream)
+
+	pipelines := service.NativePipelines()
+	want := []jobs.NativePipeline{{Application: "touchflows-connect", Pipeline: "ingest"}}
+	if fmt.Sprint(pipelines) != fmt.Sprint(want) {
+		t.Fatalf("NativePipelines = %v, want the route source: %v", pipelines, want)
+	}
+
+	page, err := service.ListDeadJobs(context.Background(), "touchflows-connect", "ingest", "", 10)
+	if err != nil {
+		t.Fatalf("ListDeadJobs: %v", err)
+	}
+	if len(page.Jobs) != 1 || page.Jobs[0].ID != "1789462200000-0" || page.Jobs[0].Category != "unroutable" {
+		t.Fatalf("page = %+v, want the route source dead letter", page)
+	}
+
+	newID, sourceID, err := service.RequeueDeadJob(context.Background(), "touchflows-connect", "ingest", "1789462200000-0")
+	if err != nil {
+		t.Fatalf("RequeueDeadJob: %v", err)
+	}
+	if newID != "1-0" || sourceID != "4-0" {
+		t.Errorf("RequeueDeadJob = %q, %q; want the new entry and source id", newID, sourceID)
+	}
+	if len(stream.requeued) != 1 || stream.requeued[0] != "ingest "+payload {
+		t.Errorf("requeued = %v, want the stored payload back on the route source", stream.requeued)
+	}
+
+	if err := service.PurgeDeadJob(context.Background(), "touchflows-connect", "ingest", "1789462200000-0"); err != nil {
+		t.Fatalf("PurgeDeadJob: %v", err)
+	}
+	if len(stream.purged) != 1 || stream.purged[0] != "1789462200000-0" {
+		t.Errorf("purged = %v, want the route source dead letter", stream.purged)
+	}
+
+	if _, _, err := service.RequeueDeadJob(context.Background(), "tenant-admo", "ingest", "1789462200000-0"); !errors.Is(err, jobs.ErrNoNativePipeline) {
+		t.Errorf("RequeueDeadJob(other application) = %v, want ErrNoNativePipeline", err)
+	}
+}
+
+func TestRouteSourceDeadLettersReachTheReport(t *testing.T) {
+	stream := &routeDeadStream{
+		routingStream: routingStream{&fixtureJobsStream{
+			deadList: []redis.DeadEntry{{ID: "1789462200000-0", SourceID: "4-0", Attempts: 1, Category: "unroutable"}},
+		}},
+		handled: 5, deadLettered: 2, backlog: 1,
+	}
+	routers := routeDeadService(t, stream).routers
+	service := &Service{
+		cfg:      preflightConfig(t, 60),
+		log:      discardLogger(),
+		consumer: &telemetry.Consumer{},
+		started:  time.Now(),
+		routers:  routers,
+	}
+	service.lockHeld = true
+
+	report := service.Report()
+	if len(report.Jobs) != 1 {
+		t.Fatalf("jobs = %+v, want the route source row", report.Jobs)
+	}
+	row := report.Jobs[0]
+	if row.Application != "touchflows-connect" || row.Pipeline != "ingest" {
+		t.Fatalf("job row = %+v, want the route source", row)
+	}
+	if row.Handled != health.Lifetime(5) || row.Discarded != health.Lifetime(0) || row.DeadLettered != health.Lifetime(2) {
+		t.Errorf("job row = %+v, want the route source lifetime counters", row)
+	}
+	if row.DeadLetterBacklog == nil || *row.DeadLetterBacklog != health.Current(1) {
+		t.Errorf("dead-letter backlog = %v, want current 1", row.DeadLetterBacklog)
+	}
 }
 
 // TestNativePipelinesNameTheRunnersAndNoOthers checks that the actions are offered only for the

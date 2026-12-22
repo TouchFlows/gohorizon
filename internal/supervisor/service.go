@@ -1637,7 +1637,7 @@ func (s *Service) Report() health.Report {
 		report.Status = "degraded"
 	}
 
-	report.Jobs = jobPipelines(s.pipelines)
+	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1677,6 +1677,38 @@ func jobPipelines(runners []*jobs.Runner) []health.JobPipeline {
 			DeadLettered: health.Lifetime(stats.DeadLettered),
 		}
 		backlog, err := runner.DeadLetterBacklog(ctx)
+		if err == nil {
+			current := health.Current(backlog)
+			row.DeadLetterBacklog = &current
+		}
+		pipelines = append(pipelines, row)
+	}
+	return pipelines
+}
+
+// routePipelines turns each route source's counters into the report's per-pipeline rows, so a route
+// source's dead-letter backlog and lifetime counts are visible beside the runners' rows. The reads
+// share one deadline for the same reason jobPipelines shares one.
+func routePipelines(routers []*route.Router) []health.JobPipeline {
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
+	pipelines := make([]health.JobPipeline, 0, len(routers))
+	for _, router := range routers {
+		row := health.JobPipeline{
+			Application: router.Application(),
+			Pipeline:    router.Pipeline(),
+			Failed:      health.SinceStart(0),
+		}
+		if handled, err := router.HandledJobs(ctx); err == nil {
+			row.Handled = health.Lifetime(handled)
+		}
+		if discarded, err := router.DiscardedJobs(ctx); err == nil {
+			row.Discarded = health.Lifetime(discarded)
+		}
+		if deadLettered, err := router.DeadLetteredJobs(ctx); err == nil {
+			row.DeadLettered = health.Lifetime(deadLettered)
+		}
+		backlog, err := router.DeadLetterBacklog(ctx)
 		if err == nil {
 			current := health.Current(backlog)
 			row.DeadLetterBacklog = &current
