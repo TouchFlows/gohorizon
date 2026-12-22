@@ -113,3 +113,8 @@ deployment is a separate decision.
    are not part of this work. PR #173 (retire the Buzzcasting dispatch) affects the same `ProcessPayload` code, so
    the plan needs it merged or rebased first.
 4. Whether the PHP consumer runs as an artisan command under the existing supervisor, or as its own service.
+   Partly answered: GoHorizon can supervise an external command. A `processes:` entry with `kind: external` is started
+   from an argv list (no shell), restarted with backoff, and stopped with its stop signal and then SIGKILL after
+   `stop_grace`. Its `heartbeat` key is read into the health report. So a stream consumer can run under GoHorizon as
+   configuration alone. Still open: which deployments move a consumer from its own service to GoHorizon, and how the
+   switch avoids two consumers reading the same group at once. Stop the old service before the new process starts.

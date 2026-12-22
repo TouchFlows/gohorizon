@@ -147,6 +147,39 @@ type Application struct {
 	// Routes copy envelopes from a source pipeline to the external pipelines whose workers run their handlers.
 	// An application with routes and no pipelines still runs the native runtime's start-up guard.
 	Routes []Route `yaml:"routes"`
+	// Processes are external workers this service starts, watches, restarts and stops (docs/architecture/
+	// php-task-routing.md). They run only on the supervised application, so their heartbeats share its
+	// Redis namespace.
+	Processes []Process `yaml:"processes"`
+}
+
+// Process is an external worker: a command GoHorizon starts, restarts and stops. GoHorizon never reads
+// what the command does with its work, so nothing here names a workload. The command is an argv list run
+// without a shell.
+type Process struct {
+	Name string `yaml:"name"`
+	// Kind selects how the process is supervised. Only "external" exists today.
+	Kind    string   `yaml:"kind"`
+	Command []string `yaml:"command"`
+	// WorkingDir is the directory the command starts in. It must be absolute.
+	WorkingDir string `yaml:"working_dir"`
+	// Env names the environment variables passed to the command. Nothing else from the service's
+	// environment reaches it, so secrets the command does not need stay out of its reach.
+	Env []string `yaml:"env"`
+	// Restart is "always" (restart after any exit, with backoff) or "never".
+	Restart string `yaml:"restart"`
+	// Backoff is the first delay in seconds before a restart. Consecutive quick failures double it, up
+	// to a minute or Backoff, whichever is larger.
+	Backoff int `yaml:"backoff"`
+	// StopSignal is sent first when the service stops the process: SIGTERM, SIGINT, SIGQUIT or SIGHUP.
+	StopSignal string `yaml:"stop_signal"`
+	// StopGrace is how many seconds the process has to exit after StopSignal before it is killed with
+	// SIGKILL. It must cover the longest unit of work the process finishes before it exits.
+	StopGrace int `yaml:"stop_grace"`
+	// Heartbeat is the name of the heartbeat key the process writes (gohorizon:{application}:{environment}:
+	// coord:heartbeat:{name}). When set, the health report shows whether that heartbeat is fresh. Empty
+	// means the process is supervised but not observed.
+	Heartbeat string `yaml:"heartbeat"`
 }
 
 // Database references the application's own schema. The service writes through a user with no
@@ -267,6 +300,11 @@ const (
 	DefaultShutdownGrace  = 120
 	DefaultRestartBackoff = 5
 
+	// Defaults for an external process whose block leaves them out.
+	DefaultProcessRestart   = "always"
+	DefaultProcessStopGrace = 60
+	DefaultProcessStop      = "SIGTERM"
+
 	// DefaultSessionHours bounds a sign-in for a day when the configuration is silent.
 	DefaultSessionHours = 12
 
@@ -325,6 +363,23 @@ func Parse(src []byte) (*Config, error) {
 }
 
 func (c *Config) normalize() {
+	for i := range c.Applications {
+		for j := range c.Applications[i].Processes {
+			process := &c.Applications[i].Processes[j]
+			if process.Restart == "" {
+				process.Restart = DefaultProcessRestart
+			}
+			if process.Backoff == 0 {
+				process.Backoff = DefaultRestartBackoff
+			}
+			if process.StopSignal == "" {
+				process.StopSignal = DefaultProcessStop
+			}
+			if process.StopGrace == 0 {
+				process.StopGrace = DefaultProcessStopGrace
+			}
+		}
+	}
 	retention := &c.Storage.Retention
 	if retention.RawHours == 0 {
 		retention.RawHours = DefaultRawRetentionHours

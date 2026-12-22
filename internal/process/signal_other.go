@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -17,6 +18,12 @@ func signalTerminate(pid int) error {
 		return err
 	}
 	return p.Signal(os.Interrupt)
+}
+
+// signalGroup cannot address a process group here, so it asks the process itself to stop. Only the kill
+// is a faithful stop on this platform; any other signal is delivered as an interrupt.
+func signalGroup(pid int, _ syscall.Signal) error {
+	return signalKillGroup(pid)
 }
 
 func signalKillGroup(pid int) error {

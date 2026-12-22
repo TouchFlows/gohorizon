@@ -363,6 +363,114 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 	}
 	validateRoutes(a, label, errs)
+	validateProcesses(a, label, errs)
+}
+
+// Process limits. A stop grace is a whole number of seconds, bounded so a typo cannot hold a shutdown
+// open for days; the bound is generous because a process may finish a long batch before it exits.
+const (
+	maxProcessStopGrace = 3600
+	maxProcessBackoff   = 3600
+)
+
+var (
+	processNameRE    = slugRE
+	processEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// stopSignals is what a process may be asked to stop with. KILL is not offered: it is the escalation
+	// after the grace, and a clean exit is the only stop that lets the process finish its work.
+	stopSignals = map[string]bool{"SIGTERM": true, "SIGINT": true, "SIGQUIT": true, "SIGHUP": true}
+)
+
+// validateProcesses checks the external workers. A process runs on the supervised application only, because
+// its heartbeat is read through that application's Redis client. Every problem is reported.
+func validateProcesses(a *Application, label string, errs *ValidationError) {
+	if len(a.Processes) == 0 {
+		return
+	}
+	if len(a.Supervisors) == 0 {
+		errs.add("%s.processes: external workers run only on the supervised application; this application declares no supervisors", label)
+	}
+
+	seenNames := map[string]bool{}
+	seenHeartbeats := map[string]bool{}
+	for i := range a.Processes {
+		process := &a.Processes[i]
+		procLabel := fmt.Sprintf("%s.processes[%d]", label, i)
+
+		if !processNameRE.MatchString(process.Name) {
+			errs.add("%s.name: %q must match %s", procLabel, process.Name, processNameRE)
+		} else if seenNames[process.Name] {
+			errs.add("%s.name: %q is listed twice", procLabel, process.Name)
+		}
+		seenNames[process.Name] = true
+
+		switch process.Kind {
+		case "external":
+		case "":
+			errs.add("%s.kind: required (supported: external)", procLabel)
+		default:
+			errs.add("%s.kind: %q is not supported (supported: external)", procLabel, process.Kind)
+		}
+
+		if len(process.Command) == 0 {
+			errs.add("%s.command: required; give the program and its arguments as a list", procLabel)
+		} else {
+			// Command is run without a shell, so the first element must be a real path: a bare name would
+			// depend on the PATH of the service, which is not a value the operator can see here.
+			if !filepath.IsAbs(process.Command[0]) {
+				errs.add("%s.command: the first element %q must be an absolute path to the program", procLabel, process.Command[0])
+			}
+			for j, arg := range process.Command {
+				if arg == "" {
+					errs.add("%s.command[%d]: must not be empty", procLabel, j)
+				}
+			}
+		}
+
+		if process.WorkingDir == "" {
+			errs.add("%s.working_dir: required", procLabel)
+		} else if !filepath.IsAbs(process.WorkingDir) {
+			errs.add("%s.working_dir: %q must be absolute", procLabel, process.WorkingDir)
+		}
+
+		seenEnv := map[string]bool{}
+		for _, name := range process.Env {
+			if !processEnvNameRE.MatchString(name) {
+				errs.add("%s.env: %q is not a valid environment variable name", procLabel, name)
+			}
+			if seenEnv[name] {
+				errs.add("%s.env: %q is listed twice", procLabel, name)
+			}
+			seenEnv[name] = true
+		}
+
+		switch process.Restart {
+		case "always", "never":
+		default:
+			errs.add("%s.restart: %q is not supported (supported: always, never)", procLabel, process.Restart)
+		}
+
+		if process.Backoff < 1 || process.Backoff > maxProcessBackoff {
+			errs.add("%s.backoff: must be between 1 and %d seconds, got %d", procLabel, maxProcessBackoff, process.Backoff)
+		}
+
+		if !stopSignals[process.StopSignal] {
+			errs.add("%s.stop_signal: %q is not supported (supported: SIGTERM, SIGINT, SIGQUIT, SIGHUP)", procLabel, process.StopSignal)
+		}
+
+		if process.StopGrace < 1 || process.StopGrace > maxProcessStopGrace {
+			errs.add("%s.stop_grace: must be between 1 and %d seconds, got %d", procLabel, maxProcessStopGrace, process.StopGrace)
+		}
+
+		if process.Heartbeat != "" {
+			if !slugRE.MatchString(process.Heartbeat) {
+				errs.add("%s.heartbeat: %q must match %s; it is a key segment", procLabel, process.Heartbeat, slugRE)
+			} else if seenHeartbeats[process.Heartbeat] {
+				errs.add("%s.heartbeat: %q is used by another process", procLabel, process.Heartbeat)
+			}
+			seenHeartbeats[process.Heartbeat] = true
+		}
+	}
 }
 
 // hasLocalPipeline reports whether any pipeline runs its handlers in this process, which is what needs a database.
