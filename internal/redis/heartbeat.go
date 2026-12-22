@@ -12,8 +12,9 @@ import (
 
 // Heartbeat is the key an external pipeline's worker writes to say it is alive: the worker sets it to
 // the current time in unix milliseconds, and GoHorizon reads it into the health report. GoHorizon does
-// not start or stop an external worker, so this key is the only way it can see one
-// (docs/architecture/php-task-routing.md). The key sits beside the coordination keys of its application
+// not start or stop an external pipeline's worker, so this key is the only way it can see one
+// (docs/architecture/php-task-routing.md). An external process named in configuration is started by
+// GoHorizon, but its heartbeat is written and read the same way. The key sits beside the coordination keys of its application
 // and environment, so a worker of another install cannot write it.
 //
 // A worker writes it with a plain SET and an expiry it chooses; the key layout is

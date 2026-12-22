@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -145,6 +146,9 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// externals are the external workers this service starts, watches and stops. They run beside the
+	// managers and stop with them, under the same ownership lock (docs/architecture/php-task-routing.md).
+	externals []*process.External
 	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
 	// They are started and stopped with the managers and hold no lock of their own.
 	pipelines []*jobs.Runner
@@ -426,6 +430,34 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	}
 	s.pipelines = append(s.pipelines, runners...)
 	s.routers = append(s.routers, routers...)
+
+	// An external worker's environment is an allow-list: a name the service does not hold is logged
+	// by name and left out, and its value is never written anywhere.
+	for i := range app.Processes {
+		proc := &app.Processes[i]
+		sig, _ := process.StopSignal(proc.StopSignal)
+		env, missing := process.ResolveEnv(proc.Env, os.LookupEnv)
+		for _, name := range missing {
+			log.Warn("external process environment variable is not set; the process will not receive it",
+				"process", proc.Name, "variable", name)
+		}
+		external, err := process.NewExternal(process.ExternalSpec{
+			Name:       proc.Name,
+			Command:    proc.Command,
+			Dir:        proc.WorkingDir,
+			Env:        env,
+			Restart:    proc.Restart == "always",
+			Backoff:    time.Duration(proc.Backoff) * time.Second,
+			StopSignal: sig,
+			StopGrace:  time.Duration(proc.StopGrace) * time.Second,
+			Logger:     log,
+		})
+		if err != nil {
+			client.Close()
+			return nil, err
+		}
+		s.externals = append(s.externals, external)
+	}
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
 	// database cannot be opened, history is disabled with a warning and the workers
@@ -1237,7 +1269,7 @@ func (s *Service) Run(ctx context.Context) error {
 	app := s.cfg.Application()
 	s.log.Info("supervisor lock acquired",
 		"application", app.ID, "environment", app.Environment,
-		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "owner", s.owner)
+		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "processes", len(s.externals), "owner", s.owner)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1257,6 +1289,16 @@ func (s *Service) Run(ctx context.Context) error {
 				errs <- fmt.Errorf("supervisor %q: %w", m.Snapshot().SupervisorID, err)
 			}
 		}(manager)
+	}
+
+	// External workers share runCtx, so the fence that stops the managers stops them too. Run does not
+	// return until each has stopped its command (docs/architecture/php-task-routing.md).
+	for _, external := range s.externals {
+		wg.Add(1)
+		go func(e *process.External) {
+			defer wg.Done()
+			e.Run(runCtx)
+		}(external)
 	}
 
 	// The pipelines share runCtx with the managers: the fence that stops the workers stops the
@@ -1761,6 +1803,17 @@ func (s *Service) externalWorkerHealth(app *config.Application) []health.Externa
 		}
 		at, found, err := s.client.WorkerHeartbeat(ctx, pipeline.Name)
 		rows = append(rows, externalWorkerRow(app.ID, pipeline.Name, at, found, err, time.Now()))
+	}
+	// A supervised external process is observed through its heartbeat too, when it names one. It is
+	// read the same way, and its row says which process it is.
+	for _, proc := range app.Processes {
+		if proc.Heartbeat == "" {
+			continue
+		}
+		at, found, err := s.client.WorkerHeartbeat(ctx, proc.Heartbeat)
+		row := externalWorkerRow(app.ID, "", at, found, err, time.Now())
+		row.Process = proc.Name
+		rows = append(rows, row)
 	}
 	return rows
 }

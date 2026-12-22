@@ -22,6 +22,12 @@ func signalTerminate(pid int) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
 }
 
+// signalGroup sends sig to the process group of an external command. The group is the command and any
+// child it started, so a stop does not leave a child running after its parent has exited.
+func signalGroup(pid int, sig syscall.Signal) error {
+	return syscall.Kill(-pid, sig)
+}
+
 // signalKillGroup escalates to SIGKILL on the process group.
 func signalKillGroup(pid int) error {
 	return syscall.Kill(-pid, syscall.SIGKILL)

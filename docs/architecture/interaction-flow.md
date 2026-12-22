@@ -43,7 +43,7 @@ flowchart LR
     PKG -->|"1. job outcome per attempt"| EVENTS
 
     %% Supervisor launches and manages workers
-    SUP -->|"2. spawns queue:work argv"| WORKERS
+    SUP -->|"2. spawns queue:work argv and external commands"| WORKERS
     SUP --> LOCK
     LOCK <-->|"single supervisor guarantee"| COORD
     SUP -.->|"restart / stop control"| COORD
@@ -81,8 +81,10 @@ flowchart LR
 1. **Telemetry out of the application.** The package records one terminal event per job attempt
    (`processed`, `released`, `failed` or `timed_out`) and XADDs it to the telemetry stream, with
    sanitised exception text.
-2. **Supervision.** The supervisor spawns each `queue:work` process from its configured argv, and
-   holds a Redis ownership lock with renewal and fencing so two services cannot supervise the same pool.
+2. **Supervision.** The supervisor spawns each `queue:work` process from its configured argv. It also starts,
+   restarts and stops each configured external process (`kind: external`) from its own argv, with no shell, and
+   reads the heartbeat of those that name one. It holds a Redis ownership lock with renewal and fencing so two
+   services cannot supervise the same pool.
 3. **Consumption.** The Go consumer reads the stream as a consumer group, deduplicates by event id,
    and writes job rows and aggregates to SQLite. Redis failures are retried without touching workers.
 4. **Queue depth.** Every 15 seconds GoHorizon runs `gohorizon:inspect` in the application and reads

@@ -56,8 +56,10 @@ const HeartbeatStale = time.Minute
 // heartbeat is within HeartbeatStale; LastHeartbeatAt is that instant in unix seconds, absent when no
 // heartbeat is held. LastError is set when Redis could not be read, in which case Alive is false.
 type ExternalWorker struct {
-	Application     string `json:"application"`
-	Pipeline        string `json:"pipeline"`
+	Application string `json:"application"`
+	// Pipeline names an external pipeline's worker; Process names a supervised external process's. One is set.
+	Pipeline        string `json:"pipeline,omitempty"`
+	Process         string `json:"process,omitempty"`
 	Alive           bool   `json:"alive"`
 	LastHeartbeatAt int64  `json:"last_heartbeat_at,omitempty"`
 	LastError       string `json:"last_error,omitempty"`
