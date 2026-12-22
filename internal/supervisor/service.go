@@ -1640,6 +1640,7 @@ func (s *Service) Report() health.Report {
 
 	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
 	report.Routers = routerHealth(s.routers)
+	report.ExternalWorkers = s.externalWorkerHealth(app)
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1743,6 +1744,41 @@ func routerHealth(routers []*route.Router) []health.Router {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// externalWorkerHealth reads the heartbeat of every external pipeline of the supervised application. The
+// reads share one deadline, as the backlog reads do, so a Redis that stops answering does not hold a report.
+func (s *Service) externalWorkerHealth(app *config.Application) []health.ExternalWorker {
+	if app == nil || s.client == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
+	var rows []health.ExternalWorker
+	for _, pipeline := range app.Pipelines {
+		if !pipeline.External {
+			continue
+		}
+		at, found, err := s.client.WorkerHeartbeat(ctx, pipeline.Name)
+		rows = append(rows, externalWorkerRow(app.ID, pipeline.Name, at, found, err, time.Now()))
+	}
+	return rows
+}
+
+// externalWorkerRow is one external worker's report row. A heartbeat older than health.HeartbeatStale, or
+// none at all, is not alive; a read that failed says why and is not alive either.
+func externalWorkerRow(application, pipeline string, at time.Time, found bool, err error, now time.Time) health.ExternalWorker {
+	row := health.ExternalWorker{Application: application, Pipeline: pipeline}
+	if err != nil {
+		row.LastError = errtext.Clip(err.Error())
+		return row
+	}
+	if !found {
+		return row
+	}
+	row.LastHeartbeatAt = unixSeconds(at)
+	row.Alive = now.Sub(at) <= health.HeartbeatStale
+	return row
 }
 
 // backlogReadTimeout bounds the reads of every pipeline's dead-letter backlog in one report. A

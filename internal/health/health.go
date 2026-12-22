@@ -1,6 +1,10 @@
 package health
 
-import "github.com/gohorizon/gohorizon/internal/adapter"
+import (
+	"time"
+
+	"github.com/gohorizon/gohorizon/internal/adapter"
+)
 
 // Report is the /api/v1/health payload and the single source of truth for whether
 // GoHorizon is doing its job.
@@ -38,6 +42,25 @@ type Report struct {
 	// group now. They are body-only like jobs: a route source that stopped is a state to act on,
 	// not a failed health check (docs/adr/0004).
 	Routers []Router `json:"routers,omitempty"`
+	// ExternalWorkers are the workers of this application's external pipelines, which GoHorizon does not
+	// start or stop. Each shows whether its heartbeat is fresh, so a worker that stopped is a state to act
+	// on, not a failed health check: body-only like routers.
+	ExternalWorkers []ExternalWorker `json:"external_workers,omitempty"`
+}
+
+// HeartbeatStale is how old a worker's heartbeat may be before the worker is reported not alive. A
+// worker writes its heartbeat several times within this window.
+const HeartbeatStale = time.Minute
+
+// ExternalWorker is one external pipeline's worker as the report sees it. Alive is true when the last
+// heartbeat is within HeartbeatStale; LastHeartbeatAt is that instant in unix seconds, absent when no
+// heartbeat is held. LastError is set when Redis could not be read, in which case Alive is false.
+type ExternalWorker struct {
+	Application     string `json:"application"`
+	Pipeline        string `json:"pipeline"`
+	Alive           bool   `json:"alive"`
+	LastHeartbeatAt int64  `json:"last_heartbeat_at,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // Router is one route source's read loop as health publishes it. Pending is the current number of
