@@ -455,6 +455,26 @@ tests:
               summary: "A supervisor is running fewer workers than it was configured for, so some of its slots are not serving their queues."
               runbook: "docs/runbook.md#gohorizonpoolbelowdesired"
 
+  # The same shortfall as a scrape delivers it: every series carries instance and job.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_supervisor_desired{instance="host",job="gohorizon",supervisor="default"}'
+        values: "2x30"
+      - series: 'gohorizon_workers{instance="host",job="gohorizon",supervisor="default",state="running"}'
+        values: "2x3 1x27"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: GoHorizonPoolBelowDesired
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              supervisor: default
+              instance: host
+              job: gohorizon
+            exp_annotations:
+              summary: "A supervisor is running fewer workers than it was configured for, so some of its slots are not serving their queues."
+              runbook: "docs/runbook.md#gohorizonpoolbelowdesired"
+
   # A pool running everything it was configured for is not a shortfall however long it sits
   # there: the comparison is strictly below, not a count that merely exists.
   - interval: 1m
