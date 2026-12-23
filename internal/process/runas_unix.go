@@ -67,10 +67,13 @@ func ResolveRunAs(name string) (*RunAs, error) {
 		if err != nil {
 			return nil, fmt.Errorf("run_as: account %q has a non-numeric group %q", name, g)
 		}
-		if n == 0 {
-			return nil, fmt.Errorf("run_as: account %q is in the root group; choose another account", name)
+		if err := refuseGroup(name, uint32(n)); err != nil {
+			return nil, err
 		}
 		groups = append(groups, uint32(n))
+	}
+	if err := refuseGroup(name, uint32(gid)); err != nil {
+		return nil, err
 	}
 	if uid == 0 || gid == 0 {
 		return nil, fmt.Errorf("run_as: account %q resolves to uid or gid 0; choose another account", name)
@@ -84,16 +87,44 @@ func ResolveRunAs(name string) (*RunAs, error) {
 	}, nil
 }
 
-// PrepareRunAs is called once, at startup, when a supervisor has a run_as account. It checks the
-// rights and then clears the ambient capability set. The service's capabilities stay in the
-// effective and permitted sets, so this process can still switch accounts and signal workers.
-// What it stops is the inheritance: without the clear, every child keeps CAP_SETUID, CAP_SETGID
-// and CAP_KILL across its exec, which is the opposite of what run_as is for.
-func PrepareRunAs() error {
-	if err := CheckRunAsRights(); err != nil {
-		return err
+// privilegedGroupNames are groups whose members can reach root or read most of the system: a worker
+// that joined one would hold that reach. Membership is refused by name, whatever the gid is on this host.
+var privilegedGroupNames = map[string]bool{
+	"root": true, "adm": true, "sudo": true, "wheel": true, "shadow": true, "disk": true,
+	"kmem": true, "docker": true, "lxd": true, "kvm": true, "systemd-journal": true,
+}
+
+// refuseGroup refuses a group a run_as worker must not hold: root's gid, a privileged group by name,
+// or a group the supervisor itself belongs to (so the worker cannot reach the supervisor's files
+// through a shared group).
+func refuseGroup(account string, gid uint32) error {
+	if gid == 0 {
+		return fmt.Errorf("run_as: account %q is in the root group; choose another account", account)
 	}
-	return clearAmbientCapabilities()
+	if g, err := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10)); err == nil && privilegedGroupNames[g.Name] {
+		return fmt.Errorf("run_as: account %q is in the privileged group %q; choose another account", account, g.Name)
+	}
+	if ownGroup(gid) {
+		return fmt.Errorf("run_as: account %q shares group %d with GoHorizon; use a group of its own", account, gid)
+	}
+	return nil
+}
+
+// ownGroup reports whether the supervisor itself belongs to gid, by effective or supplementary group.
+func ownGroup(gid uint32) bool {
+	if uint32(os.Getegid()) == gid {
+		return true
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		return false
+	}
+	for _, g := range groups {
+		if uint32(g) == gid {
+			return true
+		}
+	}
+	return false
 }
 
 // runAsCapabilities are the capability bits a non-root supervisor needs to start a worker as

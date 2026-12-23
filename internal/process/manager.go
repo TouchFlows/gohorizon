@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -409,7 +410,7 @@ func (m *Manager) startLocked(slot int, now time.Time) {
 	}
 
 	cmd := launch.Command()
-	if err := cmd.Start(); err != nil {
+	if err := spawn.Start(cmd); err != nil {
 		rec.LastExitCode = -1
 		rec.LastExitReason = "spawn failed: " + err.Error()
 		_ = rec.Transition(StateCrashed, rec.LastExitReason, now)
@@ -571,6 +572,15 @@ func (m *Manager) adopt() {
 		m.log.Warn("process inspection unavailable, adoption disabled", "error", err)
 		return
 	}
+	// A run_as supervisor adopts only workers that run as its account. A worker with its name and
+	// another owner is skipped and logged, never adopted.
+	if runAs := m.spec.Launch.RunAs; runAs != nil {
+		var foreign []ProcInfo
+		scanned, foreign = filterRunAsOwned(scanned, runAs.UID, workerNamePrefix(m.spec.ApplicationID, m.spec.Environment, m.spec.SupervisorID))
+		for _, info := range foreign {
+			m.log.Warn("skipping a worker with the right name but another owner", "pid", info.PID, "uid", info.UID, "expected_uid", runAs.UID)
+		}
+	}
 	byPID := make(map[int]ProcInfo, len(scanned))
 	for _, info := range scanned {
 		byPID[info.PID] = info
@@ -722,4 +732,31 @@ func classifyCrashExit(code int, raw string) string {
 		}
 		return fmt.Sprintf("worker exited with status %d", code)
 	}
+}
+
+// filterRunAsOwned splits scanned processes into those owned by uid whose --name carries prefix (the
+// ones a run_as supervisor may adopt) and those with the prefix but another owner (skipped).
+func filterRunAsOwned(scanned []ProcInfo, uid uint32, prefix string) (owned, foreign []ProcInfo) {
+	for _, info := range scanned {
+		if !strings.HasPrefix(firstArgName(info), prefix) {
+			owned = append(owned, info)
+			continue
+		}
+		if info.UID == uid {
+			owned = append(owned, info)
+		} else {
+			foreign = append(foreign, info)
+		}
+	}
+	return owned, foreign
+}
+
+// firstArgName returns the --name= argument of a process, or "" when it has none.
+func firstArgName(info ProcInfo) string {
+	for _, arg := range info.Cmdline {
+		if strings.HasPrefix(arg, "--name=") {
+			return strings.TrimPrefix(arg, "--name=")
+		}
+	}
+	return ""
 }

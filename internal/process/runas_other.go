@@ -16,9 +16,6 @@ func ResolveRunAs(name string) (*RunAs, error) {
 	return nil, errors.New("run_as is only supported on Unix")
 }
 
-// PrepareRunAs has nothing to prepare without a run_as account.
-func PrepareRunAs() error { return nil }
-
 // CheckRunAsRights has nothing to check without a run_as account.
 func CheckRunAsRights() error { return nil }
 

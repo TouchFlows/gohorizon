@@ -421,3 +421,15 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRejectsBadWorkerEnvNames(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].WorkerEnv = []string{"APP_ENV", "bad name", "9LIVES"}
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "worker_env") {
+		t.Fatalf("expected worker_env error, got %v", err)
+	}
+}

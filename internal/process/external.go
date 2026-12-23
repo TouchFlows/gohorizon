@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
@@ -138,7 +139,7 @@ func (e *External) runOnce(ctx context.Context) (stopped bool, err error) {
 	// A non-nil slice: a nil Env would make the command inherit the service's whole environment.
 	cmd.Env = append(make([]string, 0, len(e.spec.Env)), e.spec.Env...)
 	setProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := spawn.Start(cmd); err != nil {
 		return false, err
 	}
 	pid := cmd.Process.Pid

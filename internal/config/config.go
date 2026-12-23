@@ -273,6 +273,11 @@ type Supervisor struct {
 	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.
 	// The service needs CAP_SETUID, CAP_SETGID and CAP_KILL to use it.
 	RunAs string `yaml:"run_as"`
+	// WorkerEnv names the environment variables this supervisor's workers receive from GoHorizon's own
+	// environment, on top of the fixed set a run_as worker keeps. Values are read at startup and never
+	// logged; a name that is not set makes startup fail, naming the variable. Use it for settings such as
+	// APP_ENV that a worker needs and that the account's own files do not supply.
+	WorkerEnv []string `yaml:"worker_env"`
 }
 
 type Balance struct {
