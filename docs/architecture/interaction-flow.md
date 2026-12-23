@@ -1,7 +1,7 @@
 # GoHorizon interaction flow
 
 Scope: how the parts of GoHorizon interact at runtime, checked against the code at `main`
-(8764e11). Solid lines exist in the code today. Dashed lines and boxes marked **planned** are
+(4e915ea). Solid lines exist in the code today. Dashed lines and boxes marked **planned** are
 not built yet and come from `docs/architecture/open-core-design.md`.
 
 ```mermaid
@@ -20,14 +20,15 @@ flowchart LR
         COORD[("Coordination keys<br/>supervisor lock, control, loss")]
         SRC[("Job stream per pipeline<br/>jobs:pipeline")]
         HSTREAM[("Job stream per handler")]
+        RESULTS[("Job result stream")]
     end
 
     subgraph GO["GoHorizon control plane (one service)"]
-        SUP["Supervisor<br/>state machine, backoff, SIGTERM then SIGKILL"]
+        SUP["Supervisor<br/>queue:work and external processes,<br/>backoff, stop signal then SIGKILL"]
         LOCK["Ownership lock<br/>renewal and fencing"]
         CONS["Telemetry consumer<br/>dedupe by event id"]
         INSP["Queue inspector<br/>gohorizon:inspect every 15 s"]
-        ROUTER["Router<br/>copies envelope to handler stream"]
+        ROUTER["Router<br/>copies envelope to handler stream,<br/>reports each outcome"]
         RUNNER["Native runner<br/>built-in handlers in-process:<br/>MySQL sink, Talkwalker"]
         API["HTTP API /api/v1<br/>session, CSRF, roles, audit"]
         METRICS["/metrics"]
@@ -48,6 +49,7 @@ flowchart LR
     PUB -->|"2. XADD job envelope"| SRC
 
     SUP -->|"3. spawns queue:work argv"| WORKERS
+    SUP -->|"3b. starts, restarts, stops external argv"| EXT
     SUP --- LOCK
     LOCK <-->|"single supervisor"| COORD
 
@@ -60,13 +62,14 @@ flowchart LR
 
     SRC -->|"6. claim, route"| ROUTER
     ROUTER -->|"copy to handler stream"| HSTREAM
+    ROUTER -->|"terminal outcome per job"| RESULTS
     HSTREAM -->|"claim and ack"| RUNNER
     RUNNER -->|"idempotent write, scoped user"| DB
 
     FETCH -.->|"planned: fetched work enters as envelopes, hand-off not yet specified"| SRC
     HSTREAM -.->|"planned: workers claim and ack with the job contract scripts"| EXT
     EXT -.->|"planned: save to its own target"| DB
-    SUP -.->|"planned: starts and controls external workers"| EXT
+    EXT -->|"heartbeat key, read by health"| COORD
     COMM -.->|"planned: HTTP API only, never Redis"| API
 
     USER -->|"sign in, open dashboard"| DASH
@@ -87,22 +90,25 @@ flowchart LR
 
 1. **Telemetry out.** The Laravel package records one terminal event per job attempt and appends it to the telemetry stream.
 2. **Jobs in.** A producer appends one envelope per job to the pipeline's job stream, with no trimming.
-3. **Supervision.** The supervisor spawns each `queue:work` process and holds the ownership lock, so two services never supervise the same pool.
+3. **Supervision.** The supervisor spawns each `queue:work` process and each configured external process, and holds the ownership lock, so two services never supervise the same pool.
 4. **Consumption.** The telemetry consumer reads the stream as a consumer group and writes job rows and aggregates to SQLite.
 5. **Queue depth.** Every 15 seconds GoHorizon runs `gohorizon:inspect` in the application and reads pending, reserved and delayed counts.
 6. **Routing and execution.** The router copies each envelope to the stream of the handler it names, and the native runner runs built-in handlers in the same process. A handler's write is its own idempotency check.
 
 ## External runners
 
-Built today: a pipeline can be marked `external` in config, and a route copies a source
-pipeline's envelopes to the external pipelines that run their handlers (`internal/config`,
-`internal/jobs/route`). The Laravel `JobPublisher` in `gohorizon/laravel` writes the envelopes.
+Built today:
 
-Planned, not built: a split runner. A Go process fetches from the source API, and Laravel
-workers process the work and save it to the target. The workers read their handler stream with
-raw Redis commands, validate each envelope, save, and acknowledge it. How the fetched work gets
-into the stream is not yet specified, so that edge is a placeholder. The supervisor spawns only
-`queue:work` processes today. Planned: it will start and control these workers too.
+- A pipeline can be marked `external` in config, and a route copies a source pipeline's
+  envelopes to the external pipelines that run their handlers. The Laravel `JobPublisher` in
+  `gohorizon/laravel` writes the envelopes.
+- The supervisor starts, restarts and stops external processes. Each is an argv command with
+  no shell, and it runs under a separate user when `run_as` is set (`docs/operations/run-as.md`).
+- An external worker writes a heartbeat key, and the health report shows whether it is alive.
+
+Planned, not built: a split runner. A Go process fetches from a source API, and Laravel workers
+process the work and save it to the target. How fetched work gets into the stream is not yet
+specified, so that edge is a placeholder.
 
 ## Community and commercial split (planned)
 
