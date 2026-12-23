@@ -133,8 +133,9 @@ func (c *Config) Validate() error {
 	}
 
 	seenSupervisors := map[string]string{}
+	seenUnits := map[string]string{}
 	for i := range c.Applications {
-		c.Applications[i].validate(errs, seenSupervisors)
+		c.Applications[i].validate(errs, seenSupervisors, seenUnits)
 	}
 
 	if len(errs.Problems) > 0 {
@@ -183,7 +184,10 @@ func (a *Auth) validate(errs *ValidationError) {
 	}
 }
 
-func (a *Application) validate(errs *ValidationError, seenSupervisors map[string]string) {
+// systemdUnitRE is the shape of a plain systemd service name accepted by systemd_unit.
+var systemdUnitRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}\.service$`)
+
+func (a *Application) validate(errs *ValidationError, seenSupervisors, seenUnits map[string]string) {
 	label := fmt.Sprintf("applications[%s]", a.ID)
 
 	if !slugRE.MatchString(a.ID) {
@@ -226,6 +230,23 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			errs.add("%s.id: duplicate supervisor id (also used by %s); ids are globally unique because the API addresses /supervisors/{id}", supLabel, owner)
 		} else if slugRE.MatchString(sup.ID) {
 			seenSupervisors[sup.ID] = label
+		}
+
+		if sup.SystemdUnit != "" {
+			switch {
+			case !systemdUnitRE.MatchString(sup.SystemdUnit):
+				errs.add("%s.systemd_unit: %q must be a plain service name such as worker.service", supLabel, sup.SystemdUnit)
+			case sup.SystemdUnit == "gohorizon.service":
+				errs.add("%s.systemd_unit: GoHorizon cannot adopt its own service unit", supLabel)
+			default:
+				if owner, dup := seenUnits[sup.SystemdUnit]; dup {
+					errs.add("%s.systemd_unit: %q is already watched by %s; one unit has one supervisor", supLabel, sup.SystemdUnit, owner)
+				} else {
+					seenUnits[sup.SystemdUnit] = supLabel
+				}
+			}
+		} else if sup.SystemdStopOnExit {
+			errs.add("%s.systemd_stop_on_exit: needs systemd_unit", supLabel)
 		}
 
 		if len(sup.Queues) == 0 {

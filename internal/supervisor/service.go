@@ -146,6 +146,8 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// units are the systemd services this service watches instead of spawning workers for them.
+	units []*process.Unit
 	// externals are the external workers this service starts, watches and stops. They run beside the
 	// managers and stop with them, under the same ownership lock (docs/architecture/php-task-routing.md).
 	externals []*process.External
@@ -384,6 +386,21 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
 		warnIfShortPool(log, sup)
+		if sup.SystemdUnit != "" {
+			unit, err := process.NewUnit(process.UnitSpec{
+				Name:         sup.SystemdUnit,
+				RestartDelay: sup.RestartBackoffDuration(),
+				StopTimeout:  sup.ShutdownGraceDuration() + 3*time.Minute,
+				StopOnExit:   sup.SystemdStopOnExit,
+				Logger:       log,
+			})
+			if err != nil {
+				client.Close()
+				return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
+			}
+			s.units = append(s.units, unit)
+			continue
+		}
 		manager, err := process.New(process.Spec{
 			ApplicationID: app.ID,
 			Environment:   app.Environment,
@@ -1291,6 +1308,14 @@ func (s *Service) Run(ctx context.Context) error {
 		}(manager)
 	}
 
+	for _, unit := range s.units {
+		wg.Add(1)
+		go func(u *process.Unit) {
+			defer wg.Done()
+			u.Run(runCtx)
+		}(unit)
+	}
+
 	// External workers share runCtx, so the fence that stops the managers stops them too. Run does not
 	// return until each has stopped its command (docs/architecture/php-task-routing.md).
 	for _, external := range s.externals {
@@ -1683,6 +1708,7 @@ func (s *Service) Report() health.Report {
 	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
 	report.Routers = routerHealth(s.routers)
 	report.ExternalWorkers = s.externalWorkerHealth(app)
+	report.Units = s.unitHealth()
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1784,6 +1810,26 @@ func routerHealth(routers []*route.Router) []health.Router {
 			row.Pending = &current
 		}
 		rows = append(rows, row)
+	}
+	return rows
+}
+
+// unitHealth reports each watched systemd unit as GoHorizon last observed it.
+func (s *Service) unitHealth() []health.Unit {
+	rows := make([]health.Unit, 0, len(s.units))
+	for _, unit := range s.units {
+		st := unit.Status()
+		rows = append(rows, health.Unit{
+			Name:        st.Name,
+			LoadState:   st.LoadState,
+			ActiveState: st.ActiveState,
+			SubState:    st.SubState,
+			Result:      st.Result,
+			Starts:      st.Starts,
+			Note:        st.Note,
+			LastError:   st.LastError,
+			ObservedAt:  st.ObservedAt,
+		})
 	}
 	return rows
 }

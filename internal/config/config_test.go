@@ -421,3 +421,49 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRefusesBadSystemdUnitUse(t *testing.T) {
+	cases := map[string]func(*Supervisor){
+		"instance name":       func(s *Supervisor) { s.SystemdUnit = "worker@1.service" },
+		"own unit":            func(s *Supervisor) { s.SystemdUnit = "gohorizon.service" },
+		"stop without a unit": func(s *Supervisor) { s.SystemdStopOnExit = true },
+	}
+	for name, set := range cases {
+		cfg, err := Parse([]byte(minimal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		set(&cfg.Application().Supervisors[0])
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestValidateRejectsOneUnitWatchedTwice(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := cfg.Application()
+	app.Supervisors[0].SystemdUnit = "worker.service"
+	app.Supervisors = append(app.Supervisors, app.Supervisors[0])
+	app.Supervisors[1].ID = "second-supervisor"
+	app.Supervisors[1].Queues = []string{"other"}
+
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "already watched") {
+		t.Fatalf("expected duplicate unit error, got %v", err)
+	}
+}
+
+func TestValidateAcceptsSystemdUnitAlone(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].SystemdUnit = "worker.service"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("systemd_unit alone refused: %v", err)
+	}
+}
