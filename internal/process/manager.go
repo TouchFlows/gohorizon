@@ -69,6 +69,9 @@ type instance struct {
 	// termPending is set when a SIGTERM could not be sent to an adopted worker because its pid could
 	// not be read at that moment; the next observation sends it once the pid can be confirmed.
 	termPending bool
+	// probeWarned is set once a shutdown has logged that this worker's pid cannot be confirmed; it is
+	// cleared when the pid is confirmed again, so one streak of probe errors logs one warning.
+	probeWarned bool
 	// stopReason is the WorkerStopping reason Laravel reported for this worker, if it
 	// arrived before the exit was classified (docs/adr/0002 item 5).
 	stopReason string
@@ -318,6 +321,11 @@ func (m *Manager) observeLocked(inst *instance) {
 
 	if inst.termPending && !inst.exited {
 		m.signalTerm(inst)
+		if !inst.termPending && !inst.exited {
+			// The deferred SIGTERM just went out. The grace starts now, not at the stop request, so a
+			// SIGKILL cannot follow in the same tick and the worker gets its full grace to finish.
+			inst.stoppingSince = now
+		}
 	}
 
 	if inst.exited || inst.rec.State != StateStopping {
@@ -327,16 +335,26 @@ func (m *Manager) observeLocked(inst *instance) {
 	if now.Sub(inst.stoppingSince) >= m.spec.ShutdownGrace && !inst.escalated {
 		if !m.mayKill(inst) {
 			// The pid is not confirmed yet (a transient read error) or it is not ours any more: try again
-			// on the next tick; a gone or reused worker is marked exited by the checks above.
+			// on the next tick; a gone or reused worker is marked exited by the checks above. A shutdown
+			// that waits on an unconfirmed pid says so once per streak, so an operator knows the worker
+			// may still be running.
+			if !inst.probeWarned {
+				inst.probeWarned = true
+				m.log.Warn("shutdown is waiting on a worker whose pid cannot be confirmed; it may still be running",
+					"pid", inst.rec.PID, "uuid", inst.rec.UUID)
+			}
+			return
+		}
+		inst.probeWarned = false
+		m.log.Warn("worker did not stop within the shutdown grace, escalating to SIGKILL",
+			"pid", inst.rec.PID, "uuid", inst.rec.UUID, "grace", m.spec.ShutdownGrace.String())
+		// The escalation counts only once the kill went out. A failed kill is tried again on the next tick.
+		if err := signalKillGroup(inst.rec.PID); err != nil {
+			m.log.Error("SIGKILL escalation failed; trying again", "pid", inst.rec.PID, "error", err)
 			return
 		}
 		inst.escalated = true
 		m.escalations++
-		m.log.Warn("worker did not stop within the shutdown grace, escalating to SIGKILL",
-			"pid", inst.rec.PID, "uuid", inst.rec.UUID, "grace", m.spec.ShutdownGrace.String())
-		if err := signalKillGroup(inst.rec.PID); err != nil {
-			m.log.Error("SIGKILL escalation failed", "pid", inst.rec.PID, "error", err)
-		}
 	}
 }
 
@@ -578,6 +596,11 @@ func (m *Manager) shutdown() {
 	for _, inst := range append(m.slots, m.overflow...) {
 		if inst == nil || inst.rec.State == StateStopped {
 			continue
+		}
+		if inst.cmd == nil && inst.rec.PID > 0 && !inst.exited {
+			// An adopted worker still running at the deadline: say which pid, so an operator can check it.
+			m.log.Warn("shutdown left an adopted worker running; its pid was not confirmed in time",
+				"pid", inst.rec.PID, "uuid", inst.rec.UUID)
 		}
 		inst.rec.LastExitReason = "supervisor shutdown before the worker confirmed exit"
 		_ = inst.rec.Transition(StateStopped, inst.rec.LastExitReason, m.now())
