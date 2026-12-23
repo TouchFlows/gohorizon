@@ -386,7 +386,6 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
-		warnIfShortPool(log, sup)
 		if sup.SystemdUnit != "" {
 			unit, err := process.NewUnit(process.UnitSpec{
 				Name:       sup.SystemdUnit,
@@ -400,6 +399,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			s.units = append(s.units, unit)
 			continue
 		}
+		warnIfShortPool(log, sup)
 		runAs, err := process.ResolveRunAs(sup.RunAs)
 		if err != nil {
 			client.Close()

@@ -70,6 +70,7 @@ type Unit struct {
 	startErr string
 	// readErr is the error of the most recent reading, empty when the last reading succeeded.
 	readErr      string
+	baselined    bool
 	lastRestarts int
 	restartTimes []time.Time
 }
@@ -254,7 +255,8 @@ func (u *Unit) Run(ctx context.Context) {
 	u.log.Info("systemd unit stopped", "unit", u.name)
 }
 
-// observe takes one reading, applies the policy and records the result.
+// observe takes one reading, applies the policy and records the result. The start GoHorizon may make
+// runs without u.mu held, so Status (and so health and metrics) is never blocked behind systemd.
 func (u *Unit) observe(ctx context.Context) {
 	readCtx, cancel := context.WithTimeout(context.Background(), u.readTimeout)
 	r, err := u.show(readCtx)
@@ -262,18 +264,17 @@ func (u *Unit) observe(ctx context.Context) {
 	now := u.now()
 
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if err != nil {
 		// A read that failed because GoHorizon is shutting down says nothing about the unit.
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() == nil {
+			u.readErr = err.Error()
+			u.status.LastError = err.Error()
+			u.status.ObservedAt = now.Unix()
+			u.status.Note = "cannot read the unit state; will try again"
+			u.setBroken(u.readErr)
+			u.log.Warn("cannot read systemd unit state", "unit", u.name, "error", err)
 		}
-		u.readErr = err.Error()
-		u.status.LastError = err.Error()
-		u.status.ObservedAt = now.Unix()
-		u.status.Note = "cannot read the unit state; will try again"
-		u.setBroken(u.readErr)
-		u.log.Warn("cannot read systemd unit state", "unit", u.name, "error", err)
+		u.mu.Unlock()
 		return
 	}
 	u.readErr = ""
@@ -284,17 +285,56 @@ func (u *Unit) observe(ctx context.Context) {
 		u.startErr = ""
 	}
 
-	// The first successful reading uses up the start decision, whatever state the unit is in.
-	if !u.decided {
-		u.decided = true
-		if r.LoadState == "loaded" && r.ActiveState == "inactive" {
-			u.startLocked()
-		}
+	// The first successful reading uses up the start decision, whatever state the unit is in. A
+	// shutdown that began before this reading never starts the unit.
+	shouldStart := !u.decided && r.LoadState == "loaded" && r.ActiveState == "inactive" && ctx.Err() == nil
+	u.decided = true
+	u.trackRestarts(r.Restarts, r.Result, now)
+	u.status.Restarts = r.Restarts
+	if shouldStart {
+		u.status.Note = "starting the unit at GoHorizon's startup"
+	}
+	u.mu.Unlock()
+
+	started := false
+	if shouldStart {
+		started = u.startUnit()
 	}
 
-	u.trackRestarts(r.Restarts, now)
-	u.status.Restarts = r.Restarts
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if started {
+		u.status.Note = "started by GoHorizon at startup; state is checked at the next reading"
+		u.status.LastError = ""
+		u.status.Broken = false
+		u.status.BrokenReason = ""
+		return
+	}
+	u.classifyLocked(r)
+}
 
+// startUnit makes GoHorizon's one start of the unit. It takes u.mu only to record the result, never
+// while systemd works. It reports whether the start succeeded.
+func (u *Unit) startUnit() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), u.startTimeout)
+	defer cancel()
+	err := u.Start(ctx)
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err != nil {
+		u.startErr = err.Error()
+		u.log.Warn("systemd unit did not start", "unit", u.name, "error", err)
+		return false
+	}
+	u.status.Starts++
+	u.startErr = ""
+	u.log.Info("systemd unit started by GoHorizon at startup", "unit", u.name)
+	return true
+}
+
+// classifyLocked sets the note and the broken state from the last reading. Callers hold u.mu.
+func (u *Unit) classifyLocked(r reading) {
 	var note string
 	switch {
 	case r.LoadState == "not-found":
@@ -325,27 +365,13 @@ func (u *Unit) observe(ctx context.Context) {
 	case r.ActiveState == "failed":
 		u.setBroken("unit failed (result " + r.Result + ")")
 	case u.startErr != "":
-		u.setBroken("start refused: " + u.startErr)
+		u.setBroken("start failed: " + u.startErr)
 	case u.crashLooping():
 		u.setBroken(fmt.Sprintf("crash loop: %d automatic restarts in %s", len(u.restartTimes), crashWindow))
 	default:
 		u.status.Broken = false
 		u.status.BrokenReason = ""
 	}
-}
-
-// startLocked makes GoHorizon's one start of the unit. Callers hold u.mu.
-func (u *Unit) startLocked() {
-	ctx, cancel := context.WithTimeout(context.Background(), u.startTimeout)
-	defer cancel()
-	if err := u.Start(ctx); err != nil {
-		u.startErr = err.Error()
-		u.log.Warn("systemd unit did not start", "unit", u.name, "error", err)
-		return
-	}
-	u.status.Starts++
-	u.startErr = ""
-	u.log.Info("systemd unit started by GoHorizon at startup", "unit", u.name)
 }
 
 // setBroken records that the unit needs an operator, with the reason.
@@ -355,15 +381,24 @@ func (u *Unit) setBroken(reason string) {
 	u.status.LastError = reason
 }
 
-// trackRestarts counts systemd's automatic restarts. A counter that goes down was reset, so the
-// window starts again from it.
-func (u *Unit) trackRestarts(total int, now time.Time) {
+// trackRestarts counts systemd's automatic restarts that followed a failure. The first reading only
+// sets the baseline: restarts from before GoHorizon adopted the unit are not a crash loop. A restart
+// after a clean exit (Result "success", as a service with Restart=always produces) is not counted. A
+// counter that goes down was reset, so the window starts again from it.
+func (u *Unit) trackRestarts(total int, result string, now time.Time) {
+	if !u.baselined {
+		u.baselined = true
+		u.lastRestarts = total
+		return
+	}
 	if total < u.lastRestarts {
 		u.lastRestarts = total
 		u.restartTimes = nil
 	}
-	for i := u.lastRestarts; i < total; i++ {
-		u.restartTimes = append(u.restartTimes, now)
+	if result != "success" {
+		for i := u.lastRestarts; i < total; i++ {
+			u.restartTimes = append(u.restartTimes, now)
+		}
 	}
 	u.lastRestarts = total
 	cutoff := now.Add(-crashWindow)

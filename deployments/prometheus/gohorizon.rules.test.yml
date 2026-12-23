@@ -663,7 +663,7 @@ tests:
               severity: critical
               unit: worker.service
             exp_annotations:
-              summary: "A systemd unit this supervisor watches is broken, so its workers are not running: it failed, is not installed, is masked, refused a start, cannot be read, or is in a crash loop."
+              summary: "A systemd unit this supervisor watches is broken: it failed, is not installed, is masked, could not be started, cannot be read, or is in a crash loop. Its workers may not be running; the unit's row on the Workers page says which."
               runbook: "docs/runbook.md#gohorizonunitbroken"
 
   - interval: 1m

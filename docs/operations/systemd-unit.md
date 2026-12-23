@@ -34,31 +34,57 @@ unit (`gohorizon.service`), a unit named by two supervisors, `systemd_stop_on_ex
 | inactive after that | nothing: an operator's stop stays stopped | fine; the note says it was stopped outside GoHorizon |
 | failed | nothing: systemd's restart policy owns failures | broken: `failed` |
 | not installed, masked, bad setting | nothing | broken: `not-found`, `masked`, `bad-setting` |
-| start refused (for example polkit) | nothing more; the error is kept until the unit is seen active | broken: `start refused` |
+| start fails (for example a polkit refusal, or a timeout) | nothing more; the error is kept until the unit is seen active | broken: `start failed` |
 | `systemctl show` fails | nothing; the error is kept | broken: `unreadable` |
-| three automatic restarts in ten minutes | nothing | broken: `crash loop` |
+| three automatic restarts after failures in ten minutes | nothing | broken: `crash loop` |
 
 The first successful reading uses up GoHorizon's one start decision, whatever state the unit is in.
 A unit that was running, failed, or deactivating when GoHorizon started is never started by it.
+
+Restarts that systemd made before GoHorizon adopted the unit are history, not a crash loop: the first
+reading only sets the baseline. A restart after a clean exit (`Result=success`, as `Restart=always`
+produces for a worker that exits 0) is not counted either. The crash-loop check depends on systemd's
+`Result` at the time of each reading, so a fast loop that is reset between two readings can be missed;
+systemd's own start limit still applies.
 
 A broken unit sets the health `status` to `degraded` and the `gohorizon_unit_broken` metric to 1. The
 HTTP answer of `/api/v1/health` stays 200: only a lost ownership lock answers 503. The alert
 `GoHorizonUnitBroken` fires after two minutes; its runbook is in `docs/runbook.md`.
 
+## GoHorizon restarts and operator stops
+
+GoHorizon's start decision is made once per process. When GoHorizon itself restarts, the first reading
+of a unit an operator stopped is inactive, so GoHorizon starts it again. This is the agreed rule, not a
+bug. For maintenance, do one of these first:
+
+- stop GoHorizon, do the work, then start GoHorizon; or
+- mask the unit (`systemctl mask worker.service`), which GoHorizon never starts, and unmask it afterwards.
+
 ## Polkit rule for the GoHorizon account
 
 GoHorizon runs as its own account and needs permission to manage the one unit it watches. The rule
-below grants only that unit, to only that account:
+below grants only that unit, only that account, and only the `start` verb:
 
 ```js
 polkit.addRule(function (action, subject) {
   if (action.id == "org.freedesktop.systemd1.manage-units" &&
       subject.user == "gohorizon" &&
-      action.lookup("unit") == "worker.service") {
+      action.lookup("unit") == "worker.service" &&
+      action.lookup("verb") == "start") {
     return polkit.Result.YES;
   }
 });
 ```
+
+Add the `stop` verb only on a host that sets `systemd_stop_on_exit: true`, because GoHorizon stops the
+unit at shutdown only then:
+
+```js
+      (action.lookup("verb") == "start" || action.lookup("verb") == "stop")) {
+```
+
+Note that this narrowed rule has not been tested on a live polkit host yet; the earlier rule that allowed
+every verb was tested. Confirm on the host that a start works and that a restart is refused.
 
 Save it as `/etc/polkit-1/rules.d/50-gohorizon-worker.rules`. JavaScript rules need polkit 0.106 or
 later; check the installed version before relying on the rule. Replace `gohorizon` and `worker.service`
@@ -66,6 +92,21 @@ with this host's account and unit. Do not grant the rule for a wildcard unit.
 
 GoHorizon runs systemctl with `--no-ask-password`, so a missing rule fails at once with an authorization
 error, which the unit's `last_error` shows.
+
+## Taking over an existing worker unit
+
+Do these steps in order on the host. Each step is a check, and none of them restarts the worker.
+
+1. Install the polkit rule and check that the GoHorizon account can start the unit, and cannot restart it.
+2. Confirm the unit is active. Record its `MainPID` and `NRestarts` (`systemctl show -p MainPID,NRestarts worker.service`).
+3. Check the unit's restart policy. With `Restart=always`, a worker that exits 0 is restarted; with
+   `Restart=on-failure`, a worker that exits 0 stays down and nothing alerts. Use the policy the worker needs.
+4. Leave `systemd_stop_on_exit` off for the takeover.
+5. Make sure no `processes:` entry or other supervisor runs the same worker. One unit has one supervisor.
+6. Start GoHorizon with `systemd_unit` set. Afterwards, check that `MainPID` is unchanged and that the
+   health report shows the unit as active and not broken.
+7. Rollback: stop GoHorizon, remove `systemd_unit` from the config, and start GoHorizon again. The unit
+   keeps running throughout, because GoHorizon does not stop it unless `systemd_stop_on_exit` is set.
 
 ## Verification on a host
 
@@ -79,3 +120,6 @@ live systemd host.
 - Health and metrics show what GoHorizon observes, not what the worker does with its jobs. The unit's
   own logs show that.
 - Multi-host coordination: a second host watching the same unit may start it.
+- Restarts that systemd made between two readings: the crash-loop check sees them only through the
+  `Result` at each reading.
+- The narrowed polkit rule on a live host (see above).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 //	            badsetting, err (show exits 1), slowerr (show takes a second, then exits 1)
 //	nrestarts   systemd's automatic-restart counter (optional, default 0)
 //	startfail   when present, start exits 1 with a refusal and leaves the state alone
+//	result      optional value for systemd's Result property (default: success)
+//	slowstart   when present, start takes a second before it runs
 //
 // Every start and stop is appended to log.
 type fakeUnit struct {
@@ -48,10 +51,12 @@ case "$1" in
       masked) L=masked; A=inactive ;;
       badsetting) L=bad-setting; A=inactive; LE="Unit has a bad setting" ;;
     esac
+    if [ -f "$d/result" ]; then R=$(cat "$d/result"); fi
     printf 'LoadState=%s\nLoadError=%s\nActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=%s\n' "$L" "$LE" "$A" "$S" "$R" "$n"
     ;;
   start)
     echo start >> "$d/log"
+    if [ -f "$d/slowstart" ]; then sleep 1; fi
     if [ -f "$d/startfail" ]; then echo "Interactive authentication required." >&2; exit 1; fi
     echo active > "$d/state"
     ;;
@@ -197,7 +202,7 @@ func TestRefusedStartIsKeptAndReportedAsBroken(t *testing.T) {
 	if f.starts(t) != 1 {
 		t.Fatalf("refused start retried: %d starts, want 1", f.starts(t))
 	}
-	if !st.Broken || !strings.Contains(st.BrokenReason, "start refused") || !strings.Contains(st.LastError, "authentication") {
+	if !st.Broken || !strings.Contains(st.BrokenReason, "start failed") || !strings.Contains(st.LastError, "authentication") {
 		t.Fatalf("refusal not kept: %+v", st)
 	}
 	if strings.Contains(st.Note, "stopped outside") {
@@ -263,14 +268,15 @@ func TestCrashLoopIsBrokenWithinTheWindowOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
-	unit.trackRestarts(1, start)
-	unit.trackRestarts(2, start.Add(time.Minute))
-	unit.trackRestarts(3, start.Add(2*time.Minute))
+	unit.trackRestarts(0, "exit-code", start)
+	unit.trackRestarts(1, "exit-code", start.Add(time.Minute))
+	unit.trackRestarts(2, "exit-code", start.Add(2*time.Minute))
+	unit.trackRestarts(3, "exit-code", start.Add(3*time.Minute))
 	if !unit.crashLooping() {
 		t.Fatal("three restarts in the window not flagged")
 	}
 	// Eleven minutes later the earlier restarts have aged out of the window.
-	unit.trackRestarts(3, start.Add(11*time.Minute))
+	unit.trackRestarts(3, "exit-code", start.Add(11*time.Minute))
 	if unit.crashLooping() {
 		t.Fatal("old restarts still counted after the window")
 	}
@@ -282,9 +288,9 @@ func TestCounterResetStartsTheCrashWindowAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
-	unit.trackRestarts(5, at)
-	unit.trackRestarts(0, at.Add(time.Second)) // systemd reset the counter
-	unit.trackRestarts(2, at.Add(2*time.Second))
+	unit.trackRestarts(5, "exit-code", at)
+	unit.trackRestarts(0, "exit-code", at.Add(time.Second)) // systemd reset the counter
+	unit.trackRestarts(2, "exit-code", at.Add(2*time.Second))
 	if unit.crashLooping() {
 		t.Fatal("a reset counter was counted as restarts")
 	}
@@ -300,5 +306,114 @@ func TestStopOnExitStopsTheUnitOnlyWhenConfigured(t *testing.T) {
 	run(t, bin2, 100*time.Millisecond, false, nil)
 	if g.stops(t) != 0 {
 		t.Fatalf("unit stopped at exit without StopOnExit")
+	}
+}
+
+// observeOnce takes readings through observe, the way Run does, until the readings stop.
+func observeOnce(t *testing.T, bin string, ctx context.Context) *Unit {
+	t.Helper()
+	unit, err := NewUnit(UnitSpec{Name: "worker.service", Systemctl: bin, Poll: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit.observe(ctx)
+	return unit
+}
+
+func TestRestartHistoryBeforeAdoptionIsNotACrashLoop(t *testing.T) {
+	// A healthy unit that already restarted five times, all before GoHorizon adopted it.
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte("5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 200*time.Millisecond, false, nil)
+	if st.Broken || st.Restarts != 5 {
+		t.Fatalf("healthy unit with restart history reported as broken: %+v", st)
+	}
+	if f.starts(t) != 0 {
+		t.Fatalf("adopted unit started: %d", f.starts(t))
+	}
+}
+
+func TestRestartsAfterCleanExitsAreNotACrashLoop(t *testing.T) {
+	// Restart=always restarts a worker that exits 0. Those restarts do not count as a crash loop.
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "result"), []byte("success\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 500*time.Millisecond, false, func() {
+		for i := 1; i <= 5; i++ {
+			_ = os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte(strconv.Itoa(i)+"\n"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	if st.Broken || st.Restarts != 5 {
+		t.Fatalf("clean-exit restarts reported as a crash loop: %+v", st)
+	}
+}
+
+func TestRestartsAfterFailuresAreACrashLoop(t *testing.T) {
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "result"), []byte("exit-code\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 500*time.Millisecond, false, func() {
+		for i := 1; i <= 3; i++ {
+			_ = os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte(strconv.Itoa(i)+"\n"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	if !st.Broken || !strings.Contains(st.BrokenReason, "crash loop") {
+		t.Fatalf("failure restarts not reported as a crash loop: %+v", st)
+	}
+}
+
+func TestShutdownBeforeTheFirstReadingNeverStartsTheUnit(t *testing.T) {
+	f, bin := newFakeUnit(t, "inactive")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	observeOnce(t, bin, ctx)
+	if f.starts(t) != 0 {
+		t.Fatalf("unit started during shutdown: %d starts", f.starts(t))
+	}
+}
+
+func TestStatusIsNotBlockedWhileTheStartRuns(t *testing.T) {
+	// A slow start must not hold the lock that Status (health and metrics) needs.
+	f, bin := newFakeUnit(t, "inactive")
+	if err := os.WriteFile(filepath.Join(f.dir, "slowstart"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := NewUnit(UnitSpec{Name: "worker.service", Systemctl: bin, Poll: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { unit.observe(context.Background()); close(done) }()
+	time.Sleep(300 * time.Millisecond) // the start is running now
+	began := time.Now()
+	st := unit.Status()
+	if waited := time.Since(began); waited > 200*time.Millisecond {
+		t.Fatalf("Status waited %s behind a start", waited)
+	}
+	if !strings.Contains(st.Note, "starting") {
+		t.Fatalf("note during start = %q", st.Note)
+	}
+	<-done
+	if got := unit.Status(); got.Starts != 1 || got.Broken {
+		t.Fatalf("after start: %+v", got)
+	}
+}
+
+func TestTheReadingAfterAStartDoesNotClaimTheUnitIsInactive(t *testing.T) {
+	// The reading that caused the start was taken before it, so it must not label the unit inactive.
+	_, bin := newFakeUnit(t, "inactive")
+	unit := observeOnce(t, bin, context.Background())
+	st := unit.Status()
+	if strings.Contains(st.Note, "will not start it again") {
+		t.Fatalf("note after own start = %q", st.Note)
+	}
+	if !strings.Contains(st.Note, "started by GoHorizon") {
+		t.Fatalf("note after own start = %q", st.Note)
 	}
 }

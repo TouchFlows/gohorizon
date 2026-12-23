@@ -45,9 +45,10 @@ const (
 	// by the restart that follows, and a page written on the held gauge only fires when a scrape
 	// happens to land in the drain (docs/adr/0004). The count is a counter, and only survives as
 	// one because the restart does not reset it.
-	metricLockLosses      = "gohorizon_lock_losses_total"
+	metricLockLosses   = "gohorizon_lock_losses_total"
+	metricLockLastLoss = "gohorizon_lock_last_loss_timestamp_seconds"
+	// metricUnitBroken is 1 for each watched systemd unit that needs an operator, labelled by unit.
 	metricUnitBroken      = "gohorizon_unit_broken"
-	metricLockLastLoss    = "gohorizon_lock_last_loss_timestamp_seconds"
 	metricCapsAvailable   = "gohorizon_capabilities_available"
 	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
 	// metricCapsContradiction is the late version of the launch preflight: 1 when the

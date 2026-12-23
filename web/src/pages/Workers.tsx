@@ -31,7 +31,13 @@ export default function Workers({
   return (
     <>
       <h1>Workers</h1>
-      {supervisors.length === 0 && <p className="muted">No supervisor has reported yet.</p>}
+      {supervisors.length === 0 && (
+        <p className="muted">
+          {report.units?.length
+            ? 'No queue supervisor has reported yet. Watched units are listed below.'
+            : 'No supervisor has reported yet.'}
+        </p>
+      )}
 
       {supervisors.map((supervisor) => (
         <section key={supervisor.id} className="panel workers__supervisor">
