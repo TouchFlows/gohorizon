@@ -183,6 +183,9 @@ func (a *Auth) validate(errs *ValidationError) {
 	}
 }
 
+// systemdUnitRE is the shape of a plain systemd service name accepted by systemd_unit.
+var systemdUnitRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}\.service$`)
+
 // runAsRE is the shape of a Unix account name accepted by run_as.
 var runAsRE = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
@@ -236,6 +239,15 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 				errs.add("%s.run_as: %q is not a valid account name", supLabel, sup.RunAs)
 			} else if sup.RunAs == "root" {
 				errs.add("%s.run_as: root is not allowed; workers must run as a non-root account", supLabel)
+			}
+		}
+
+		if sup.SystemdUnit != "" {
+			if !systemdUnitRE.MatchString(sup.SystemdUnit) {
+				errs.add("%s.systemd_unit: %q must be a plain service name such as worker.service", supLabel, sup.SystemdUnit)
+			}
+			if sup.RunAs != "" {
+				errs.add("%s: run_as and systemd_unit are two routes for one worker; set one of them", supLabel)
 			}
 		}
 

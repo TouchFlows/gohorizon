@@ -146,6 +146,8 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// units are the systemd services whose workers this service adopts and watches instead of spawning.
+	units []*process.Unit
 	// externals are the external workers this service starts, watches and stops. They run beside the
 	// managers and stop with them, under the same ownership lock (docs/architecture/php-task-routing.md).
 	externals []*process.External
@@ -384,6 +386,21 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
 		warnIfShortPool(log, sup)
+		if sup.SystemdUnit != "" {
+			unit, err := process.NewUnit(process.UnitSpec{
+				Name:         sup.SystemdUnit,
+				RestartDelay: sup.RestartBackoffDuration(),
+				StopTimeout:  sup.ShutdownGraceDuration() + time.Minute,
+				StopOnExit:   sup.SystemdStopOnExit,
+				Logger:       log,
+			})
+			if err != nil {
+				client.Close()
+				return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
+			}
+			s.units = append(s.units, unit)
+			continue
+		}
 		runAs, err := process.ResolveRunAs(sup.RunAs)
 		if err == nil && runAs != nil {
 			err = process.PrepareRunAs()
@@ -1298,6 +1315,14 @@ func (s *Service) Run(ctx context.Context) error {
 				errs <- fmt.Errorf("supervisor %q: %w", m.Snapshot().SupervisorID, err)
 			}
 		}(manager)
+	}
+
+	for _, unit := range s.units {
+		wg.Add(1)
+		go func(u *process.Unit) {
+			defer wg.Done()
+			u.Run(runCtx)
+		}(unit)
 	}
 
 	// External workers share runCtx, so the fence that stops the managers stops them too. Run does not

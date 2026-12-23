@@ -421,3 +421,42 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRefusesRunAsWithSystemdUnit(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := &cfg.Application().Supervisors[0]
+	sup.RunAs = "www-data"
+	sup.SystemdUnit = "worker.service"
+
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "two routes for one worker") {
+		t.Fatalf("expected the two-route error, got %v", err)
+	}
+}
+
+func TestValidateRejectsBadSystemdUnitName(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].SystemdUnit = "../worker@.service"
+
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "systemd_unit") {
+		t.Fatalf("expected systemd_unit error, got %v", err)
+	}
+}
+
+func TestValidateAcceptsSystemdUnitAlone(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].SystemdUnit = "worker.service"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("systemd_unit alone refused: %v", err)
+	}
+}

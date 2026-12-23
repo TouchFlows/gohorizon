@@ -273,6 +273,13 @@ type Supervisor struct {
 	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.
 	// The service needs CAP_SETUID, CAP_SETGID and CAP_KILL to use it.
 	RunAs string `yaml:"run_as"`
+	// SystemdUnit names an existing systemd service that carries this supervisor's worker. GoHorizon
+	// adopts it if it is running, starts it if it is not, and watches it. Set alone, with no run_as: a
+	// unit cannot be combined with run_as, because the unit file already names the account.
+	SystemdUnit string `yaml:"systemd_unit"`
+	// SystemdStopOnExit stops the unit when GoHorizon shuts down. Off by default, so restarting
+	// GoHorizon never stops a unit that was already running.
+	SystemdStopOnExit bool `yaml:"systemd_stop_on_exit"`
 }
 
 type Balance struct {
