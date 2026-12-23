@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -512,6 +513,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 type nativeStore interface {
 	jobs.Stream
 	PendingJobs(ctx context.Context, pipeline, group string) (int, error)
+	PipelineReaderCount(ctx context.Context, pipeline string) (int, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
 	JobPersistence(ctx context.Context) (redis.Persistence, error)
 	Close() error
@@ -559,6 +561,7 @@ func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary
 		if err != nil {
 			return nil, nil, opened, err
 		}
+		warnUnreadRoutes(ctx, native, store, log)
 		routers = append(routers, routed...)
 	}
 	return runners, routers, opened, nil
@@ -574,12 +577,16 @@ func buildRouters(app *config.Application, keys redis.Keys, streams route.Stream
 			return nil, err
 		}
 		router, err := route.New(streams, route.Spec{
-			Application: app.ID,
-			Source:      source.From,
-			Group:       group,
-			Consumer:    consumer,
-			Routes:      source.Handlers,
-			Logger:      log,
+			Application:   app.ID,
+			Source:        source.From,
+			Group:         group,
+			Consumer:      consumer,
+			Routes:        source.Handlers,
+			Batch:         int64(source.Batch),
+			Block:         time.Duration(source.BlockSeconds) * time.Second,
+			ClaimIdle:     time.Duration(source.ClaimIdleSeconds) * time.Second,
+			ShutdownGrace: time.Duration(source.ShutdownGraceSeconds) * time.Second,
+			Logger:        log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("route from %q: %w", source.From, err)
@@ -587,6 +594,35 @@ func buildRouters(app *config.Application, keys redis.Keys, streams route.Stream
 		routers = append(routers, router)
 	}
 	return routers, nil
+}
+
+// warnUnreadRoutes warns once per route target whose job stream has no consumer registered yet: the
+// router can copy entries there, but no worker is reading them, so they wait on the target stream
+// until one starts. A check that cannot read Redis is logged and not fatal; the router starts anyway.
+func warnUnreadRoutes(ctx context.Context, app *config.Application, store nativeStore, log *slog.Logger) {
+	for _, source := range app.Routes {
+		targets := make([]string, 0, len(source.Handlers))
+		seen := map[string]bool{}
+		for _, target := range source.Handlers {
+			if !seen[target] {
+				seen[target] = true
+				targets = append(targets, target)
+			}
+		}
+		sort.Strings(targets)
+		for _, target := range targets {
+			readers, err := store.PipelineReaderCount(ctx, target)
+			if err != nil {
+				log.Warn("could not check whether a route target has a worker reading it",
+					"source", source.From, "target", target, "error", err)
+				continue
+			}
+			if readers == 0 {
+				log.Warn("a route target has no worker reading it; routed jobs will wait on the target stream",
+					"source", source.From, "target", target)
+			}
+		}
+	}
 }
 
 // buildRunners creates one runner per configured pipeline, refusing a pipeline that names a

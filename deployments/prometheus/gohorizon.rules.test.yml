@@ -645,3 +645,153 @@ tests:
       - eval_time: 40m
         alertname: GoHorizonJobsDeadLetterBacklogUnreadable
         exp_alerts: []
+
+  # A router that is not running fires once the minute hold has passed; at the instant it is seen
+  # stopped nothing fires yet.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_running{application="touchflows-connect",pipeline="ingest"}'
+        values: "0x12"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: GoHorizonRouterStopped
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GoHorizonRouterStopped
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: touchflows-connect
+              pipeline: ingest
+            exp_annotations:
+              summary: "The job router for a route source is not running, so envelopes on its source stream are not copied to the worker pipelines that run them."
+              runbook: "docs/runbook.md#gohorizonrouterstopped"
+
+  # One failed read is the blip the loop retries: it is not a run and nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_failed_reads{application="touchflows-connect",pipeline="ingest"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonRouterReadsFailing
+        exp_alerts: []
+
+  # Two consecutive failed reads are a router that cannot see new work; the hold says it kept
+  # failing instead of recovering on the next read.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_failed_reads{application="touchflows-connect",pipeline="ingest"}'
+        values: "2x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonRouterReadsFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonRouterReadsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: ingest
+            exp_annotations:
+              summary: "Reads or claims from a route source have failed repeatedly, so its router cannot see new work on the source stream."
+              runbook: "docs/runbook.md#gohorizonrouterreadsfailing"
+
+  # last_success 0 is never answered, which reads failing or stopped reports: the stale rule must
+  # stay quiet rather than measure an age from zero.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_last_success_timestamp_seconds{application="touchflows-connect",pipeline="ingest"}'
+        values: "0x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonRouterLoopStale
+        exp_alerts: []
+
+  # An instant that has aged past the two-minute threshold fires only after the hold: a sample
+  # that is merely older than two intervals is not yet a stalled router.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_last_success_timestamp_seconds{application="touchflows-connect",pipeline="ingest"}'
+        values: "1x45"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonRouterLoopStale
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: GoHorizonRouterLoopStale
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: GoHorizonRouterLoopStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: ingest
+            exp_annotations:
+              summary: "The job router for a route source has read successfully before but not for more than two minutes, so it may be stalled."
+              runbook: "docs/runbook.md#gohorizonrouterloopstale"
+
+  # Pending 0 is an empty or fully acknowledged group; the alert needs entries stuck unacknowledged.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_pending{application="touchflows-connect",pipeline="ingest"}'
+        values: "0x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GoHorizonRouterBacklog
+        exp_alerts: []
+
+  # A pending entry that stays unacknowledged for the five-minute hold fires; the same entry seen
+  # during the hold does not yet.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_pending{application="touchflows-connect",pipeline="ingest"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonRouterBacklog
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonRouterBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: ingest
+            exp_annotations:
+              summary: "A route source has entries read and not acknowledged for five minutes or more, so copies to the worker pipelines are failing or too slow and those entries wait for a retry."
+              runbook: "docs/runbook.md#gohorizonrouterbacklog"
+
+  # An unreadable pending count for the fifteen minutes the rule holds for is reported as such;
+  # the same failure during the hold is not yet.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_pending_read_ok{application="touchflows-connect",pipeline="ingest"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GoHorizonRouterPendingUnreadable
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GoHorizonRouterPendingUnreadable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: ingest
+            exp_annotations:
+              summary: "The pending count of a route source could not be read from Redis for fifteen minutes, so the backlog warning cannot tell whether routing is stuck."
+              runbook: "docs/runbook.md#gohorizonrouterpendingunreadable"
+
+  # A read that succeeds again before the hold resets the streak: the alert must not fire on a
+  # failure that has already recovered.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_router_pending_read_ok{application="touchflows-connect",pipeline="ingest"}'
+        values: "1x30 0x5 1x30"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: GoHorizonRouterPendingUnreadable
+        exp_alerts: []

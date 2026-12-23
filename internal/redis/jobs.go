@@ -84,33 +84,68 @@ func infoFields(info string) map[string]string {
 	return fields
 }
 
-// countScript acknowledges entries of one pipeline and counts them in the same step, so a
-// crash between the two cannot leave the work gone and uncounted. It is one script for both
-// counters, the discarded count and the handled one. The count's type is checked before any
-// ack, so a key an operator overwrote rejects the whole script with nothing acknowledged.
-// The count follows the ack's own answer: an entry that is no longer pending was counted by
-// the step that acknowledged it, so a repeat reads the total instead of raising it.
+// The outcomes a result entry records (job-wire-contract.md §12).
+const (
+	// ResultHandled is a delivery whose handler returned nil and whose acknowledgement succeeded.
+	ResultHandled = "handled"
+	// ResultDiscarded is a delivery the runner acknowledged without running: no redelivery could fix it.
+	ResultDiscarded = "discarded"
+	// ResultDeadLettered is a delivery moved to the dead-letter stream after its attempts were used.
+	ResultDeadLettered = "dead_lettered"
+	// ResultRouted is a source entry the router copied to its target pipeline and acknowledged.
+	ResultRouted = "routed"
+)
+
+// JobResult identifies the entry that completed, with the fields the producer joins on. The store
+// writes the outcome, attempts, reason and finish time with the acknowledgement or dead-letter in
+// one step, so a completed entry has exactly one result (job-wire-contract.md §12).
+type JobResult struct {
+	EntryID        string
+	JobID          string
+	IdempotencyKey string
+}
+
+// countScript acknowledges entries of one pipeline, counts them and appends one result per entry
+// in the same step, so a crash between the steps cannot leave work gone and uncounted or without a
+// result. It is one script for both counters, the discarded count and the handled one. The count
+// key's type is checked before any ack, so a key an operator overwrote rejects the whole script
+// with nothing acknowledged; a wrong-typed results key does the same. The count and the result
+// follow the ack's own answer: an entry that is no longer pending was completed by the step that
+// acknowledged it, so a repeat reads the total and appends nothing instead of raising both.
 var countScript = goredis.NewScript(`
 local kind = redis.call('TYPE', KEYS[2]).ok
 if kind ~= 'none' and kind ~= 'string' then
 	return redis.error_reply('the count key ' .. KEYS[2] .. ' holds a ' .. kind)
 end
-for i = 2, #ARGV do
-	local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[i])
+local resultsKind = redis.call('TYPE', KEYS[3]).ok
+if resultsKind ~= 'none' and resultsKind ~= 'stream' then
+	return redis.error_reply('the results key ' .. KEYS[3] .. ' holds a ' .. resultsKind)
+end
+local finished = redis.call('TIME')[1]
+for i = 2, #ARGV, 5 do
+	local id = ARGV[i]
+	local pending = redis.call('XPENDING', KEYS[1], ARGV[1], id, id, 1)
+	local acked = redis.call('XACK', KEYS[1], ARGV[1], id)
 	if acked > 0 then
-		redis.call('XDEL', KEYS[1], ARGV[i])
+		local attempts = '0'
+		if #pending > 0 then
+			attempts = tostring(pending[1][4])
+		end
+		redis.call('XDEL', KEYS[1], id)
 		redis.call('INCR', KEYS[2])
+		redis.call('XADD', KEYS[3], '*', 'job_id', ARGV[i + 1], 'idempotency_key', ARGV[i + 2], 'outcome', ARGV[i + 3], 'attempts', attempts, 'reason', ARGV[i + 4], 'finished_at', finished)
 	end
 end
 local current = redis.call('GET', KEYS[2])
 return tonumber(current) or 0
 `)
 
-// DiscardJobs acknowledges one entry this runner cannot route and counts it, returning the new
-// total. The record has no TTL, like the lock loss record: a count that expired is a discard
-// the next instance cannot report, and it is one integer per pipeline rather than a growing log.
-// A script that fails acknowledges nothing, so the entry stays pending and is delivered again.
-func (c *Client) DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error) {
+// DiscardJobs acknowledges one entry this runner cannot route, counts it and appends its result,
+// returning the new total. The record has no TTL, like the lock loss record: a count that expired
+// is a discard the next instance cannot report, and it is one integer per pipeline rather than a
+// growing log. A script that fails acknowledges nothing, so the entry stays pending and is
+// delivered again.
+func (c *Client) DiscardJobs(ctx context.Context, pipeline, group string, result JobResult, reason string) (int, error) {
 	stream, err := c.keys.Jobs(pipeline)
 	if err != nil {
 		return 0, err
@@ -119,21 +154,29 @@ func (c *Client) DiscardJobs(ctx context.Context, pipeline, group, id string) (i
 	if err != nil {
 		return 0, err
 	}
-	count, err := countScript.Run(ctx, c.rdb, []string{stream, discarded}, group, id).Int64()
+	resultsKey, err := c.keys.JobsResults(pipeline)
 	if err != nil {
-		return 0, fmt.Errorf("discard job %s from %s: %w", id, stream, err)
+		return 0, err
+	}
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, discarded, resultsKey}, group, result.EntryID, result.JobID, result.IdempotencyKey, ResultDiscarded, reason).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("discard job %s from %s: %w", result.EntryID, stream, err)
 	}
 	return int(count), nil
 }
 
 // AckJobs acknowledges entries after their handler returned and counts them in the same step,
-// returning the new total: a crash between the two cannot lose a handled job, and a retried
-// delivery whose first acknowledgement failed is counted once, by the one that succeeded. An
-// entry that is never acknowledged stays pending and is claimed again, so only work whose
-// write has returned is acknowledged.
-func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error) {
-	if len(ids) == 0 {
+// appending one result per entry, returning the new total: a crash between the steps cannot lose a
+// handled job or its result, and a retried delivery whose first acknowledgement failed is counted
+// and recorded once, by the one that succeeded. An entry that is never acknowledged stays pending
+// and is claimed again, so only work whose write has returned is acknowledged. The outcome is
+// ResultHandled for a runner and ResultRouted for a router's copy acknowledgement.
+func (c *Client) AckJobs(ctx context.Context, pipeline, group, outcome string, results ...JobResult) (int, error) {
+	if len(results) == 0 {
 		return 0, nil
+	}
+	if outcome != ResultHandled && outcome != ResultRouted {
+		return 0, fmt.Errorf("ack outcome %q is neither %q nor %q", outcome, ResultHandled, ResultRouted)
 	}
 	stream, err := c.keys.Jobs(pipeline)
 	if err != nil {
@@ -143,14 +186,18 @@ func (c *Client) AckJobs(ctx context.Context, pipeline, group string, ids ...str
 	if err != nil {
 		return 0, err
 	}
-	args := make([]any, 1, len(ids)+1)
-	args[0] = group
-	for _, id := range ids {
-		args = append(args, id)
-	}
-	count, err := countScript.Run(ctx, c.rdb, []string{stream, handled}, args...).Int64()
+	resultsKey, err := c.keys.JobsResults(pipeline)
 	if err != nil {
-		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(ids), group, stream, err)
+		return 0, err
+	}
+	args := make([]any, 1, 1+len(results)*5)
+	args[0] = group
+	for _, result := range results {
+		args = append(args, result.EntryID, result.JobID, result.IdempotencyKey, outcome, "")
+	}
+	count, err := countScript.Run(ctx, c.rdb, []string{stream, handled, resultsKey}, args...).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("ack %d entries in group %q of %s: %w", len(results), group, stream, err)
 	}
 	return int(count), nil
 }
@@ -264,6 +311,32 @@ func (c *Client) ClaimJobsGroup(ctx context.Context, pipeline, group, consumer s
 	return streamMessages(messages), nil
 }
 
+// PipelineReaderCount returns how many consumers have read one pipeline's job stream across its
+// consumer groups. A stream or group that does not exist yet counts as zero readers, not an error:
+// that is the state a route target is in before its worker has ever started.
+func (c *Client) PipelineReaderCount(ctx context.Context, pipeline string) (int, error) {
+	stream, err := c.keys.Jobs(pipeline)
+	if err != nil {
+		return 0, err
+	}
+	groups, err := c.rdb.XInfoGroups(ctx, stream).Result()
+	if err != nil {
+		if errors.Is(err, goredis.Nil) || strings.Contains(err.Error(), "no such key") {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read consumer groups of %s: %w", stream, err)
+	}
+	readers := 0
+	for _, group := range groups {
+		consumers, err := c.rdb.XInfoConsumers(ctx, stream, group.Name).Result()
+		if err != nil {
+			return 0, fmt.Errorf("read consumers of group %q on %s: %w", group.Name, stream, err)
+		}
+		readers += len(consumers)
+	}
+	return readers, nil
+}
+
 // PendingJobs reports how many entries of one pipeline's stream are pending for its group now:
 // entries a consumer read and did not acknowledge. A missing stream or group is an error, because
 // the router has not created them yet and no count exists to report.
@@ -314,21 +387,24 @@ var deadLetterScript = goredis.NewScript(deadLetterLua)
 // test in this package fails if the two texts differ.
 const deadLetterLua = `-- Dead-letter script of the job wire contract, protocol v1 (job-wire-contract.md section 6).
 -- Every consumer of a pipeline's job stream runs this exact text when it dead-letters an entry, so the copy, the
--- count and the acknowledgement happen in one atomic step. A test in internal/redis fails if the Go runtime's copy
--- of this script differs from this file.
+-- count, the result and the acknowledgement happen in one atomic step. A test in internal/redis fails if the Go
+-- runtime's copy of this script differs from this file.
 --
 -- KEYS[1] job stream               gohorizon:{application}:{environment}:jobs:{pipeline}
 -- KEYS[2] dead-letter stream       gohorizon:{application}:{environment}:jobs:{pipeline}:dead
 -- KEYS[3] dead-letter count        gohorizon:{application}:{environment}:jobs:{pipeline}:dead_lettered
+-- KEYS[4] results stream           gohorizon:{application}:{environment}:jobs:{pipeline}:results
 -- ARGV[1] consumer group           the job stream key with ":workers" appended
 -- ARGV[2] entry id                 the stream entry id being dead-lettered
 -- ARGV[3] max_attempts             the envelope's limits.max_attempts, positive
 -- ARGV[4] reason                   human-readable cause
 -- ARGV[5] category                 failure category
 -- ARGV[6] payload                  the envelope JSON, copied unchanged
+-- ARGV[7] job_id                   the envelope's job_id, empty when the entry did not decode
+-- ARGV[8] idempotency_key          the envelope's idempotency_key, empty when the entry did not decode
 --
 -- Returns 1 when the entry was dead-lettered. Returns 0 when it is no longer pending for the group, or has attempts
--- left. A retry after a lost reply therefore copies nothing twice.
+-- left. A retry after a lost reply therefore copies nothing twice and appends no second result.
 
 local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
 if #pending == 0 then
@@ -345,12 +421,17 @@ local kind = redis.call('TYPE', KEYS[3]).ok
 if kind ~= 'none' and kind ~= 'string' then
 	return redis.error_reply('the count key ' .. KEYS[3] .. ' holds a ' .. kind)
 end
+local resultsKind = redis.call('TYPE', KEYS[4]).ok
+if resultsKind ~= 'none' and resultsKind ~= 'stream' then
+	return redis.error_reply('the results key ' .. KEYS[4] .. ' holds a ' .. resultsKind)
+end
 if redis.call('EXISTS', KEYS[3]) == 0 then
 	redis.call('SET', KEYS[3], redis.call('XLEN', KEYS[2]))
 end
 
 redis.call('XADD', KEYS[2], '*', 'payload', ARGV[6], 'source_id', ARGV[2], 'attempts', tostring(attempts), 'reason', ARGV[4], 'category', ARGV[5])
 redis.call('INCR', KEYS[3])
+redis.call('XADD', KEYS[4], '*', 'job_id', ARGV[7], 'idempotency_key', ARGV[8], 'outcome', 'dead_lettered', 'attempts', tostring(attempts), 'reason', ARGV[4], 'finished_at', redis.call('TIME')[1])
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 redis.call('XDEL', KEYS[1], ARGV[2])
 return 1
@@ -364,10 +445,11 @@ return tonumber(redis.call('GET', KEYS[2])) or 0
 `)
 
 // DeadLetterJob moves one entry to the dead-letter stream and acknowledges it, once it has been
-// delivered maxAttempts times (docs/adr/0016). It reports whether the entry was dead-lettered: false
-// means the entry has attempts left, or is no longer pending, and it stays where it was. maxAttempts
-// must be positive; zero means no limit, and the caller must not ask for one.
-func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error) {
+// delivered maxAttempts times, appending its result in the same step (docs/adr/0016). It reports
+// whether the entry was dead-lettered: false means the entry has attempts left, or is no longer
+// pending, and it stays where it was. maxAttempts must be positive; zero means no limit, and the
+// caller must not ask for one.
+func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group string, result JobResult, maxAttempts int, reason, category, payload string) (bool, error) {
 	if maxAttempts <= 0 {
 		return false, fmt.Errorf("dead-lettering needs a positive attempt limit, got %d", maxAttempts)
 	}
@@ -383,12 +465,16 @@ func (c *Client) DeadLetterJob(ctx context.Context, pipeline, group, id string, 
 	if err != nil {
 		return false, err
 	}
+	resultsKey, err := c.keys.JobsResults(pipeline)
+	if err != nil {
+		return false, err
+	}
 	if len(reason) > maxDeadLetterReasonBytes {
 		reason = reason[:maxDeadLetterReasonBytes]
 	}
-	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered}, group, id, maxAttempts, reason, category, payload).Int()
+	moved, err := deadLetterScript.Run(ctx, c.rdb, []string{stream, dead, deadLettered, resultsKey}, group, result.EntryID, maxAttempts, reason, category, payload, result.JobID, result.IdempotencyKey).Int()
 	if err != nil {
-		return false, fmt.Errorf("dead-letter job %s from %s: %w", id, stream, err)
+		return false, fmt.Errorf("dead-letter job %s from %s: %w", result.EntryID, stream, err)
 	}
 	return moved == 1, nil
 }

@@ -28,8 +28,8 @@ type Streams interface {
 	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
 	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
 	PendingJobs(ctx context.Context, pipeline, group string) (int, error)
-	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
-	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
+	AckJobs(ctx context.Context, pipeline, group, outcome string, results ...redis.JobResult) (int, error)
+	DeadLetterJob(ctx context.Context, pipeline, group string, result redis.JobResult, maxAttempts int, reason, category, payload string) (bool, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
 	HandledJobs(ctx context.Context, pipeline string) (int, error)
 	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
@@ -37,17 +37,30 @@ type Streams interface {
 	jobstore.DeadStream
 }
 
+// Defaults for a router's options: one read claims at most 64 entries and blocks for 2 s, an
+// entry may stay pending for 30 s before it is claimed again, and a route step in flight at stop
+// has 5 s to finish.
+const (
+	DefaultBatch         = 64
+	DefaultBlock         = 2 * time.Second
+	DefaultClaimIdle     = 30 * time.Second
+	DefaultShutdownGrace = 5 * time.Second
+)
+
 // Spec describes one router. Routes maps a handler name to the pipeline whose stream runs that handler.
+// ShutdownGrace bounds one route step (copy or dead-letter and its acknowledgement) once it has
+// started, so a stop lets an in-flight entry finish without waiting forever.
 type Spec struct {
-	Application string
-	Source      string
-	Group       string
-	Consumer    string
-	Routes      map[string]string
-	Batch       int64
-	Block       time.Duration
-	ClaimIdle   time.Duration
-	Logger      *slog.Logger
+	Application   string
+	Source        string
+	Group         string
+	Consumer      string
+	Routes        map[string]string
+	Batch         int64
+	Block         time.Duration
+	ClaimIdle     time.Duration
+	ShutdownGrace time.Duration
+	Logger        *slog.Logger
 }
 
 // Stats is how the router's read loop is doing now and since it started.
@@ -101,13 +114,16 @@ func New(streams Streams, spec Spec) (*Router, error) {
 		}
 	}
 	if spec.Batch <= 0 {
-		spec.Batch = 64
+		spec.Batch = DefaultBatch
 	}
 	if spec.Block <= 0 {
-		spec.Block = 2 * time.Second
+		spec.Block = DefaultBlock
 	}
 	if spec.ClaimIdle <= 0 {
-		spec.ClaimIdle = 30 * time.Second
+		spec.ClaimIdle = DefaultClaimIdle
+	}
+	if spec.ShutdownGrace <= 0 {
+		spec.ShutdownGrace = DefaultShutdownGrace
 	}
 	if spec.Logger == nil {
 		spec.Logger = slog.Default()
@@ -144,7 +160,11 @@ func (r *Router) Run(ctx context.Context) error {
 				r.noteSuccess(time.Now())
 			}
 		}
+		// A stop does not start another entry: the entries left in the batch stay pending.
 		for _, message := range messages {
+			if ctx.Err() != nil {
+				break
+			}
 			r.route(ctx, message)
 		}
 	}
@@ -190,30 +210,38 @@ func (r *Router) noteFailure(err error) {
 	r.mu.Unlock()
 }
 
-// route moves one entry. It returns nothing: the outcome is either an acknowledgement, a discard, or a pending
-// entry that the next claim retries, and each of those is logged or counted where it happens.
+// route moves one entry. It returns nothing: the outcome is either an acknowledgement with a routed
+// result, a dead-letter with its result, or a pending entry that the next claim retries, and each of
+// those is logged or counted where it happens. The step runs on its own context with the shutdown
+// grace as its deadline, detached from the loop's cancellation: an entry already started when the
+// service stops gets the grace to finish its copy and acknowledgement, and no more.
 func (r *Router) route(ctx context.Context, message redis.StreamMessage) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.spec.ShutdownGrace)
+	defer cancel()
+	result := redis.JobResult{EntryID: message.ID}
 	payload, ok := message.Fields["payload"]
 	if !ok {
-		r.deadLetter(ctx, message.ID, "", "entry has no payload field")
+		r.deadLetter(ctx, result, "", "entry has no payload field")
 		return
 	}
 	envelope, err := jobs.Decode([]byte(payload))
 	if err != nil {
-		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope does not decode: %v", err))
+		r.deadLetter(ctx, result, payload, fmt.Sprintf("envelope does not decode: %v", err))
 		return
 	}
+	result.JobID = envelope.JobID
+	result.IdempotencyKey = envelope.IdempotencyKey
 	if err := envelope.Validate(); err != nil {
-		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope is invalid: %v", err))
+		r.deadLetter(ctx, result, payload, fmt.Sprintf("envelope is invalid: %v", err))
 		return
 	}
 	if envelope.Application != r.spec.Application {
-		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("envelope is for application %q, not %q", envelope.Application, r.spec.Application))
+		r.deadLetter(ctx, result, payload, fmt.Sprintf("envelope is for application %q, not %q", envelope.Application, r.spec.Application))
 		return
 	}
 	target, ok := r.spec.Routes[envelope.Handler]
 	if !ok {
-		r.deadLetter(ctx, message.ID, payload, fmt.Sprintf("no route for handler %q", envelope.Handler))
+		r.deadLetter(ctx, result, payload, fmt.Sprintf("no route for handler %q", envelope.Handler))
 		return
 	}
 
@@ -221,7 +249,7 @@ func (r *Router) route(ctx context.Context, message redis.StreamMessage) {
 		r.spec.Logger.Warn("router copy failed; entry stays pending", "source", r.spec.Source, "target", target, "job_id", envelope.JobID, "error", err)
 		return
 	}
-	if _, err := r.streams.AckJobs(ctx, r.spec.Source, r.spec.Group, message.ID); err != nil {
+	if _, err := r.streams.AckJobs(ctx, r.spec.Source, r.spec.Group, redis.ResultRouted, result); err != nil {
 		r.spec.Logger.Warn("router acknowledge failed; the job may be copied twice", "source", r.spec.Source, "job_id", envelope.JobID, "error", err)
 	}
 }
@@ -284,14 +312,14 @@ func (r *Router) PurgeDeadJob(ctx context.Context, id string) error {
 
 // deadLetter parks an entry the router cannot route. One delivery is the attempt limit, because the router never
 // retries an entry it could not route: waiting would not make a missing route appear.
-func (r *Router) deadLetter(ctx context.Context, id, payload, reason string) {
-	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Source, r.spec.Group, id, 1, reason, unroutableCategory, payload)
+func (r *Router) deadLetter(ctx context.Context, result redis.JobResult, payload, reason string) {
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Source, r.spec.Group, result, 1, reason, unroutableCategory, payload)
 	if err != nil {
-		r.spec.Logger.Warn("router could not dead-letter an entry; it stays pending", "source", r.spec.Source, "entry", id, "reason", reason, "error", err)
+		r.spec.Logger.Warn("router could not dead-letter an entry; it stays pending", "source", r.spec.Source, "entry", result.EntryID, "reason", reason, "error", err)
 		return
 	}
 	if moved {
-		r.spec.Logger.Warn("router dead-lettered an entry", "source", r.spec.Source, "entry", id, "reason", reason)
+		r.spec.Logger.Warn("router dead-lettered an entry", "source", r.spec.Source, "entry", result.EntryID, "reason", reason)
 	}
 }
 

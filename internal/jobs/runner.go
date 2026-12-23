@@ -57,21 +57,21 @@ type Stream interface {
 	EnsureJobsGroup(ctx context.Context, pipeline, group string) error
 	ReadJobsGroup(ctx context.Context, pipeline, group, consumer, id string, count int64, block time.Duration) ([]redis.StreamMessage, error)
 	ClaimJobsGroup(ctx context.Context, pipeline, group, consumer string, minIdle time.Duration, count int64) ([]redis.StreamMessage, error)
-	// AckJobs acknowledges entries and counts them in the same step, returning the new
-	// total: a retried delivery whose first ack failed is one.
-	AckJobs(ctx context.Context, pipeline, group string, ids ...string) (int, error)
+	// AckJobs acknowledges entries, counts them and appends one result per entry in the same
+	// step, returning the new total: a retried delivery whose first ack failed is one.
+	AckJobs(ctx context.Context, pipeline, group, outcome string, results ...redis.JobResult) (int, error)
 	// HandledJobs is how many entries this pipeline has handled, from the record that
 	// survives a restart; zero means it never has.
 	HandledJobs(ctx context.Context, pipeline string) (int, error)
 	// DiscardedJobs is how many entries this pipeline has discarded, from the record that
 	// survives a restart; zero means it never has.
 	DiscardedJobs(ctx context.Context, pipeline string) (int, error)
-	// DiscardJobs acknowledges one entry it cannot route and counts it in the same step,
-	// returning the new total, which a restart does not reset.
-	DiscardJobs(ctx context.Context, pipeline, group, id string) (int, error)
-	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream and
-	// acknowledges it, in one step, reporting whether it did (docs/adr/0016).
-	DeadLetterJob(ctx context.Context, pipeline, group, id string, maxAttempts int, reason, category, payload string) (bool, error)
+	// DiscardJobs acknowledges one entry it cannot route, counts it and appends its result in
+	// the same step, returning the new total, which a restart does not reset.
+	DiscardJobs(ctx context.Context, pipeline, group string, result redis.JobResult, reason string) (int, error)
+	// DeadLetterJob copies an entry that has used its attempts to the dead-letter stream,
+	// appends its result and acknowledges it, in one step, reporting whether it did (docs/adr/0016).
+	DeadLetterJob(ctx context.Context, pipeline, group string, result redis.JobResult, maxAttempts int, reason, category, payload string) (bool, error)
 	// DeadLetteredJobs is how many entries this pipeline has dead-lettered in total, from the
 	// durable count that survives a restart and a trim; zero means it never has.
 	DeadLetteredJobs(ctx context.Context, pipeline string) (int, error)
@@ -508,12 +508,12 @@ func (r *Runner) handle(message redis.StreamMessage) {
 
 	handler, ok := r.spec.Handlers[envelope.Handler]
 	if !ok {
-		r.discard(message.ID, fmt.Sprintf("no handler is registered for %q", envelope.Handler))
+		r.discard(message.ID, envelope, fmt.Sprintf("no handler is registered for %q", envelope.Handler))
 		return
 	}
 	if validator, ok := handler.(payloadValidator); ok {
 		if err := validator.ValidatePayload(envelope.Payload); err != nil {
-			r.discard(message.ID, "payload refused: "+err.Error())
+			r.discard(message.ID, envelope, "payload refused: "+err.Error())
 			return
 		}
 	}
@@ -530,7 +530,7 @@ func (r *Runner) handle(message redis.StreamMessage) {
 		return
 	}
 
-	handled, err := r.ack(message.ID)
+	handled, err := r.ack(jobResultFor(message.ID, envelope))
 	if err != nil {
 		return
 	}
@@ -542,30 +542,37 @@ func (r *Runner) handle(message redis.StreamMessage) {
 func (r *Runner) admit(message redis.StreamMessage) (jobs.Envelope, string, bool) {
 	payload, ok := message.Fields["payload"]
 	if !ok {
-		r.discard(message.ID, "entry has no payload field")
+		r.discard(message.ID, jobs.Envelope{}, "entry has no payload field")
 		return jobs.Envelope{}, "", false
 	}
 	envelope, err := jobs.Decode([]byte(payload))
 	if err != nil {
-		r.discard(message.ID, err.Error())
+		r.discard(message.ID, jobs.Envelope{}, err.Error())
 		return jobs.Envelope{}, "", false
 	}
 	if envelope.Application != r.spec.Application || envelope.Pipeline != r.spec.Pipeline {
-		r.discard(message.ID, fmt.Sprintf("envelope belongs to %s/%s", envelope.Application, envelope.Pipeline))
+		r.discard(message.ID, envelope, fmt.Sprintf("envelope belongs to %s/%s", envelope.Application, envelope.Pipeline))
 		return jobs.Envelope{}, "", false
 	}
 	return envelope, payload, true
 }
 
-// discard acknowledges an entry a redelivery cannot help and counts it, in one script: the
-// acknowledgement and the count are a single step, so a crash between them cannot lose the
-// discard and its redelivery cannot count it twice. A step that fails acknowledges nothing,
-// so the entry stays pending and the retry is the one that counts it.
-func (r *Runner) discard(id, reason string) {
+// jobResultFor builds the result of one entry: its id on the stream and the envelope's
+// identifiers, which are empty when the entry did not decode.
+func jobResultFor(id string, envelope jobs.Envelope) redis.JobResult {
+	return redis.JobResult{EntryID: id, JobID: envelope.JobID, IdempotencyKey: envelope.IdempotencyKey}
+}
+
+// discard acknowledges an entry a redelivery cannot help, counts it and appends its result, in
+// one script: the acknowledgement, the count and the result are a single step, so a crash
+// between them cannot lose the discard and its redelivery cannot count or record it twice. A step
+// that fails acknowledges nothing, so the entry stays pending and the retry is the one that
+// counts it. envelope is the zero value when the entry could not be decoded.
+func (r *Runner) discard(id string, envelope jobs.Envelope, reason string) {
 	r.log.Warn("discarding a job this runner cannot route", "entry", id, "reason", reason)
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	count, err := r.streams.DiscardJobs(ctx, r.spec.Pipeline, r.spec.Group, id)
+	count, err := r.streams.DiscardJobs(ctx, r.spec.Pipeline, r.spec.Group, jobResultFor(id, envelope), reason)
 	if err != nil {
 		r.warn("jobs runner could not discard a delivery; it stays pending", err)
 		return
@@ -584,7 +591,7 @@ func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payloa
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, id, envelope.Limits.MaxAttempts, cause.Error(), FailureCategory(cause), payload)
+	moved, err := r.streams.DeadLetterJob(ctx, r.spec.Pipeline, r.spec.Group, jobResultFor(id, envelope), envelope.Limits.MaxAttempts, cause.Error(), FailureCategory(cause), payload)
 	if err != nil {
 		r.warn("jobs runner could not check the attempt limit; the delivery stays pending", err)
 		return
@@ -597,14 +604,14 @@ func (r *Runner) deadLetterIfExhausted(id string, envelope jobs.Envelope, payloa
 	r.count(func(s *Stats) { s.DeadLettered++ })
 }
 
-// ack acknowledges the deliveries and counts them in one step, even when the caller has stopped:
-// a finished job is not redelivered by a shutdown at that instant, and the count the step
-// writes is the one a restart keeps. A retried delivery whose first ack failed is counted
-// once, by the ack that succeeded.
-func (r *Runner) ack(ids ...string) (int, error) {
+// ack acknowledges the deliveries, counts them and appends their results in one step, even when
+// the caller has stopped: a finished job is not redelivered by a shutdown at that instant, and the
+// count and result the step writes are what a restart keeps. A retried delivery whose first ack
+// failed is counted and recorded once, by the ack that succeeded.
+func (r *Runner) ack(results ...redis.JobResult) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, ids...)
+	acked, err := r.streams.AckJobs(ctx, r.spec.Pipeline, r.spec.Group, redis.ResultHandled, results...)
 	if err != nil {
 		r.warn("jobs runner could not acknowledge a delivery", err)
 		return 0, err

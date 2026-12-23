@@ -9,6 +9,7 @@
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:handled   durable handled count (ADR 0015)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:dead      dead-letter stream for exhausted jobs (ADR 0016)
 //	gohorizon:{application}:{environment}:jobs:{pipeline}:dead_lettered durable dead-letter count (ADR 0016, retention proposal)
+//	gohorizon:{application}:{environment}:jobs:{pipeline}:results completion results stream (job-wire-contract.md §12)
 //	gohorizon:{application}:{environment}:coord:lock:supervisor ownership lock
 //	gohorizon:{application}:{environment}:coord:lock:supervisor:loss durable loss record
 //	gohorizon:{application}:{environment}:coord:supervisor:{id} supervisor control
@@ -142,4 +143,15 @@ func (k Keys) JobsDead(pipeline string) (string, error) {
 		return "", err
 	}
 	return stream + ":dead", nil
+}
+
+// JobsResults is the completion results stream of one pipeline (job-wire-contract.md §12): a result
+// is appended in the same step as an acknowledgement or a dead-letter, so an entry has exactly one
+// result. A producer that triggers further work on completion reads it with its own consumer group.
+func (k Keys) JobsResults(pipeline string) (string, error) {
+	stream, err := k.Jobs(pipeline)
+	if err != nil {
+		return "", err
+	}
+	return stream + ":results", nil
 }

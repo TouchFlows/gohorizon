@@ -486,8 +486,10 @@ cannot read from its own data. **Decided (product owner):** not in the initial c
 
 **Revisited (product owner, 2026-12-16):** a result stream is approved for producers that trigger further work on
 completion, the Talkwalker task routing in `docs/architecture/php-task-routing.md`. Results are appended in the same step as
-the acknowledgement or dead-letter, so each completed entry has exactly one result. Not yet built: it changes the wire
-contract and needs its own contract section and tests.
+the acknowledgement or dead-letter, so each completed entry has exactly one result. **Built:** the contract section is
+`docs/architecture/job-wire-contract.md` §12; the runner and router wiring is in `internal/jobs` and `internal/redis`, with
+tests in `internal/redis`, `internal/jobs` and the conformance suite. Retention: the service never trims the results
+stream; the initiator removes entries after reading them (`XACK` and `XDEL`).
 
 ### 10.9 Roadmap for the contract
 

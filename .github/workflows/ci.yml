@@ -273,6 +273,20 @@ jobs:
             exit 1
           fi
 
+      # The router's copy-then-ack against real Redis: a fake proves the order, only a real server
+      # proves the streams and the atomic scripts. It skips when GOHORIZON_ROUTER_TEST_REDIS is
+      # unset, so it runs here with the job's Redis and a skip fails the job.
+      - name: The router routes jobs with a real Redis
+        env:
+          GOHORIZON_ROUTER_TEST_REDIS: "127.0.0.1:6379"
+        run: |
+          set -o pipefail
+          go test -race -count=1 -v -run TestRouterAgainstRealRedis ./internal/jobs/route 2>&1 | tee router-redis.log
+          if grep -q -- '--- SKIP' router-redis.log; then
+            echo "::error::the router Redis test skipped: the job's Redis was unavailable"
+            exit 1
+          fi
+
       # The fixture's lock file is tracked, so this replays the exact dependency set
       # the suite was last run against. Validate first, so a manifest the install
       # scripts cannot use fails with validate's message rather than mid-install.

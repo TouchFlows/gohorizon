@@ -512,6 +512,18 @@ func validateRoutes(a *Application, label string, errs *ValidationError) {
 			errs.add("%s.from: %q has more than one route block; list every handler in one block", routeLabel, route.From)
 		}
 		seen[route.From] = true
+		if route.Batch < 0 || route.Batch > 1000 {
+			errs.add("%s.batch: must be between 0 and 1000, got %d", routeLabel, route.Batch)
+		}
+		if route.BlockSeconds < 0 || route.BlockSeconds > 60 {
+			errs.add("%s.block_seconds: must be between 0 and 60, got %d", routeLabel, route.BlockSeconds)
+		}
+		if route.ClaimIdleSeconds < 0 || route.ClaimIdleSeconds > 86400 {
+			errs.add("%s.claim_idle_seconds: must be between 0 and 86400, got %d", routeLabel, route.ClaimIdleSeconds)
+		}
+		if route.ShutdownGraceSeconds < 0 || route.ShutdownGraceSeconds > 300 {
+			errs.add("%s.shutdown_grace_seconds: must be between 0 and 300, got %d", routeLabel, route.ShutdownGraceSeconds)
+		}
 		if len(route.Handlers) == 0 {
 			errs.add("%s.handlers: at least one handler is required", routeLabel)
 		}

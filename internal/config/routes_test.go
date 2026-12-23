@@ -109,3 +109,74 @@ func TestAnExternalPipelineNeedsNoDatabase(t *testing.T) {
 		t.Fatalf("an application whose only pipeline is external was refused a database: %v", err)
 	}
 }
+
+func TestRouteTunablesAreRead(t *testing.T) {
+	src := minimal + `
+  - id: touchflows-connect
+    environment: production
+    routes:
+      - from: ingest
+        batch: 16
+        block_seconds: 1
+        claim_idle_seconds: 45
+        shutdown_grace_seconds: 8
+        handlers:
+          talkwalker.messages: talkwalker
+    pipelines:
+      - name: talkwalker
+        external: true
+        handlers: [talkwalker.messages]
+`
+	cfg, err := parseValidate(t, src)
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var app *Application
+	for i := range cfg.Applications {
+		if cfg.Applications[i].ID == "touchflows-connect" {
+			app = &cfg.Applications[i]
+		}
+	}
+	if app == nil || len(app.Routes) != 1 {
+		t.Fatalf("routes = %+v, want one route block", app)
+	}
+	route := app.Routes[0]
+	if route.Batch != 16 || route.BlockSeconds != 1 || route.ClaimIdleSeconds != 45 || route.ShutdownGraceSeconds != 8 {
+		t.Errorf("route tunables = %+v, want the configured batch, block, claim idle and shutdown grace", route)
+	}
+}
+
+func TestRouteTunablesAreBounded(t *testing.T) {
+	cases := map[string]struct {
+		setters string
+		want    string
+	}{
+		"batch too large":         {"        batch: 1001\n", "batch: must be between 0 and 1000"},
+		"negative block":          {"        block_seconds: -1\n", "block_seconds: must be between 0 and 60"},
+		"block too large":         {"        block_seconds: 61\n", "block_seconds: must be between 0 and 60"},
+		"negative claim idle":     {"        claim_idle_seconds: -1\n", "claim_idle_seconds: must be between 0 and 86400"},
+		"claim idle past a day":   {"        claim_idle_seconds: 86401\n", "claim_idle_seconds: must be between 0 and 86400"},
+		"negative shutdown grace": {"        shutdown_grace_seconds: -1\n", "shutdown_grace_seconds: must be between 0 and 300"},
+		"shutdown grace too long": {"        shutdown_grace_seconds: 301\n", "shutdown_grace_seconds: must be between 0 and 300"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			src := minimal + `
+  - id: touchflows-connect
+    environment: production
+    routes:
+      - from: ingest
+` + tc.setters + `        handlers:
+          talkwalker.messages: talkwalker
+    pipelines:
+      - name: talkwalker
+        external: true
+        handlers: [talkwalker.messages]
+`
+			_, err := parseValidate(t, src)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error mentioning %q", err, tc.want)
+			}
+		})
+	}
+}
