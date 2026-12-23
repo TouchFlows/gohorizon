@@ -173,6 +173,23 @@ func TestBatchOutcomesApplyPerEnvelope(t *testing.T) {
 	if got := runner.Stats().Failed; got != 1 {
 		t.Errorf("failed attempts = %d, want the one retry", got)
 	}
+	wantOutcomes := map[string]string{
+		"01J0000000000000000000001": redis.ResultHandled,
+		"01J0000000000000000000002": redis.ResultDiscarded,
+		"01J0000000000000000000003": redis.ResultDeadLettered,
+	}
+	gotResults := streams.results()
+	if len(gotResults) != len(wantOutcomes) {
+		t.Fatalf("result calls = %+v, want one per completed envelope", gotResults)
+	}
+	for _, call := range gotResults {
+		if wantOutcomes[call.jobID] != call.outcome {
+			t.Errorf("result for %s = %+v, want outcome %s", call.jobID, call, wantOutcomes[call.jobID])
+		}
+		if call.idempotencyKey != validEnvelope().IdempotencyKey {
+			t.Errorf("result for %s carries idempotency_key %q, want the envelope's key", call.jobID, call.idempotencyKey)
+		}
+	}
 }
 
 func TestBatchOutcomeMismatchRetriesTheWholeBatch(t *testing.T) {

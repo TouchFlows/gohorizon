@@ -256,6 +256,17 @@ type Route struct {
 	From string `yaml:"from"`
 	// Handlers maps each handler name to the external pipeline whose worker runs it.
 	Handlers map[string]string `yaml:"handlers"`
+	// Batch bounds how many entries one read or claim asks for. Zero takes the router's default (64).
+	Batch int `yaml:"batch"`
+	// BlockSeconds is how long a read waits for new entries before the router tries a claim.
+	// Zero takes the router's default (2 seconds).
+	BlockSeconds int `yaml:"block_seconds"`
+	// ClaimIdleSeconds is how long an entry may stay pending before the router claims it again
+	// for a retry. Zero takes the router's default (30 seconds).
+	ClaimIdleSeconds int `yaml:"claim_idle_seconds"`
+	// ShutdownGraceSeconds bounds an in-flight route step during a stop. Zero takes the
+	// router's default (5 seconds).
+	ShutdownGraceSeconds int `yaml:"shutdown_grace_seconds"`
 }
 
 type Supervisor struct {

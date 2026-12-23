@@ -127,14 +127,14 @@ func (r *Runner) handleBatch(entries []batchEntry) {
 		}
 	}
 
-	var acks []string
+	var acks []redis.JobResult
 	for i, outcome := range outcomes {
 		entry := entries[i]
 		switch outcome.Result {
 		case jobs.Ack:
-			acks = append(acks, entry.id)
+			acks = append(acks, jobResultFor(entry.id, entry.envelope))
 		case jobs.Discard:
-			r.discard(entry.id, discardReason(outcome.Err))
+			r.discard(entry.id, entry.envelope, discardReason(outcome.Err))
 		default:
 			// A retry, and any result the contract does not define, is a failure: it must not be
 			// acknowledged as done.

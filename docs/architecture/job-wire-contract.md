@@ -10,8 +10,9 @@ This document is the public contract for the job wire format and the `pkg/jobs` 
 use. It is supported under [ADR 0019](../adr/0019-public-contract-versioning.md). Before that ADR, `pkg/jobs` was public
 in the repository only.
 
-**Covered:** protocol v1 as specified in §§1 to 8 and §11: the stream key and field, the envelope fields and rules in
-§2, the limits in §3, and the two rejection classes in §4. The exported identifiers of `pkg/jobs`: `Version`,
+**Covered:** protocol v1 as specified in §§1 to 8 and §§11 to 12: the stream key and field, the envelope fields and rules in
+§2, the limits in §3, the two rejection classes in §4, the dead-letter script in §6 and the results stream in §12. The
+exported identifiers of `pkg/jobs`: `Version`,
 `MaxPayloadBytes`, `MaxIdempotencyKeyLength`, `Limits`, `Envelope`, `Decode`, `Envelope.Validate`, `Envelope.Timeout`,
 `Handler` and `HandlerFunc`, and the batch types `BatchHandler`, `Outcome` and `Result` with its values `Ack`, `Retry` and
 `Discard` (`pkg/jobs/batch.go`). The payload schemas in `pkg/jobs/schemas/`.
@@ -111,7 +112,8 @@ language, when it dead-letters an entry:
 2. copies the entry, with its payload, to `gohorizon:…:jobs:{pipeline}:dead`, recording `source_id`, `attempts` and
    `reason`;
 3. increments the durable count `…:dead_lettered`;
-4. acknowledges the original.
+4. appends a `dead_lettered` result to `…:results` (§12);
+5. acknowledges the original.
 
 If the entry is no longer pending, the script copies nothing and returns 0. A retry after a lost reply therefore
 copies nothing twice, which `TestDeadLetterRetryAfterALostReplyCopiesNothingTwice` checks against a live Redis.
@@ -176,7 +178,8 @@ It checks that:
 - the bounds in §2 are enforced at the limit and one past it: `job_id` 128 bytes, `handler` and `idempotency_key`
   200 bytes, `payload` 1 MiB;
 - an unregistered handler, a foreign application and a foreign pipeline are discarded;
-- a failing handler is retried, and dead-lettered once `max_attempts` is reached.
+- a failing handler is retried, and dead-lettered once `max_attempts` is reached;
+- a completed entry appends one result to `…:results` with the envelope's identifiers and outcome, a dead-lettered entry appends a `dead_lettered` result, and the stream holds one result per completed entry.
 
 Each case waits until the runner's counters move by exactly the expected amount and nothing is left pending on the
 group, so an outcome that is merely wrong fails the case.
@@ -201,3 +204,54 @@ The rules are the ones the product owner approved (design §10.5):
 - A previous version stays readable for at least twelve months after its successor ships.
 - A deprecation is announced at least six months before removal.
 - Consumers upgrade before producers. An older reader discards a newer entry (§4).
+
+## 12. Results (completion signal)
+
+A producer that triggers further work when a job finishes can follow the results stream of the pipeline.
+The service appends one result to it in the same Redis script that acknowledges the entry or moves it to
+the dead-letter stream, so a completed entry has exactly one result. A retry after a lost reply appends
+nothing, because the entry is no longer pending.
+
+- **Stream key:** `gohorizon:{application}:{environment}:jobs:{pipeline}:results`. The service writes it.
+  Producers and initiators read it; they never write it.
+- **Who writes a result:** the runner writes `handled` and `discarded` on the acknowledgement script and
+  `dead_lettered` through the dead-letter script (§6, `docs/architecture/contract/dead-letter.lua`). The
+  router is a consumer of its source stream too: it writes `routed` when it copies an entry to its target
+  pipeline and acknowledges the source entry, and `dead_lettered` when it parks an unroutable entry on the
+  source stream. An external worker that consumes a pipeline writes `handled`, `discarded` or
+  `dead_lettered` on that pipeline's results stream in the same step as its acknowledgement.
+
+Each result entry is a flat Redis stream entry with these fields:
+
+| Field | Meaning |
+|---|---|
+| `job_id` | The envelope's `job_id`. Empty when the entry could not be decoded (a discard or dead-letter of a malformed entry). |
+| `idempotency_key` | The envelope's `idempotency_key`. Empty under the same condition. |
+| `outcome` | One of `handled`, `discarded`, `dead_lettered`, `routed`. |
+| `attempts` | Deliveries of the entry at completion, decimal. |
+| `reason` | The failure or refusal reason. Empty for `handled` and `routed`. |
+| `finished_at` | When the result was written, unix seconds from the Redis server's `TIME`. |
+
+Outcomes:
+
+| Outcome | Written by | Meaning |
+|---|---|---|
+| `handled` | runner | The handler returned nil and the entry was acknowledged. |
+| `discarded` | runner | The entry was acknowledged without running, because no redelivery could fix it (§4). |
+| `dead_lettered` | runner, router | The entry was moved to the dead-letter stream (§6). |
+| `routed` | router | The entry was copied to its target pipeline and the source entry was acknowledged. It does not mean the handler ran; the target pipeline's consumer writes that result. |
+
+**Reading.** An initiator reads the stream with its own consumer group and treats `job_id` as the
+deduplication key. Two submissions with the same `job_id` are two entries and can produce two results
+(§5); the producer contract's reuse of `job_id` on retry is what makes the key usable. The entries carry
+`job_id` and `idempotency_key` only — no payload.
+
+**Retention.** The service never trims the results stream: there is no `MAXLEN`, and nothing removes an
+entry on write. A result stays until the initiator that reads it acknowledges and deletes it in its own
+consumer group (`XACK` then `XDEL`), or an operator trims the stream after checking the group's pending
+entries. This keeps the completion signal durable when the initiator is slow or down; the cost is that a
+stream nobody reads grows until an operator trims it. GoHorizon does not trim results automatically
+because a length or age cap could remove a result an initiator had not read yet.
+
+**Compatibility.** The results stream is additive: `protocol_version` does not change, and a producer
+that does not read it is unaffected (`docs/architecture/open-core-design.md` §10.8).

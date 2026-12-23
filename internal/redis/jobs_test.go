@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,52 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 )
+
+// TestPipelineReaderCountReportsConsumersOfAJobStream checks the startup warning's reading of a
+// route target: no stream and no consumer both count as zero readers, and a worker that has read
+// the stream once counts as one.
+func TestPipelineReaderCountReportsConsumersOfAJobStream(t *testing.T) {
+	const address = "127.0.0.1:6379"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	keys, err := NewKeys("routerreaders"+strconv.FormatInt(time.Now().UnixNano(), 36), "test")
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	client, err := Open(ctx, Config{Address: address, DialTimeout: time.Second}, keys)
+	if err != nil {
+		t.Skipf("redis at %s is unavailable: %v", address, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		stream, _ := keys.Jobs("talkwalker")
+		_ = client.rdb.Del(cleanup, stream).Err()
+		_ = client.Close()
+	}()
+
+	readers, err := client.PipelineReaderCount(ctx, "talkwalker")
+	if err != nil || readers != 0 {
+		t.Fatalf("PipelineReaderCount on a missing stream = %d, %v; want 0, nil", readers, err)
+	}
+	if err := client.EnsureJobsGroup(ctx, "talkwalker", "check"); err != nil {
+		t.Fatalf("EnsureJobsGroup: %v", err)
+	}
+	readers, err = client.PipelineReaderCount(ctx, "talkwalker")
+	if err != nil || readers != 0 {
+		t.Fatalf("PipelineReaderCount on a group with no consumer = %d, %v; want 0, nil", readers, err)
+	}
+	if _, err := client.EnqueueJob(ctx, "talkwalker", `{"job":"1"}`); err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+	if _, err := client.ReadJobsGroup(ctx, "talkwalker", "check", "worker-a", ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+	readers, err = client.PipelineReaderCount(ctx, "talkwalker")
+	if err != nil || readers != 1 {
+		t.Fatalf("PipelineReaderCount after one consumer read = %d, %v; want 1, nil", readers, err)
+	}
+}
 
 // TestJobsStreamClaimsWhatWasNeverAcknowledged is the delivery model in one test: a consumer
 // reads an entry, never acknowledges it, and another consumer takes it over after the idle
@@ -43,7 +90,8 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 		// The stream holds the group with it; the handled count is a key of its own, and a leftover
 		// one is what every run of this test used to leave on the shared server.
 		handled, _ := keys.JobsHandled("provider-ingestion")
-		_ = client.rdb.Del(cleanup, stream, handled).Err()
+		results, _ := keys.JobsResults("provider-ingestion")
+		_ = client.rdb.Del(cleanup, stream, handled, results).Err()
 		_ = client.Close()
 	}()
 
@@ -103,7 +151,7 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 		t.Errorf("claimed %v, want the entries runner-a left pending %v", claimed, read)
 	}
 
-	if _, err := client.AckJobs(ctx, "provider-ingestion", group, claimed[0].ID, claimed[1].ID); err != nil {
+	if _, err := client.AckJobs(ctx, "provider-ingestion", group, ResultHandled, JobResult{EntryID: claimed[0].ID}, JobResult{EntryID: claimed[1].ID}); err != nil {
 		t.Fatalf("AckJobs: %v", err)
 	}
 	if pending, err := client.PendingJobs(ctx, "provider-ingestion", group); err != nil || pending != 0 {
@@ -118,10 +166,10 @@ func TestJobsStreamClaimsWhatWasNeverAcknowledged(t *testing.T) {
 		t.Errorf("claimed %v after acknowledging everything, want nothing", after)
 	}
 
-	if _, err := client.AckJobs(ctx, "provider-ingestion", group); err != nil {
+	if _, err := client.AckJobs(ctx, "provider-ingestion", group, ResultHandled); err != nil {
 		t.Errorf("AckJobs with no ids: %v, want a no-op", err)
 	}
-	if _, err := client.AckJobs(ctx, "Unsafe:Pipeline", group, "1-1"); err == nil {
+	if _, err := client.AckJobs(ctx, "Unsafe:Pipeline", group, ResultHandled, JobResult{EntryID: "1-1"}); err == nil {
 		t.Error("AckJobs accepted an unsafe pipeline")
 	}
 }
@@ -159,7 +207,8 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = first.rdb.Del(cleanup, stream, discarded).Err()
+		results, _ := keys.JobsResults("provider-ingestion")
+		_ = first.rdb.Del(cleanup, stream, discarded, results).Err()
 		_ = first.Close()
 	}()
 
@@ -180,7 +229,7 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 		t.Fatalf("read %d entries, want the one published", len(read))
 	}
 
-	count, err := first.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID)
+	count, err := first.DiscardJobs(ctx, "provider-ingestion", group, JobResult{EntryID: read[0].ID}, "entry has no payload field")
 	if err != nil {
 		t.Fatalf("DiscardJobs: %v", err)
 	}
@@ -188,7 +237,7 @@ func TestTheDiscardedCountOutlivesTheClient(t *testing.T) {
 		t.Fatalf("DiscardJobs returned %d, want 1", count)
 	}
 	// The same entry again is the crash between the ack and the count, replayed: it counts once.
-	count, err = first.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID)
+	count, err = first.DiscardJobs(ctx, "provider-ingestion", group, JobResult{EntryID: read[0].ID}, "entry has no payload field")
 	if err != nil {
 		t.Fatalf("DiscardJobs for the already acknowledged entry: %v", err)
 	}
@@ -246,7 +295,8 @@ func TestTheHandledCountOutlivesTheClient(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = first.rdb.Del(cleanup, stream, handled).Err()
+		results, _ := keys.JobsResults("provider-ingestion")
+		_ = first.rdb.Del(cleanup, stream, handled, results).Err()
 		_ = first.Close()
 	}()
 
@@ -267,7 +317,7 @@ func TestTheHandledCountOutlivesTheClient(t *testing.T) {
 		t.Fatalf("read %d entries, want the one published", len(read))
 	}
 
-	count, err := first.AckJobs(ctx, "provider-ingestion", group, read[0].ID)
+	count, err := first.AckJobs(ctx, "provider-ingestion", group, ResultHandled, JobResult{EntryID: read[0].ID})
 	if err != nil {
 		t.Fatalf("AckJobs: %v", err)
 	}
@@ -275,7 +325,7 @@ func TestTheHandledCountOutlivesTheClient(t *testing.T) {
 		t.Fatalf("AckJobs returned %d, want 1", count)
 	}
 	// The same entry again is the crash between the ack and the count, replayed: it counts once.
-	count, err = first.AckJobs(ctx, "provider-ingestion", group, read[0].ID)
+	count, err = first.AckJobs(ctx, "provider-ingestion", group, ResultHandled, JobResult{EntryID: read[0].ID})
 	if err != nil {
 		t.Fatalf("AckJobs for the already acknowledged entry: %v", err)
 	}
@@ -349,7 +399,7 @@ func TestAWrongTypeCountDoesNotAcknowledgeTheEntry(t *testing.T) {
 	if err := client.rdb.HSet(ctx, discarded, "count", "1").Err(); err != nil {
 		t.Fatalf("HSet: %v", err)
 	}
-	if _, err := client.DiscardJobs(ctx, "provider-ingestion", group, read[0].ID); err == nil {
+	if _, err := client.DiscardJobs(ctx, "provider-ingestion", group, JobResult{EntryID: read[0].ID}, "entry has no payload field"); err == nil {
 		t.Fatal("DiscardJobs accepted a count key of another type")
 	}
 	pending, err := client.ReadJobsGroup(ctx, "provider-ingestion", group, "runner-a", "0", 10, -1)
@@ -447,7 +497,9 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = client.rdb.Del(cleanup, stream, dead).Err()
+		results, _ := keys.JobsResults(pipeline)
+		lettered, _ := keys.JobsDeadLettered(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, results, lettered).Err()
 		_ = client.Close()
 	}()
 
@@ -468,7 +520,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Fatalf("ReadJobsGroup = %v, %v; want the one entry", read, err)
 	}
 
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "first attempt failed", "handler", payload)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 2, "first attempt failed", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob with an attempt left: %v", err)
 	}
@@ -483,7 +535,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 	if _, err := client.ClaimJobsGroup(ctx, pipeline, group, "runner-b", time.Millisecond, 10); err != nil {
 		t.Fatalf("ClaimJobsGroup: %v", err)
 	}
-	moved, err = client.DeadLetterJob(ctx, pipeline, group, added, 2, "second attempt failed", "handler", payload)
+	moved, err = client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 2, "second attempt failed", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob after the limit: %v", err)
 	}
@@ -510,7 +562,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Errorf("dead-letter entry = %v, want the payload, the source id, attempts 2 and the reason", fields)
 	}
 
-	again, err := client.DeadLetterJob(ctx, pipeline, group, added, 2, "again", "handler", payload)
+	again, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 2, "again", "handler", payload)
 	if err != nil {
 		t.Fatalf("DeadLetterJob on a dead-lettered entry: %v", err)
 	}
@@ -521,7 +573,7 @@ func TestDeadLetterMovesOnlyAnEntryThatUsedItsAttempts(t *testing.T) {
 		t.Errorf("dead-letter stream holds %d entries after a repeat, want 1", n)
 	}
 
-	if _, err := client.DeadLetterJob(ctx, pipeline, group, added, 0, "no limit", "handler", payload); err == nil {
+	if _, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 0, "no limit", "handler", payload); err == nil {
 		t.Error("DeadLetterJob accepted a zero limit; a zero limit means no dead-lettering and must not reach the store")
 	}
 }
@@ -559,7 +611,9 @@ func TestDeadLetterRetryAfterALostReplyCopiesNothingTwice(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = client.rdb.Del(cleanup, stream, dead).Err()
+		results, _ := keys.JobsResults(pipeline)
+		lettered, _ := keys.JobsDeadLettered(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, results, lettered).Err()
 		_ = client.Close()
 	}()
 
@@ -576,10 +630,10 @@ func TestDeadLetterRetryAfterALostReplyCopiesNothingTwice(t *testing.T) {
 	}
 
 	// The script commits the move; the reply is then treated as lost, so the caller retries.
-	if moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", "handler", payload); err != nil || !moved {
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 1, "attempts used", "handler", payload); err != nil || !moved {
 		t.Fatalf("first DeadLetterJob = %v, %v; want the entry moved", moved, err)
 	}
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, "attempts used", "handler", payload)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 1, "attempts used", "handler", payload)
 	if err != nil {
 		t.Fatalf("retry after a lost reply: %v", err)
 	}
@@ -594,6 +648,13 @@ func TestDeadLetterRetryAfterALostReplyCopiesNothingTwice(t *testing.T) {
 	}
 	if got := pendingCount(t, client, stream, group); got != 0 {
 		t.Errorf("pending after the retry = %d, want 0", got)
+	}
+	results, err := keys.JobsResults(pipeline)
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
+	if n := client.rdb.XLen(ctx, results).Val(); n != 1 {
+		t.Errorf("results stream holds %d entries after the retry, want 1", n)
 	}
 }
 
@@ -634,7 +695,8 @@ func TestDeadLetteredCountSurvivesATrimOfTheStream(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = client.rdb.Del(cleanup, stream, dead, lettered).Err()
+		results, _ := keys.JobsResults(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, results).Err()
 		_ = client.Close()
 	}()
 	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
@@ -692,7 +754,8 @@ func TestDeadLetteredCountIsSeededFromAStreamThatPredatesIt(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = client.rdb.Del(cleanup, stream, dead, lettered).Err()
+		results, _ := keys.JobsResults(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, results).Err()
 		_ = client.Close()
 	}()
 	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {
@@ -756,7 +819,7 @@ func deadLetterOne(t *testing.T, client *Client, pipeline, group, name string) {
 	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-"+name, ">", 10, -1); err != nil {
 		t.Fatalf("ReadJobsGroup: %v", err)
 	}
-	moved, err := client.DeadLetterJob(ctx, pipeline, group, added, 1, name, "handler", name)
+	moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 1, name, "handler", name)
 	if err != nil || !moved {
 		t.Fatalf("DeadLetterJob(%s) = %v, %v; want moved", name, moved, err)
 	}
@@ -806,7 +869,8 @@ func TestAckedEntriesLeaveTheStream(t *testing.T) {
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded).Err()
+		results, _ := keys.JobsResults(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded, results).Err()
 		_ = client.Close()
 	}()
 
@@ -825,13 +889,13 @@ func TestAckedEntriesLeaveTheStream(t *testing.T) {
 		t.Fatalf("ReadJobsGroup: %v", err)
 	}
 
-	if n, err := client.AckJobs(ctx, pipeline, group, ids["handled"]); err != nil || n != 1 {
+	if n, err := client.AckJobs(ctx, pipeline, group, ResultHandled, JobResult{EntryID: ids["handled"]}); err != nil || n != 1 {
 		t.Fatalf("AckJobs = %d, %v; want 1", n, err)
 	}
-	if n, err := client.DiscardJobs(ctx, pipeline, group, ids["discarded"]); err != nil || n != 1 {
+	if n, err := client.DiscardJobs(ctx, pipeline, group, JobResult{EntryID: ids["discarded"]}, "entry has no payload field"); err != nil || n != 1 {
 		t.Fatalf("DiscardJobs = %d, %v; want 1", n, err)
 	}
-	if moved, err := client.DeadLetterJob(ctx, pipeline, group, ids["dead"], 1, "dead", "handler", "dead"); err != nil || !moved {
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: ids["dead"]}, 1, "dead", "handler", "dead"); err != nil || !moved {
 		t.Fatalf("DeadLetterJob = %v, %v; want moved", moved, err)
 	}
 
@@ -849,11 +913,133 @@ func TestAckedEntriesLeaveTheStream(t *testing.T) {
 		t.Errorf("dead-letter copy = %v, %v; want the payload kept", copied, err)
 	}
 
-	if n, err := client.AckJobs(ctx, pipeline, group, ids["handled"]); err != nil || n != 1 {
+	if n, err := client.AckJobs(ctx, pipeline, group, ResultHandled, JobResult{EntryID: ids["handled"]}); err != nil || n != 1 {
 		t.Errorf("repeat AckJobs = %d, %v; want the recorded 1", n, err)
 	}
 	if got := client.rdb.XLen(ctx, stream).Val(); got != 1 {
 		t.Errorf("job stream holds %d entries after a repeat ack, want 1", got)
+	}
+	results, err := keys.JobsResults(pipeline)
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
+	if got := client.rdb.XLen(ctx, results).Val(); got != 3 {
+		t.Errorf("results stream holds %d entries, want one for each completed entry", got)
+	}
+}
+
+// TestCompletedEntriesAppendOneResultEach is the results stream's half of completion: an ack, a
+// discard and a dead-letter each append one result in the same step, with the identifiers the
+// producer joins on and the outcome the consumer decided. A repeat after a lost reply appends
+// nothing, so a completed entry has exactly one result.
+func TestCompletedEntriesAppendOneResultEach(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	stream, _, _ := mustDeadKeys(t, client.keys, pipeline)
+	results, err := client.keys.JobsResults(pipeline)
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
+	ids := map[string]string{}
+	for _, name := range []string{"handled", "discarded", "dead"} {
+		id, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": name}}).Result()
+		if err != nil {
+			t.Fatalf("XAdd %s: %v", name, err)
+		}
+		ids[name] = id
+	}
+	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+
+	if n, err := client.AckJobs(ctx, pipeline, group, ResultHandled, JobResult{EntryID: ids["handled"], JobID: "job-h", IdempotencyKey: "key-h"}); err != nil || n != 1 {
+		t.Fatalf("AckJobs = %d, %v; want 1", n, err)
+	}
+	if n, err := client.DiscardJobs(ctx, pipeline, group, JobResult{EntryID: ids["discarded"], JobID: "job-d", IdempotencyKey: "key-d"}, "payload refused: id missing"); err != nil || n != 1 {
+		t.Fatalf("DiscardJobs = %d, %v; want 1", n, err)
+	}
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: ids["dead"], JobID: "job-l", IdempotencyKey: "key-l"}, 1, "handler boom", "handler", "dead"); err != nil || !moved {
+		t.Fatalf("DeadLetterJob = %v, %v; want moved", moved, err)
+	}
+
+	entries, err := client.rdb.XRange(ctx, results, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("XRange results: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("results stream holds %d entries, want 3", len(entries))
+	}
+	byJob := map[string]map[string]any{}
+	for _, entry := range entries {
+		byJob[fmt.Sprint(entry.Values["job_id"])] = entry.Values
+	}
+	want := map[string]map[string]string{
+		"job-h": {"outcome": ResultHandled, "idempotency_key": "key-h", "attempts": "1", "reason": ""},
+		"job-d": {"outcome": ResultDiscarded, "idempotency_key": "key-d", "attempts": "1", "reason": "payload refused: id missing"},
+		"job-l": {"outcome": ResultDeadLettered, "idempotency_key": "key-l", "attempts": "1", "reason": "handler boom"},
+	}
+	for jobID, fields := range want {
+		got, ok := byJob[jobID]
+		if !ok {
+			t.Errorf("no result for %s", jobID)
+			continue
+		}
+		for name, value := range fields {
+			if fmt.Sprint(got[name]) != value {
+				t.Errorf("result %s field %s = %v, want %q", jobID, name, got[name], value)
+			}
+		}
+		finished, err := strconv.ParseInt(fmt.Sprint(got["finished_at"]), 10, 64)
+		if err != nil || finished <= 0 {
+			t.Errorf("result %s finished_at = %v, want unix seconds", jobID, got["finished_at"])
+		}
+	}
+
+	// A repeat after a lost reply finds the entry acknowledged or gone and appends nothing.
+	if _, err := client.AckJobs(ctx, pipeline, group, ResultHandled, JobResult{EntryID: ids["handled"], JobID: "job-h", IdempotencyKey: "key-h"}); err != nil {
+		t.Fatalf("repeat AckJobs: %v", err)
+	}
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: ids["dead"], JobID: "job-l", IdempotencyKey: "key-l"}, 1, "again", "handler", "dead"); err != nil || moved {
+		t.Fatalf("repeat DeadLetterJob = %v, %v; want nothing moved", moved, err)
+	}
+	if n, err := client.rdb.XLen(ctx, results).Result(); err != nil || n != 3 {
+		t.Errorf("results stream holds %d entries after repeats (err %v), want 3", n, err)
+	}
+}
+
+// TestAWrongTypeResultsKeyDoesNotCompleteTheEntry keeps the promise the count key has: a results
+// key an operator overwrote rejects the whole step, so neither the acknowledgement nor the
+// dead-letter happens and the entry stays pending.
+func TestAWrongTypeResultsKeyDoesNotCompleteTheEntry(t *testing.T) {
+	client, pipeline, group := openDeadTest(t)
+	ctx := context.Background()
+	stream, dead, _ := mustDeadKeys(t, client.keys, pipeline)
+	results, err := client.keys.JobsResults(pipeline)
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
+	added, err := client.rdb.XAdd(ctx, &goredis.XAddArgs{Stream: stream, Values: map[string]any{"payload": "job"}}).Result()
+	if err != nil {
+		t.Fatalf("XAdd: %v", err)
+	}
+	if _, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", ">", 10, -1); err != nil {
+		t.Fatalf("ReadJobsGroup: %v", err)
+	}
+	if err := client.rdb.HSet(ctx, results, "k", "v").Err(); err != nil {
+		t.Fatalf("HSet results: %v", err)
+	}
+	if _, err := client.AckJobs(ctx, pipeline, group, ResultHandled, JobResult{EntryID: added}); err == nil {
+		t.Error("AckJobs accepted a results key of another type")
+	}
+	if moved, err := client.DeadLetterJob(ctx, pipeline, group, JobResult{EntryID: added}, 1, "dead", "handler", "job"); err == nil || moved {
+		t.Errorf("DeadLetterJob with a wrong-typed results key = %v, %v; want an error and no move", moved, err)
+	}
+	pending, err := client.ReadJobsGroup(ctx, pipeline, group, "runner-a", "0", 10, -1)
+	if err != nil || len(pending) != 1 || pending[0].ID != added {
+		t.Errorf("pending = %v, %v; want the entry left unacknowledged", pending, err)
+	}
+	if n := client.rdb.XLen(ctx, dead).Val(); n != 0 {
+		t.Errorf("dead-letter stream holds %d entries, want none", n)
 	}
 }
 
@@ -883,7 +1069,8 @@ func openDeadTest(t *testing.T) (*Client, string, string) {
 		stream, dead, lettered := mustDeadKeys(t, keys, pipeline)
 		handled, _ := keys.JobsHandled(pipeline)
 		discarded, _ := keys.JobsDiscarded(pipeline)
-		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded).Err()
+		results, _ := keys.JobsResults(pipeline)
+		_ = client.rdb.Del(cleanup, stream, dead, lettered, handled, discarded, results).Err()
 		_ = client.Close()
 	})
 	if err := client.EnsureJobsGroup(ctx, pipeline, group); err != nil {

@@ -202,6 +202,73 @@ health report's `jobs[].dead_letter_backlog` field fail too? A read that times o
 the same way, so a slow Redis looks like this as well. Once the reads succeed again the gauge returns to 1 and
 the alert clears by itself. Do not act on the backlog warning until this one has cleared.
 
+## GoHorizonRouterStopped
+
+**Means:** the job router for a route source is not running. `gohorizon_router_running` is 0 for that
+source, so envelopes on the source stream are not copied to the external pipelines that run their
+handlers, and every new job waits there. The router logs `job router stopped` with the error when it
+exits, and health's `routers[]` row for the source shows `running: false` and `last_error`.
+
+**Do:** read the service log for `job router stopped` beside the source name. If the error names
+Redis or the consumer group, check Redis first; the router starts again on the next service start.
+If it stopped because the service is no longer the lock owner, find the instance that holds the lock
+(`GoHorizonSupervisorLockLost`). If the service is running with no such line, check that the
+configured route still names that source and restart after fixing it: there is no automatic restart
+of a router that failed at start.
+
+## GoHorizonRouterReadsFailing
+
+**Means:** reads or claims from a route source failed at least twice in a row. `gohorizon_router_failed_reads`
+counts the consecutive failures and is reset by the next successful read. The router logs `router read
+failed` or `router claim failed` with the error and retries after one second, so the source stream is
+not being consumed while this lasts. `routers[].failed_reads` and `last_error` in health show the same
+state.
+
+**Do:** check Redis reachability from this instance and read the error in the log. A `NOGROUP` or a
+wrong-type error on the stream or group is a Redis state problem: the consumer group is
+`gohorizon:{application}:{environment}:jobs:{source}:workers`, and the router recreates it on the next
+start. A timeout or connection error points at Redis itself. The alert clears by itself when a read
+succeeds; both the streak and `last_error` reset then.
+
+## GoHorizonRouterLoopStale
+
+**Means:** the router for a route source read successfully before but has not for more than two
+minutes. `gohorizon_router_last_success_timestamp_seconds` is still the last success and the loop has
+stopped making progress, even though `gohorizon_router_running` may still be 1. A router that has
+never read successfully has 0 there and is reported by `GoHorizonRouterReadsFailing` instead.
+
+**Do:** look at the log around the last successful read and at `routers[].last_error` in health. A
+blocked read normally returns within the block setting (2 seconds by default); a loop stuck longer is
+waiting on Redis or on a route step. Check Redis latency and whether any route source's pending count
+(`gohorizon_router_pending`) keeps growing. Restarting the service is the last step, after the Redis
+cause is fixed; the pending entries remain in the source group and are claimed again by the next router.
+
+## GoHorizonRouterBacklog
+
+**Means:** a route source has entries read and not acknowledged for five minutes or more
+(`gohorizon_router_pending` > 0 for that long). The router copies each entry to its target stream
+before acknowledging it, so an entry stays pending when the copy fails (`router copy failed; entry
+stays pending`) or when the acknowledgement fails. A continuous high rate can also keep pending above
+zero; both mean routing is falling behind the source stream.
+
+**Do:** read the log for `router copy failed; entry stays pending` or `router acknowledge failed; the
+job may be copied twice`, which names the target pipeline and job id. Check Redis and the target
+stream first: a copy failure is retried when the router claims the entry again after its claim idle
+(default 30 seconds). If the target pipeline has no worker reading it, the service warned at startup
+(`a route target has no worker reading it`); start the worker for that pipeline, because routed jobs
+wait there until it reads them. Do not delete pending entries to clear the alert.
+
+## GoHorizonRouterPendingUnreadable
+
+**Means:** the pending count of a route source could not be read from Redis for fifteen minutes.
+`gohorizon_router_pending_read_ok` is 0 for that source, so the pending gauge is stale or absent and
+`GoHorizonRouterBacklog` cannot tell whether entries are stuck.
+
+**Do:** check Redis first, as with `GoHorizonJobsDeadLetterBacklogUnreadable`. A missing stream or
+consumer group is also an error for this read, which the router creates at its start; if the source
+has just been configured and the service cannot start its router, `GoHorizonRouterStopped` fires too.
+Once the read succeeds again the gauge returns to 1 and the alert clears by itself.
+
 ## Redis cannot keep a published job
 
 **Means:** `applications[].pipelines[]` is configured, so this service executes native jobs, and it

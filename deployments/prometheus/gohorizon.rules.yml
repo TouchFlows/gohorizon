@@ -252,3 +252,64 @@ groups:
         annotations:
           summary: "The dead-letter backlog of a native pipeline could not be read from Redis for fifteen minutes, so the backlog warning cannot tell whether work is waiting."
           runbook: "docs/runbook.md#gohorizonjobsdeadletterbacklogunreadable"
+
+  # A route source's router copies envelopes to the external pipelines that run them. Every state
+  # here is work not being copied: the router stopped or cannot read, the loop stalled, an entry
+  # is read and not acknowledged, or the pending count cannot be read to see that.
+  - name: gohorizon-routers
+    rules:
+      # running 0 is a router that exited at start or stopped without a replacement. The loop is
+      # the only reader of its source stream, so every new envelope waits there until it runs again.
+      - alert: GoHorizonRouterStopped
+        expr: gohorizon_router_running == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The job router for a route source is not running, so envelopes on its source stream are not copied to the worker pipelines that run them."
+          runbook: "docs/runbook.md#gohorizonrouterstopped"
+
+      # The same debounce threshold as the descriptor and queue reads: one failed read keeps the
+      # loop going, two in a row are a router that cannot see new work on its source stream.
+      - alert: GoHorizonRouterReadsFailing
+        expr: gohorizon_router_failed_reads >= 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reads or claims from a route source have failed repeatedly, so its router cannot see new work on the source stream."
+          runbook: "docs/runbook.md#gohorizonrouterreadsfailing"
+
+      # The guard is the never-answered case: last_success is 0 until the first read answers, and
+      # a router that has never read successfully is covered by reads failing (or stopped).
+      - alert: GoHorizonRouterLoopStale
+        expr: gohorizon_router_last_success_timestamp_seconds > 0 and time() - gohorizon_router_last_success_timestamp_seconds > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The job router for a route source has read successfully before but not for more than two minutes, so it may be stalled."
+          runbook: "docs/runbook.md#gohorizonrouterloopstale"
+
+      # Pending is entries read and not acknowledged: a copy or acknowledgement that keeps failing
+      # leaves them there for a retry. A short spike is the normal in-flight batch; five minutes
+      # of it is routing that is stuck or too slow for the stream.
+      - alert: GoHorizonRouterBacklog
+        expr: max by (application, pipeline) (gohorizon_router_pending) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A route source has entries read and not acknowledged for five minutes or more, so copies to the worker pipelines are failing or too slow and those entries wait for a retry."
+          runbook: "docs/runbook.md#gohorizonrouterbacklog"
+
+      # The pending gauge is absent when its read fails; read_ok 0 says that, so an outage is not
+      # reported as an empty group and the backlog warning cannot look reassuring.
+      - alert: GoHorizonRouterPendingUnreadable
+        expr: min by (application, pipeline) (gohorizon_router_pending_read_ok) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The pending count of a route source could not be read from Redis for fifteen minutes, so the backlog warning cannot tell whether routing is stuck."
+          runbook: "docs/runbook.md#gohorizonrouterpendingunreadable"

@@ -74,7 +74,14 @@ func TestJobsKeysMatchDocumentedLayout(t *testing.T) {
 	if got, want := dead, "gohorizon:production:production:jobs:provider-ingestion:dead"; got != want {
 		t.Errorf("JobsDead() = %q, want %q", got, want)
 	}
-	for _, key := range []string{jobs, group, discarded, handled, dead} {
+	results, err := k.JobsResults("provider-ingestion")
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
+	if got, want := results, "gohorizon:production:production:jobs:provider-ingestion:results"; got != want {
+		t.Errorf("JobsResults() = %q, want %q", got, want)
+	}
+	for _, key := range []string{jobs, group, discarded, handled, dead, results} {
 		if len(key) <= len(k.Scope()) || key[:len(k.Scope())] != k.Scope() {
 			t.Errorf("key %q escapes scope %q", key, k.Scope())
 		}
@@ -98,6 +105,9 @@ func TestJobsRejectUnsafePipeline(t *testing.T) {
 		}
 		if _, err := k.JobsHandled(pipeline); err == nil {
 			t.Errorf("JobsHandled(%q) accepted an unsafe pipeline", pipeline)
+		}
+		if _, err := k.JobsResults(pipeline); err == nil {
+			t.Errorf("JobsResults(%q) accepted an unsafe pipeline", pipeline)
 		}
 	}
 }
