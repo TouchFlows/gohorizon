@@ -186,7 +186,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "A systemd unit this supervisor watches is broken: it failed, is not installed, is masked, could not be started, cannot be read, or is in a crash loop. Its workers may not be running; the unit's row on the Workers page says which."
+          summary: "A systemd unit this supervisor watches is broken: it failed, is not installed, is masked, could not be started, cannot be read, or is in a crash loop or restarting often. Its workers may not be running; the unit's row on the Workers page says which."
           runbook: "docs/runbook.md#gohorizonunitbroken"
 
       # The process manager only calls a worker crash looping after three consecutive premature

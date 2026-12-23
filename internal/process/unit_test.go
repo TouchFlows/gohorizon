@@ -417,3 +417,24 @@ func TestTheReadingAfterAStartDoesNotClaimTheUnitIsInactive(t *testing.T) {
 		t.Fatalf("note after own start = %q", st.Note)
 	}
 }
+
+func TestManyRestartsAfterSuccessfulReadingsAreRestartingOften(t *testing.T) {
+	// systemd reports Result success when it restarts a unit, so the failure count can miss a fast loop.
+	// The all-restarts limit still reports it.
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "result"), []byte("success\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 600*time.Millisecond, false, func() {
+		for i := 1; i <= 10; i++ {
+			_ = os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte(strconv.Itoa(i)+"\n"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	if !st.Broken || !strings.Contains(st.BrokenReason, "restarting often") {
+		t.Fatalf("frequent restarts after success not reported: %+v", st)
+	}
+	if st.Restarts != 10 {
+		t.Fatalf("restarts = %d, want 10", st.Restarts)
+	}
+}

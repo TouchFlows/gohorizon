@@ -37,6 +37,10 @@ const (
 	// NRestarts counter) within the window.
 	crashWindow = 10 * time.Minute
 	crashLimit  = 3
+	// frequentLimit is a second, looser limit on every automatic restart whatever systemd's Result says.
+	// systemd reports success when it restarts a unit, so a worker that fails every few seconds may show
+	// no failure at a reading; this count still sees the restarts themselves.
+	frequentLimit = 10
 )
 
 // Unit watches one systemd service that GoHorizon adopts. The unit file names the account the
@@ -73,6 +77,8 @@ type Unit struct {
 	baselined    bool
 	lastRestarts int
 	restartTimes []time.Time
+	// allRestartTimes holds every automatic restart in the window, whatever the Result was.
+	allRestartTimes []time.Time
 }
 
 // UnitStatus is what GoHorizon last observed about the unit, for health and logs.
@@ -367,7 +373,9 @@ func (u *Unit) classifyLocked(r reading) {
 	case u.startErr != "":
 		u.setBroken("start failed: " + u.startErr)
 	case u.crashLooping():
-		u.setBroken(fmt.Sprintf("crash loop: %d automatic restarts in %s", len(u.restartTimes), crashWindow))
+		u.setBroken(fmt.Sprintf("crash loop: %d automatic restarts after failures in %s", len(u.restartTimes), crashWindow))
+	case u.restartingOften():
+		u.setBroken(fmt.Sprintf("restarting often: %d automatic restarts in %s, including after clean exits", len(u.allRestartTimes), crashWindow))
 	default:
 		u.status.Broken = false
 		u.status.BrokenReason = ""
@@ -394,24 +402,38 @@ func (u *Unit) trackRestarts(total int, result string, now time.Time) {
 	if total < u.lastRestarts {
 		u.lastRestarts = total
 		u.restartTimes = nil
+		u.allRestartTimes = nil
 	}
-	if result != "success" {
-		for i := u.lastRestarts; i < total; i++ {
+	for i := u.lastRestarts; i < total; i++ {
+		u.allRestartTimes = append(u.allRestartTimes, now)
+		if result != "success" {
 			u.restartTimes = append(u.restartTimes, now)
 		}
 	}
 	u.lastRestarts = total
 	cutoff := now.Add(-crashWindow)
-	kept := u.restartTimes[:0]
-	for _, at := range u.restartTimes {
+	u.restartTimes = keepAfter(u.restartTimes, cutoff)
+	u.allRestartTimes = keepAfter(u.allRestartTimes, cutoff)
+}
+
+// keepAfter returns the times after cutoff, reusing the slice's storage.
+func keepAfter(times []time.Time, cutoff time.Time) []time.Time {
+	kept := times[:0]
+	for _, at := range times {
 		if at.After(cutoff) {
 			kept = append(kept, at)
 		}
 	}
-	u.restartTimes = kept
+	return kept
 }
 
-// crashLooping reports whether the window holds at least crashLimit automatic restarts.
+// crashLooping reports whether the window holds at least crashLimit automatic restarts after failures.
 func (u *Unit) crashLooping() bool {
 	return len(u.restartTimes) >= crashLimit
+}
+
+// restartingOften reports whether the window holds at least frequentLimit automatic restarts, whatever
+// their Result was.
+func (u *Unit) restartingOften() bool {
+	return len(u.allRestartTimes) >= frequentLimit
 }

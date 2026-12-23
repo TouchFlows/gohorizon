@@ -48,7 +48,10 @@ const (
 	metricLockLosses   = "gohorizon_lock_losses_total"
 	metricLockLastLoss = "gohorizon_lock_last_loss_timestamp_seconds"
 	// metricUnitBroken is 1 for each watched systemd unit that needs an operator, labelled by unit.
-	metricUnitBroken      = "gohorizon_unit_broken"
+	metricUnitBroken = "gohorizon_unit_broken"
+	// metricUnitRestarts is systemd's own automatic-restart counter for a watched unit. It resets when
+	// the unit is reset, so it is a gauge, not a counter.
+	metricUnitRestarts    = "gohorizon_unit_restarts"
 	metricCapsAvailable   = "gohorizon_capabilities_available"
 	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
 	// metricCapsContradiction is the late version of the launch preflight: 1 when the
@@ -174,13 +177,18 @@ func exposition(report health.Report, now time.Time) string {
 	// One sample per watched systemd unit. Broken is the state an operator must act on: a failed, missing,
 	// masked or refused unit, or a crash loop. A unit stopped cleanly by an operator is not broken.
 	writeFamily(&b, metricUnitBroken, "gauge",
-		"1 when a systemd unit this supervisor watches is broken (failed, not installed, masked, refused a start, unreadable or in a crash loop), 0 when it is not.")
+		"1 when a systemd unit this supervisor watches is broken (failed, not installed, masked, could not be started, unreadable, in a crash loop or restarting often), 0 when it is not.")
 	for _, unit := range report.Units {
 		broken := 0
 		if unit.Broken {
 			broken = 1
 		}
 		writeSample(&b, metricUnitBroken, broken, "unit", unit.Name)
+	}
+	writeFamily(&b, metricUnitRestarts, "gauge",
+		"Automatic restarts systemd reports for a watched unit (its NRestarts counter), which systemd resets.")
+	for _, unit := range report.Units {
+		writeSample(&b, metricUnitRestarts, unit.Restarts, "unit", unit.Name)
 	}
 	writeFamily(&b, metricLockLosses, "counter",
 		"Ownership losses recorded for this application, kept across restarts.")
