@@ -133,8 +133,9 @@ func (c *Config) Validate() error {
 	}
 
 	seenSupervisors := map[string]string{}
+	seenUnits := map[string]string{}
 	for i := range c.Applications {
-		c.Applications[i].validate(errs, seenSupervisors)
+		c.Applications[i].validate(errs, seenSupervisors, seenUnits)
 	}
 
 	if len(errs.Problems) > 0 {
@@ -183,13 +184,16 @@ func (a *Auth) validate(errs *ValidationError) {
 	}
 }
 
+// systemdUnitRE is the shape of a plain systemd service name accepted by systemd_unit.
+var systemdUnitRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}\.service$`)
+
 // envNameRE is the shape of an environment variable name accepted by worker_env.
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // runAsRE is the shape of a Unix account name accepted by run_as.
 var runAsRE = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
-func (a *Application) validate(errs *ValidationError, seenSupervisors map[string]string) {
+func (a *Application) validate(errs *ValidationError, seenSupervisors, seenUnits map[string]string) {
 	label := fmt.Sprintf("applications[%s]", a.ID)
 
 	if !slugRE.MatchString(a.ID) {
@@ -234,6 +238,28 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			seenSupervisors[sup.ID] = label
 		}
 
+		if sup.SystemdUnit != "" {
+			switch {
+			case !systemdUnitRE.MatchString(sup.SystemdUnit):
+				errs.add("%s.systemd_unit: %q must be a plain service name such as worker.service", supLabel, sup.SystemdUnit)
+			case sup.SystemdUnit == "gohorizon.service":
+				errs.add("%s.systemd_unit: GoHorizon cannot adopt its own service unit", supLabel)
+			default:
+				if owner, dup := seenUnits[sup.SystemdUnit]; dup {
+					errs.add("%s.systemd_unit: %q is already watched by %s; one unit has one supervisor", supLabel, sup.SystemdUnit, owner)
+				} else {
+					seenUnits[sup.SystemdUnit] = supLabel
+				}
+			}
+			if sup.RunAs != "" {
+				errs.add("%s.run_as: cannot be combined with systemd_unit; the unit runs as the account its own file names", supLabel)
+			}
+			if len(sup.WorkerEnv) > 0 {
+				errs.add("%s.worker_env: cannot be combined with systemd_unit; set the environment in the unit file", supLabel)
+			}
+		} else if sup.SystemdStopOnExit {
+			errs.add("%s.systemd_stop_on_exit: needs systemd_unit", supLabel)
+		}
 		for _, name := range sup.WorkerEnv {
 			switch {
 			case !envNameRE.MatchString(name):

@@ -31,7 +31,13 @@ export default function Workers({
   return (
     <>
       <h1>Workers</h1>
-      {supervisors.length === 0 && <p className="muted">No supervisor has reported yet.</p>}
+      {supervisors.length === 0 && (
+        <p className="muted">
+          {report.units?.length
+            ? 'No queue supervisor has reported yet. Watched units are listed below.'
+            : 'No supervisor has reported yet.'}
+        </p>
+      )}
 
       {supervisors.map((supervisor) => (
         <section key={supervisor.id} className="panel workers__supervisor">
@@ -96,6 +102,43 @@ export default function Workers({
           )}
         </section>
       ))}
+
+      {report.units && report.units.length > 0 && (
+        <section className="panel workers__units">
+          <h2>Watched units</h2>
+          <p className="muted">
+            Systemd services this supervisor watches. A broken unit leaves its workers down; GoHorizon never
+            starts a failed unit itself.
+          </p>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Unit</th>
+                <th>State</th>
+                <th className="num">Restarts</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.units.map((unit) => (
+                <tr key={unit.name}>
+                  <td className="mono">{unit.name}</td>
+                  <td>
+                    {unit.active_state ?? 'unknown'}
+                    {unit.sub_state ? <span className="muted"> ({unit.sub_state})</span> : null}
+                    {unit.broken && <span className="badge badge--bad">broken</span>}
+                  </td>
+                  <td className="num">{unit.restarts}</td>
+                  <td>
+                    {unit.broken ? unit.broken_reason : unit.note}
+                    {unit.last_error && !unit.broken && <span className="muted"> {unit.last_error}</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
 
       {/* What the descriptor says about its own answer — a configuration the launch would have
           refused, a document the loop stopped refreshing — drawn whether or not a control is

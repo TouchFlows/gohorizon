@@ -188,8 +188,10 @@ func NewRouter(provider Provider, log *slog.Logger, opts ...Option) http.Handler
 			}
 			r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 				report := provider.Report()
+				// Only a lost ownership lock answers 503. A degraded status from a broken unit is
+				// reported in the body, so a probe that reads the code alone keeps the instance in service.
 				status := http.StatusOK
-				if report.Status != "ok" {
+				if report.Status != "ok" && !report.Lock.Held {
 					status = http.StatusServiceUnavailable
 				}
 				writeJSON(w, status, report)

@@ -279,6 +279,15 @@ type Supervisor struct {
 	ShutdownGrace int `yaml:"shutdown_grace"`
 	// RestartBackoff is the base number of seconds before restarting a crashed worker.
 	RestartBackoff int `yaml:"restart_backoff"`
+	// SystemdUnit names an existing systemd service that carries this supervisor's worker. GoHorizon
+	// watches it, starts it once at its own startup if it is inactive, and reports its state in health.
+	// It never restarts a unit an operator stopped, and never starts a failed unit: systemd's restart
+	// policy owns failures. Use it on one host only: on a multi-host install each host watches the same
+	// unit and may start it. Plain service names only; templates and instances are refused.
+	SystemdUnit string `yaml:"systemd_unit"`
+	// SystemdStopOnExit stops the unit when GoHorizon shuts down. Off by default, so restarting
+	// GoHorizon never stops a unit that was already running. Needs systemd_unit.
+	SystemdStopOnExit bool `yaml:"systemd_stop_on_exit"`
 	// RunAs names a local, non-root account the supervisor's workers run as, so the workers can
 	// read and write files that account owns without GoHorizon's own user. Empty keeps the
 	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.

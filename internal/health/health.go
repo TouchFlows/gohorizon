@@ -46,11 +46,31 @@ type Report struct {
 	// start or stop. Each shows whether its heartbeat is fresh, so a worker that stopped is a state to act
 	// on, not a failed health check: body-only like routers.
 	ExternalWorkers []ExternalWorker `json:"external_workers,omitempty"`
+	// Units are the systemd services GoHorizon watches for a supervisor, as it last observed them.
+	Units []Unit `json:"units,omitempty"`
 }
 
 // HeartbeatStale is how old a worker's heartbeat may be before the worker is reported not alive. A
 // worker writes its heartbeat several times within this window.
 const HeartbeatStale = time.Minute
+
+// Unit is one watched systemd service. LoadState, ActiveState, SubState and Result are systemd's own
+// words; Note says what GoHorizon is doing about the unit; Starts counts the starts GoHorizon made.
+// ObservedAt is when the reading was taken, unix seconds.
+type Unit struct {
+	Name         string `json:"name"`
+	LoadState    string `json:"load_state,omitempty"`
+	ActiveState  string `json:"active_state,omitempty"`
+	SubState     string `json:"sub_state,omitempty"`
+	Result       string `json:"result,omitempty"`
+	Starts       int    `json:"starts"`
+	Restarts     int    `json:"restarts"`
+	Broken       bool   `json:"broken"`
+	BrokenReason string `json:"broken_reason,omitempty"`
+	Note         string `json:"note,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	ObservedAt   int64  `json:"observed_at,omitempty"`
+}
 
 // ExternalWorker is one external pipeline's worker as the report sees it. Alive is true when the last
 // heartbeat is within HeartbeatStale; LastHeartbeatAt is that instant in unix seconds, absent when no

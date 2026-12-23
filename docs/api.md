@@ -74,7 +74,11 @@ The read routes refuse with the descriptor's own reason when the operation is un
 
 `GET /api/v1/health` returns the service report as JSON: `status`, `version`, `application`, `environment`,
 `uptime_seconds`, `started_at`, `starts`, `lock`, `telemetry`, `queues`, `capabilities`, `supervisors` and `jobs`.
-It answers 200 when `status` is `ok` and 503 otherwise, so a probe can use the code alone.
+It answers 503 only when the supervisor has lost its ownership lock, so a probe can use the code alone.
+`status` is `degraded` for that loss and for a broken watched unit; a unit that is broken keeps the code at 200.
+Each watched systemd unit (`systemd_unit`) is a row under `units`: `name`, `load_state`, `active_state`,
+`sub_state`, `result`, `starts` (made by GoHorizon), `restarts` (systemd's counter), `broken`, `broken_reason`,
+`note`, `last_error` and `observed_at`.
 
 `GET /api/v1/metrics?queue=default[&resolution=minute|hourly|daily][&from=…&to=…]`
 returns one queue's persisted buckets as `{queue, resolution, from, to, buckets: [{start,
