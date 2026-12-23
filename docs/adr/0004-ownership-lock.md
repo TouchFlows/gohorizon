@@ -44,9 +44,12 @@ the ownership lock needs Redis, and worker execution does not.
    them in v1 (a knob invites two instances with mismatched TTLs). The silence allowance
    is derived from the TTL rather than configured separately, so changing the TTL moves
    the fence deadline with it.
-7. **The health status follows the lock and nothing else.** `/api/v1/health` answers
-   `ok`/200 while the lock is held and `degraded`/503 once it is lost; no other
-   condition participates. Telemetry ingestion failures never change `status` or the
+7. **The HTTP code follows the lock and nothing else; the status also follows watched units.**
+   `/api/v1/health` answers `ok`/200 while the lock is held, and `degraded`/503 once it is lost.
+   A broken systemd unit that the supervisor watches (`systemd_unit`) sets `status` to `degraded`
+   but keeps the code at 200: the unit's row under `units` and the `gohorizon_unit_broken` metric
+   say what is wrong, and the code alone must not take the instance out of service for a worker
+   GoHorizon does not run. No other condition participates. Telemetry ingestion failures never change `status` or the
    HTTP code: they are body-only, as the `telemetry.events`, `telemetry.duplicates`,
    `telemetry.invalid` and `telemetry.errors` counters plus `telemetry.failing` and
    `telemetry.last_error`. A 503 from a transient stream-read failure would make an

@@ -388,11 +388,9 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		warnIfShortPool(log, sup)
 		if sup.SystemdUnit != "" {
 			unit, err := process.NewUnit(process.UnitSpec{
-				Name:         sup.SystemdUnit,
-				RestartDelay: sup.RestartBackoffDuration(),
-				StopTimeout:  sup.ShutdownGraceDuration() + 3*time.Minute,
-				StopOnExit:   sup.SystemdStopOnExit,
-				Logger:       log,
+				Name:       sup.SystemdUnit,
+				StopOnExit: sup.SystemdStopOnExit,
+				Logger:     log,
 			})
 			if err != nil {
 				client.Close()
@@ -1709,6 +1707,13 @@ func (s *Service) Report() health.Report {
 	report.Routers = routerHealth(s.routers)
 	report.ExternalWorkers = s.externalWorkerHealth(app)
 	report.Units = s.unitHealth()
+	// A broken unit degrades the status but does not change the HTTP answer: only lost ownership does
+	// (see the router and docs/adr/0004). The unit's own row says what is wrong.
+	for _, unit := range report.Units {
+		if unit.Broken && report.Status == "ok" {
+			report.Status = "degraded"
+		}
+	}
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1820,15 +1825,18 @@ func (s *Service) unitHealth() []health.Unit {
 	for _, unit := range s.units {
 		st := unit.Status()
 		rows = append(rows, health.Unit{
-			Name:        st.Name,
-			LoadState:   st.LoadState,
-			ActiveState: st.ActiveState,
-			SubState:    st.SubState,
-			Result:      st.Result,
-			Starts:      st.Starts,
-			Note:        st.Note,
-			LastError:   st.LastError,
-			ObservedAt:  st.ObservedAt,
+			Name:         st.Name,
+			LoadState:    st.LoadState,
+			ActiveState:  st.ActiveState,
+			SubState:     st.SubState,
+			Result:       st.Result,
+			Starts:       st.Starts,
+			Restarts:     st.Restarts,
+			Broken:       st.Broken,
+			BrokenReason: st.BrokenReason,
+			Note:         st.Note,
+			LastError:    st.LastError,
+			ObservedAt:   st.ObservedAt,
 		})
 	}
 	return rows

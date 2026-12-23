@@ -181,6 +181,17 @@ groups:
       # The process manager only calls a worker crash looping after three consecutive premature
       # exits, so this gauge is already a confirmation rather than a single bad start; the hold is
       # what separates a loop that persists from a worker that recovers on its fourth attempt.
+      # A watched systemd unit that is broken is a worker that is not running, whatever the process
+      # reports about itself. The unit's own row says which kind of break it is.
+      - alert: GoHorizonUnitBroken
+        expr: gohorizon_unit_broken == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A systemd unit this supervisor watches is broken, so its workers are not running: it failed, is not installed, is masked, refused a start, cannot be read, or is in a crash loop."
+          runbook: "docs/runbook.md#gohorizonunitbroken"
+
       - alert: GoHorizonWorkersCrashLooping
         expr: gohorizon_crash_looping_workers > 0
         for: 10m

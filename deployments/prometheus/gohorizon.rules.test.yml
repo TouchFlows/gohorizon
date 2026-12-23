@@ -645,3 +645,32 @@ tests:
       - eval_time: 40m
         alertname: GoHorizonJobsDeadLetterBacklogUnreadable
         exp_alerts: []
+
+  # A watched systemd unit that is broken fires once it has stayed broken for the two-minute hold.
+  # A unit that is healthy never fires. The labels carry the unit name, as the exposition does.
+  - interval: 1m
+    input_series:
+      - series: gohorizon_unit_broken{unit="worker.service"}
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GoHorizonUnitBroken
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: GoHorizonUnitBroken
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              unit: worker.service
+            exp_annotations:
+              summary: "A systemd unit this supervisor watches is broken, so its workers are not running: it failed, is not installed, is masked, refused a start, cannot be read, or is in a crash loop."
+              runbook: "docs/runbook.md#gohorizonunitbroken"
+
+  - interval: 1m
+    input_series:
+      - series: gohorizon_unit_broken{unit="worker.service"}
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: GoHorizonUnitBroken
+        exp_alerts: []

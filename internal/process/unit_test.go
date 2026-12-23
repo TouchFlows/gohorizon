@@ -9,43 +9,94 @@ import (
 	"time"
 )
 
-// fakeSystemctl stands in for systemctl. The state file holds one word: active, inactive, failed or
-// missing. show reports it, start records a start and makes the unit active, stop records a stop and
-// makes it inactive. Every start and stop is appended to the log.
-func fakeSystemctl(t *testing.T, initial string) (bin, state, log string) {
+// fakeUnit is a stand-in for systemctl whose unit state is files in a directory:
+//
+//	state       one word: active, activating, deactivating, inactive, failed, missing, masked,
+//	            badsetting, err (show exits 1), slowerr (show takes a second, then exits 1)
+//	nrestarts   systemd's automatic-restart counter (optional, default 0)
+//	startfail   when present, start exits 1 with a refusal and leaves the state alone
+//
+// Every start and stop is appended to log.
+type fakeUnit struct {
+	dir   string
+	state string
+	log   string
+}
+
+func newFakeUnit(t *testing.T, initial string) (*fakeUnit, string) {
 	t.Helper()
 	dir := t.TempDir()
-	state = filepath.Join(dir, "state")
-	log = filepath.Join(dir, "log")
-	bin = filepath.Join(dir, "systemctl")
-	if err := os.WriteFile(state, []byte(initial+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	f := &fakeUnit{dir: dir, state: filepath.Join(dir, "state"), log: filepath.Join(dir, "log")}
+	f.set(t, initial)
+	bin := filepath.Join(dir, "systemctl")
 	script := `#!/bin/sh
-s=$(cat "` + state + `")
+d="` + dir + `"
+s=$(cat "$d/state")
 case "$1" in
   show)
+    if [ "$s" = err ]; then echo "fake show failed" >&2; exit 1; fi
+    if [ "$s" = slowerr ]; then sleep 1; echo "fake show failed late" >&2; exit 1; fi
+    if [ "$s" = slow ]; then sleep 1; s=inactive; fi
+    n=$(cat "$d/nrestarts" 2>/dev/null || echo 0)
+    L=loaded; A=$s; S=dead; R=success; LE=
     case "$s" in
-      active) printf 'LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n' ;;
-      failed) printf 'LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\n' ;;
-      missing) printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n' ;;
-      *) printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\n' ;;
-    esac ;;
-  start) echo start >> "` + log + `"; echo active > "` + state + `" ;;
-  stop) echo stop >> "` + log + `"; echo inactive > "` + state + `" ;;
+      active) S=running ;;
+      activating) S=start ;;
+      deactivating) S=stop-sigterm ;;
+      failed) S=failed; R=exit-code ;;
+      missing) L=not-found; A=inactive ;;
+      masked) L=masked; A=inactive ;;
+      badsetting) L=bad-setting; A=inactive; LE="Unit has a bad setting" ;;
+    esac
+    printf 'LoadState=%s\nLoadError=%s\nActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=%s\n' "$L" "$LE" "$A" "$S" "$R" "$n"
+    ;;
+  start)
+    echo start >> "$d/log"
+    if [ -f "$d/startfail" ]; then echo "Interactive authentication required." >&2; exit 1; fi
+    echo active > "$d/state"
+    ;;
+  stop)
+    echo stop >> "$d/log"
+    echo inactive > "$d/state"
+    ;;
   *) exit 2 ;;
 esac
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return bin, state, log
+	return f, bin
 }
 
-// watch runs a unit for d, calling between at its midpoint, and returns its final status.
-func watch(t *testing.T, spec UnitSpec, d time.Duration, between func()) UnitStatus {
+func (f *fakeUnit) set(t *testing.T, state string) {
 	t.Helper()
-	unit, err := NewUnit(spec)
+	if err := os.WriteFile(f.state, []byte(state+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fakeUnit) starts(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(f.log)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "start")
+}
+
+func (f *fakeUnit) stops(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(f.log)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "stop")
+}
+
+// run watches the unit for d, running between at the midpoint, and returns the final status.
+func run(t *testing.T, bin string, d time.Duration, stopOnExit bool, between func()) UnitStatus {
+	t.Helper()
+	unit, err := NewUnit(UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond, StopOnExit: stopOnExit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,22 +112,6 @@ func watch(t *testing.T, spec UnitSpec, d time.Duration, between func()) UnitSta
 	return unit.Status()
 }
 
-func logOf(t *testing.T, path string) string {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	return string(data)
-}
-
-func setState(t *testing.T, path, value string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestNewUnitRefusesWhatIsNotOnePlainService(t *testing.T) {
 	for _, name := range []string{"", "worker", "worker.timer", "worker@.service", "worker@1.service", "../x.service", "a b.service"} {
 		if _, err := NewUnit(UnitSpec{Name: name}); err == nil {
@@ -88,74 +123,182 @@ func TestNewUnitRefusesWhatIsNotOnePlainService(t *testing.T) {
 	}
 }
 
-func TestUnitAdoptsRunningUnitWithoutRestart(t *testing.T) {
-	bin, _, log := fakeSystemctl(t, "active")
-	st := watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond}, 150*time.Millisecond, nil)
-
-	if got := logOf(t, log); got != "" {
-		t.Fatalf("adopted unit was started or stopped:\n%s", got)
+func TestAdoptingARunningUnitNeverRestartsIt(t *testing.T) {
+	f, bin := newFakeUnit(t, "active")
+	st := run(t, bin, 150*time.Millisecond, false, nil)
+	if f.starts(t) != 0 || f.stops(t) != 0 {
+		t.Fatalf("adopted unit was started or stopped: starts=%d stops=%d", f.starts(t), f.stops(t))
 	}
-	if st.ActiveState != "active" || st.Starts != 0 {
-		t.Fatalf("status = %+v, want active with no GoHorizon starts", st)
-	}
-}
-
-func TestUnitStartsOnceWhenInactiveAndLeavesItRunning(t *testing.T) {
-	bin, _, log := fakeSystemctl(t, "inactive")
-	st := watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond}, 150*time.Millisecond, nil)
-
-	if got := strings.Count(logOf(t, log), "start"); got != 1 {
-		t.Fatalf("starts = %d, want exactly 1", got)
-	}
-	if st.Starts != 1 || st.ActiveState != "active" {
+	if st.Broken || st.Starts != 0 {
 		t.Fatalf("status = %+v", st)
 	}
-	if strings.Contains(logOf(t, log), "stop") {
-		t.Fatal("unit stopped at exit without systemd_stop_on_exit")
+}
+
+func TestInactiveAtStartupIsStartedOnceAndStaysUpAcrossAnOperatorStop(t *testing.T) {
+	f, bin := newFakeUnit(t, "inactive")
+	st := run(t, bin, 300*time.Millisecond, false, func() { f.set(t, "inactive") })
+	if f.starts(t) != 1 {
+		t.Fatalf("starts = %d, want exactly 1", f.starts(t))
+	}
+	if st.Starts != 1 || st.ActiveState != "inactive" {
+		t.Fatalf("status = %+v", st)
 	}
 }
 
-func TestUnitRespectsAnOperatorStop(t *testing.T) {
-	bin, state, log := fakeSystemctl(t, "inactive")
-	st := watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond}, 300*time.Millisecond,
-		func() { setState(t, state, "inactive") })
-
-	if got := strings.Count(logOf(t, log), "start"); got != 1 {
-		t.Fatalf("GoHorizon started the unit again after an operator stop: %d starts", got)
+func TestOperatorStopOfAUnitRunningAtStartupIsRespected(t *testing.T) {
+	// The second review's HIGH case: the unit was already running when GoHorizon started. Stopping it
+	// must not be undone by a start.
+	f, bin := newFakeUnit(t, "active")
+	st := run(t, bin, 400*time.Millisecond, false, func() { f.set(t, "inactive") })
+	if f.starts(t) != 0 {
+		t.Fatalf("operator stop undone: %d starts", f.starts(t))
 	}
-	if st.ActiveState != "inactive" || !strings.Contains(st.Note, "stopped outside GoHorizon") {
-		t.Fatalf("operator stop not reported: %+v", st)
+	if st.Broken || !strings.Contains(st.Note, "stopped outside GoHorizon") {
+		t.Fatalf("stop not reported as an outside stop: %+v", st)
 	}
 }
 
-func TestUnitNeverStartsAFailedUnit(t *testing.T) {
-	bin, _, log := fakeSystemctl(t, "failed")
-	st := watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond}, 150*time.Millisecond, nil)
-
-	if logOf(t, log) != "" {
-		t.Fatalf("failed unit was started by GoHorizon:\n%s", logOf(t, log))
+func TestFailedAtStartupIsNeverStartedEvenAfterAReset(t *testing.T) {
+	f, bin := newFakeUnit(t, "failed")
+	st := run(t, bin, 300*time.Millisecond, false, func() { f.set(t, "inactive") }) // systemctl reset-failed
+	if f.starts(t) != 0 {
+		t.Fatalf("failed unit started after a reset: %d starts", f.starts(t))
 	}
-	if st.ActiveState != "failed" || !strings.Contains(st.Note, "left to systemd") {
+	if !strings.Contains(st.Note, "will not start") {
+		t.Fatalf("note = %q", st.Note)
+	}
+}
+
+func TestDeactivatingAtStartupIsNotStarted(t *testing.T) {
+	f, bin := newFakeUnit(t, "deactivating")
+	run(t, bin, 150*time.Millisecond, false, nil)
+	if f.starts(t) != 0 {
+		t.Fatalf("deactivating unit started: %d starts", f.starts(t))
+	}
+}
+
+func TestNotInstalledAtStartupIsNotStartedWhenItAppears(t *testing.T) {
+	f, bin := newFakeUnit(t, "missing")
+	st := run(t, bin, 300*time.Millisecond, false, func() { f.set(t, "inactive") }) // installed later
+	if f.starts(t) != 0 {
+		t.Fatalf("unit started after it appeared: %d starts", f.starts(t))
+	}
+	if st.Broken {
+		t.Fatalf("installed unit still reported broken: %+v", st)
+	}
+}
+
+func TestRefusedStartIsKeptAndReportedAsBroken(t *testing.T) {
+	f, bin := newFakeUnit(t, "inactive")
+	if err := os.WriteFile(filepath.Join(f.dir, "startfail"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 300*time.Millisecond, false, nil)
+	if f.starts(t) != 1 {
+		t.Fatalf("refused start retried: %d starts, want 1", f.starts(t))
+	}
+	if !st.Broken || !strings.Contains(st.BrokenReason, "start refused") || !strings.Contains(st.LastError, "authentication") {
+		t.Fatalf("refusal not kept: %+v", st)
+	}
+	if strings.Contains(st.Note, "stopped outside") {
+		t.Fatalf("a refused start was reported as an outside stop: %q", st.Note)
+	}
+}
+
+func TestFailureAfterGoHorizonsStartIsNotRestarted(t *testing.T) {
+	f, bin := newFakeUnit(t, "inactive")
+	st := run(t, bin, 300*time.Millisecond, false, func() { f.set(t, "failed") })
+	if f.starts(t) != 1 {
+		t.Fatalf("starts = %d, want the one startup start only", f.starts(t))
+	}
+	if !st.Broken || !strings.Contains(st.BrokenReason, "failed") {
 		t.Fatalf("failure not reported: %+v", st)
 	}
 }
 
-func TestUnitReportsAMissingUnitAndDoesNotStartIt(t *testing.T) {
-	bin, _, log := fakeSystemctl(t, "missing")
-	st := watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond}, 150*time.Millisecond, nil)
-
-	if logOf(t, log) != "" {
-		t.Fatal("missing unit was started")
-	}
-	if !strings.Contains(st.Note, "not installed") {
-		t.Fatalf("missing unit not reported: %+v", st)
+func TestMaskedAndBadSettingUnitsAreBrokenAndNotStarted(t *testing.T) {
+	for _, state := range []string{"masked", "badsetting"} {
+		f, bin := newFakeUnit(t, state)
+		st := run(t, bin, 150*time.Millisecond, false, nil)
+		if f.starts(t) != 0 {
+			t.Errorf("%s unit started", state)
+		}
+		if !st.Broken {
+			t.Errorf("%s unit not reported broken: %+v", state, st)
+		}
 	}
 }
 
-func TestUnitStopsAtExitOnlyWhenConfigured(t *testing.T) {
-	bin, state, _ := fakeSystemctl(t, "active")
-	watch(t, UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond, StopOnExit: true}, 100*time.Millisecond, nil)
-	if data, _ := os.ReadFile(state); strings.TrimSpace(string(data)) != "inactive" {
-		t.Fatalf("unit still active after StopOnExit: %q", data)
+func TestUnreadableUnitIsBroken(t *testing.T) {
+	_, bin := newFakeUnit(t, "err")
+	st := run(t, bin, 150*time.Millisecond, false, nil)
+	if !st.Broken || st.BrokenReason == "" || st.LastError == "" {
+		t.Fatalf("unreadable unit not reported: %+v", st)
+	}
+}
+
+func TestShutdownDuringAReadRecordsNoError(t *testing.T) {
+	// The shutdown cancels the watch while a read is in flight and the read fails. That failure says
+	// nothing about the unit, so it must not be recorded.
+	_, bin := newFakeUnit(t, "slowerr")
+	unit, err := NewUnit(UnitSpec{Name: "worker.service", Systemctl: bin, Poll: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { unit.Run(ctx); close(done) }()
+	time.Sleep(100 * time.Millisecond) // the first read is in flight and will fail after a second
+	cancel()
+	cancel()
+	<-done
+	if st := unit.Status(); st.LastError != "" || st.Broken {
+		t.Fatalf("shutdown recorded a failure: %+v", st)
+	}
+}
+
+func TestCrashLoopIsBrokenWithinTheWindowOnly(t *testing.T) {
+	unit, err := NewUnit(UnitSpec{Name: "worker.service"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	unit.trackRestarts(1, start)
+	unit.trackRestarts(2, start.Add(time.Minute))
+	unit.trackRestarts(3, start.Add(2*time.Minute))
+	if !unit.crashLooping() {
+		t.Fatal("three restarts in the window not flagged")
+	}
+	// Eleven minutes later the earlier restarts have aged out of the window.
+	unit.trackRestarts(3, start.Add(11*time.Minute))
+	if unit.crashLooping() {
+		t.Fatal("old restarts still counted after the window")
+	}
+}
+
+func TestCounterResetStartsTheCrashWindowAgain(t *testing.T) {
+	unit, err := NewUnit(UnitSpec{Name: "worker.service"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	unit.trackRestarts(5, at)
+	unit.trackRestarts(0, at.Add(time.Second)) // systemd reset the counter
+	unit.trackRestarts(2, at.Add(2*time.Second))
+	if unit.crashLooping() {
+		t.Fatal("a reset counter was counted as restarts")
+	}
+}
+
+func TestStopOnExitStopsTheUnitOnlyWhenConfigured(t *testing.T) {
+	f, bin := newFakeUnit(t, "active")
+	run(t, bin, 100*time.Millisecond, true, nil)
+	if f.stops(t) != 1 {
+		t.Fatalf("stops = %d with StopOnExit", f.stops(t))
+	}
+	g, bin2 := newFakeUnit(t, "active")
+	run(t, bin2, 100*time.Millisecond, false, nil)
+	if g.stops(t) != 0 {
+		t.Fatalf("unit stopped at exit without StopOnExit")
 	}
 }

@@ -46,6 +46,7 @@ const (
 	// happens to land in the drain (docs/adr/0004). The count is a counter, and only survives as
 	// one because the restart does not reset it.
 	metricLockLosses      = "gohorizon_lock_losses_total"
+	metricUnitBroken      = "gohorizon_unit_broken"
 	metricLockLastLoss    = "gohorizon_lock_last_loss_timestamp_seconds"
 	metricCapsAvailable   = "gohorizon_capabilities_available"
 	metricCapsFailedReads = "gohorizon_capabilities_failed_reads"
@@ -169,6 +170,17 @@ func exposition(report health.Report, now time.Time) string {
 	// The recorded loss, not the gauge above: the last loss is a fact that survives the process,
 	// and the age of the instant is what a rule fires on. Zero means no loss has ever been
 	// recorded, which is the state of every deployment before its first one.
+	// One sample per watched systemd unit. Broken is the state an operator must act on: a failed, missing,
+	// masked or refused unit, or a crash loop. A unit stopped cleanly by an operator is not broken.
+	writeFamily(&b, metricUnitBroken, "gauge",
+		"1 when a systemd unit this supervisor watches is broken (failed, not installed, masked, refused a start, unreadable or in a crash loop), 0 when it is not.")
+	for _, unit := range report.Units {
+		broken := 0
+		if unit.Broken {
+			broken = 1
+		}
+		writeSample(&b, metricUnitBroken, broken, "unit", unit.Name)
+	}
 	writeFamily(&b, metricLockLosses, "counter",
 		"Ownership losses recorded for this application, kept across restarts.")
 	writeSample(&b, metricLockLosses, report.Lock.LossCount)
