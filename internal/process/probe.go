@@ -24,7 +24,9 @@ type ProcInfo struct {
 	PID        int
 	StartTicks uint64
 	State      byte
-	Cmdline    []string
+	// UID is the owner of the process, read from /proc. Adoption of run_as workers checks it.
+	UID     uint32
+	Cmdline []string
 }
 
 // HasFlag reports whether the command line contains the exact "flag=value" argument.

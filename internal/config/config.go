@@ -288,6 +288,16 @@ type Supervisor struct {
 	// SystemdStopOnExit stops the unit when GoHorizon shuts down. Off by default, so restarting
 	// GoHorizon never stops a unit that was already running. Needs systemd_unit.
 	SystemdStopOnExit bool `yaml:"systemd_stop_on_exit"`
+	// RunAs names a local, non-root account the supervisor's workers run as, so the workers can
+	// read and write files that account owns without GoHorizon's own user. Empty keeps the
+	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.
+	// The service needs CAP_SETUID, CAP_SETGID and CAP_KILL to use it.
+	RunAs string `yaml:"run_as"`
+	// WorkerEnv names the environment variables this supervisor's workers receive from GoHorizon's own
+	// environment, on top of the fixed set a run_as worker keeps. Values are read at startup and never
+	// logged; a name that is not set makes startup fail, naming the variable. Use it for settings such as
+	// APP_ENV that a worker needs and that the account's own files do not supply.
+	WorkerEnv []string `yaml:"worker_env"`
 }
 
 type Balance struct {

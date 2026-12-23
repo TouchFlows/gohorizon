@@ -422,6 +422,28 @@ func TestValidateRejectsBrokenPipelines(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsBadWorkerEnvNames(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].WorkerEnv = []string{"APP_ENV", "bad name", "9LIVES"}
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "worker_env") {
+		t.Fatalf("expected worker_env error, got %v", err)
+	}
+}
+
+func TestValidateRefusesWorkerEnvThatSetsTheAccountIdentity(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].WorkerEnv = []string{"HOME"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "set by run_as") {
+		t.Fatalf("HOME in worker_env accepted: %v", err)
+	}
+}
 func TestValidateRefusesBadSystemdUnitUse(t *testing.T) {
 	cases := map[string]func(*Supervisor){
 		"instance name":       func(s *Supervisor) { s.SystemdUnit = "worker@1.service" },
@@ -465,5 +487,23 @@ func TestValidateAcceptsSystemdUnitAlone(t *testing.T) {
 	cfg.Application().Supervisors[0].SystemdUnit = "worker.service"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("systemd_unit alone refused: %v", err)
+	}
+}
+
+func TestValidateRefusesRunAsAndWorkerEnvWithSystemdUnit(t *testing.T) {
+	for name, set := range map[string]func(*Supervisor){
+		"run_as":     func(s *Supervisor) { s.RunAs = "talkwalker" },
+		"worker_env": func(s *Supervisor) { s.WorkerEnv = []string{"APP_ENV"} },
+	} {
+		cfg, err := Parse([]byte(minimal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup := &cfg.Application().Supervisors[0]
+		sup.SystemdUnit = "worker.service"
+		set(sup)
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "cannot be combined with systemd_unit") {
+			t.Errorf("%s with systemd_unit: got %v", name, err)
+		}
 	}
 }

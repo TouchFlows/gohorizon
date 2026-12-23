@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gohorizon/gohorizon/internal/spawn"
 )
 
 // DefaultSystemctl is where a systemd host keeps the systemctl this package runs.
@@ -175,7 +177,7 @@ func (u *Unit) show(ctx context.Context) (reading, error) {
 		"--property=LoadState,LoadError,ActiveState,SubState,Result,NRestarts")
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		return reading{}, fmt.Errorf("systemctl show %s: %w: %s", u.name, err, strings.TrimSpace(errOut.String()))
 	}
 	var r reading
@@ -213,7 +215,7 @@ func (u *Unit) Start(ctx context.Context) error {
 	var errOut bytes.Buffer
 	cmd := u.command(ctx, "start", "--no-ask-password")
 	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		return fmt.Errorf("systemctl start %s: %w: %s", u.name, err, strings.TrimSpace(errOut.String()))
 	}
 	return nil
@@ -224,7 +226,7 @@ func (u *Unit) Stop(ctx context.Context) error {
 	var errOut bytes.Buffer
 	cmd := u.command(ctx, "stop", "--no-ask-password")
 	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		return fmt.Errorf("systemctl stop %s: %w: %s", u.name, err, strings.TrimSpace(errOut.String()))
 	}
 	return nil

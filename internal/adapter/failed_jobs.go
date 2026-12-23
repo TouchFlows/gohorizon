@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -89,7 +90,7 @@ func (p Probe) FailedJobs(ctx context.Context, query FailedJobQuery) (FailedJobs
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		// The command answers an unreadable cursor with its invalid-argument status. That is
 		// the caller's mistake, not the application's, so it keeps its own identity.
 		var exit *exec.ExitError

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -169,7 +170,7 @@ func (p Probe) Capabilities(ctx context.Context) (Capabilities, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		detail := summarise(stderr.String())
 		if detail == "" {
 			detail = summarise(stdout.String())

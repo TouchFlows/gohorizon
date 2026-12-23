@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"os/exec"
 	"strings"
 	"time"
@@ -66,7 +67,7 @@ func (p Probe) failedJobCommand(ctx context.Context, command string, missing []s
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	runErr := spawn.Run(cmd)
 	output := stdout.String() + "\n" + stderr.String()
 
 	if matchesAny(output, missing) {

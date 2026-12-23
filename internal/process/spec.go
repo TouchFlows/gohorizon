@@ -30,8 +30,13 @@ type LaunchSpec struct {
 	Rest    int
 	Backoff int
 
-	// Env is appended to the inherited environment.
+	// Env is appended to the inherited environment. A worker started with RunAs gets an
+	// allow-listed environment instead (see applyRunAs), with Env added on top.
 	Env []string
+
+	// RunAs, when set, starts the worker as that local account. Nil keeps today's behaviour:
+	// the worker runs as the supervisor's own user with its full environment.
+	RunAs *RunAs
 }
 
 var (
@@ -119,6 +124,11 @@ func (s LaunchSpec) Validate() error {
 	if s.MaxJobs < 0 || s.MaxTime < 0 || s.Rest < 0 || s.Backoff < 0 {
 		add("max_jobs, max_time, rest, backoff: must be zero or positive")
 	}
+	if s.RunAs != nil {
+		if err := CheckRunAsRights(); err != nil {
+			add("%s", err.Error())
+		}
+	}
 	// A queue name containing a comma would silently become a multi-queue worker,
 	// which is the anti-pattern fixed by ADR 0005.
 	if strings.Contains(s.Queue, ",") {
@@ -139,6 +149,9 @@ func (s LaunchSpec) Command() *exec.Cmd {
 	cmd.Dir = s.Dir
 	cmd.Env = append(os.Environ(), s.Env...)
 	setProcessGroup(cmd)
+	if s.RunAs != nil {
+		applyRunAs(cmd, s.RunAs, s.Env)
+	}
 	return cmd
 }
 
