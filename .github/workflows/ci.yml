@@ -45,11 +45,13 @@ jobs:
     # inside the job rather than as a service container with a published port: a published
     # 6379 fails to start on any machine whose own Redis holds it, which made `act push`
     # impossible on a developer's machine, while a job-local server answers at the same
-    # address in both places. Locally, run it as `act push --container-options "--init"`:
-    # the suite checks that an adopted worker's pid is gone, and a container whose pid 1
-    # never reaps leaves it a zombie that the check still sees, so append `--init`. A
-    # container that shares this machine's network also cannot bind 6379 next to the
-    # developer's own Redis, so append `--network bridge` too.
+    # address in both places. Locally, run it as `act push -P
+    # ubuntu-24.04=catthehacker/ubuntu:act-24.04 --pull=false --container-options "--init"`:
+    # the platform mapping names the local image, since act 0.2.98 has no default for
+    # ubuntu-24.04 and skips the job without it. The suite checks that an adopted worker's pid is
+    # gone, and a container whose pid 1 never reaps leaves it a zombie that the check still sees,
+    # so append `--init`. A container that shares this machine's network also cannot bind 6379
+    # next to the developer's own Redis, so append `--network bridge` too.
     steps:
       - uses: actions/checkout@v5
 
@@ -67,7 +69,7 @@ jobs:
             echo "::error::something already answers on 127.0.0.1:6379, so the pinned Redis cannot start"
             echo "This step has to run the Redis it starts itself; reusing another server would skip the pin."
             echo "Locally, that means giving the job its own network instead of this machine's:"
-            echo '  act push -W .github/workflows/ci.yml --container-options "--init --network bridge"'
+            echo '  act push -W .github/workflows/ci.yml -P ubuntu-24.04=catthehacker/ubuntu:act-24.04 --pull=false --container-options "--init --network bridge"'
             exit 1
           fi
           # The native jobs runtime refuses to start without AOF (docs/adr/0015), and the harness starts it.

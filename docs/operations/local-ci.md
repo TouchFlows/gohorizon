@@ -4,10 +4,17 @@
 minutes and no push.
 
 ```sh
-act push -W .github/workflows/ci.yml --container-options "--init --network bridge"
+act push -W .github/workflows/ci.yml \
+  -P ubuntu-24.04=catthehacker/ubuntu:act-24.04 --pull=false \
+  --container-options "--init --network bridge"
 ```
 
-Both flags are required, and each is here for a check the suite makes:
+Each flag is required:
+
+- `-P ubuntu-24.04=catthehacker/ubuntu:act-24.04 --pull=false` maps the job's `ubuntu-24.04` runner
+to the local `catthehacker/ubuntu:act-24.04` image. act 0.2.98 has no default image for that label;
+without the mapping it prints "Skipping unsupported platform" and exits 0 without running the job.
+`--pull=false` keeps act from pulling the image when the machine already has it.
 
 - `--init` puts Docker's init in as pid 1. The acceptance suite restarts the service and checks that
   the adopted worker's pid is gone once its supervisor stops. A container whose pid 1 does not reap
