@@ -16,10 +16,12 @@ supervisors:
 
 ## What GoHorizon checks
 
-- The account must exist and must not be root. An account in the root group or in a privileged
-  group (`adm`, `sudo`, `wheel`, `shadow`, `disk`, `kmem`, `docker`, `lxd`, `kvm`,
-  `systemd-journal`) is refused, and so is an account whose primary group is GoHorizon's own
-  primary group. A shared supplementary group is allowed, for example the web server's group.
+- The account must exist and must not be root. It is refused when it is GoHorizon's own user
+  (the same uid under another name), or when any of its groups, primary or supplementary, is
+  GoHorizon's primary group. It is also refused when any of its groups is the root group or a
+  privileged group by name (`adm`, `sudo`, `wheel`, `shadow`, `disk`, `kmem`, `docker`, `lxd`,
+  `incus`, `incus-admin`, `kvm`, `libvirt`, `systemd-journal`). A group GoHorizon holds only as a
+  supplementary group, such as the web server's group, is allowed.
 - The service must run as root or hold `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL` in its effective
   set. The error names any that are missing. The shipped unit has none of them; see
   `deployments/systemd/gohorizon.run-as.conf.example` for the drop-in.
@@ -30,8 +32,9 @@ supervisors:
 
 - Supplementary groups are the account's own; GoHorizon's groups are not passed on.
 - The environment is rebuilt from a short fixed list (`PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`),
-  plus `HOME`, `USER` and `LOGNAME` for the account, plus the names in `worker_env`. Other variables
-  of GoHorizon's environment, such as database and Redis secrets, are not passed on.
+  plus `HOME`, `USER` and `LOGNAME` for the account, plus the names in `worker_env`. `worker_env`
+  cannot set `HOME`, `USER` or `LOGNAME`: the account's own values are used. Other variables of
+  GoHorizon's environment, such as database and Redis secrets, are not passed on.
 - Capabilities: every child GoHorizon starts goes through one helper. For each start, on the thread
   that forks, it clears the ambient and inheritable capability sets. A child then holds no
   capabilities in its inheritable, permitted, effective or ambient sets after `exec`. The
@@ -49,6 +52,15 @@ setpriv --reuid=gohorizon --regid=gohorizon --init-groups \
 
 It fails if any of 60 concurrent children keeps a capability. As root the test is skipped, because
 root children always hold capabilities.
+
+## Before you turn it on
+
+- Stop the supervisor's existing workers first. Workers that GoHorizon started as its own user keep
+  running beside the new pool otherwise, and they do not share the account's file access.
+- GoHorizon still runs its own artisan probes (capabilities, queue inspection, failed jobs) as its own
+  user, so GoHorizon's user must be able to read the application path.
+- The drop-in keeps `NoNewPrivileges=true`. Without it, a setuid binary such as `sudo` still works for
+  a child process, so keep the flag.
 
 ## Limits
 

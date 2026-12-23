@@ -286,10 +286,18 @@ func (m *Manager) observeLocked(inst *instance) {
 	} else if inst.rec.PID > 0 {
 		// Adopted process: we are not its parent, so there is no wait status. Identity
 		// (pid + kernel start time) decides whether it is still the process we adopted.
-		if _, err := m.probe(inst.rec.PID); err != nil {
+		info, err := m.probe(inst.rec.PID)
+		switch {
+		case err != nil:
 			inst.exited = true
 			inst.rec.LastExitCode = -1
 			inst.rec.LastExitReason = "process disappeared (adopted worker, exit status unknown)"
+		case info.StartTicks != inst.rec.StartTicks:
+			// The pid is alive but belongs to another process now: the worker is gone, and this pid
+			// must never be signalled as if it were the worker.
+			inst.exited = true
+			inst.rec.LastExitCode = -1
+			inst.rec.LastExitReason = "pid reused by another process (adopted worker's start time changed)"
 		}
 	}
 
@@ -302,6 +310,10 @@ func (m *Manager) observeLocked(inst *instance) {
 		m.escalations++
 		m.log.Warn("worker did not stop within the shutdown grace, escalating to SIGKILL",
 			"pid", inst.rec.PID, "uuid", inst.rec.UUID, "grace", m.spec.ShutdownGrace.String())
+		if !m.ownsPID(inst.rec) {
+			m.log.Warn("not sending SIGKILL: the pid no longer belongs to this worker", "pid", inst.rec.PID, "uuid", inst.rec.UUID)
+			return
+		}
 		if err := signalKillGroup(inst.rec.PID); err != nil {
 			m.log.Error("SIGKILL escalation failed", "pid", inst.rec.PID, "error", err)
 		}
@@ -436,6 +448,14 @@ func (m *Manager) startLocked(slot int, now time.Time) {
 	m.log.Info("worker started", "uuid", inst.rec.UUID, "queue", inst.rec.Queue, "pid", inst.rec.PID)
 }
 
+// ownsPID reports whether the pid in rec is still the process rec describes: it is alive and its kernel
+// start time is the one recorded. A pid can be reused after its process exits, and with CAP_KILL a signal
+// to a reused pid would reach another user's process, so the check runs before every signal.
+func (m *Manager) ownsPID(rec Record) bool {
+	info, err := m.probe(rec.PID)
+	return err == nil && info.StartTicks == rec.StartTicks
+}
+
 func (m *Manager) stopLocked(inst *instance) {
 	now := m.now()
 	if err := inst.rec.Transition(StateStopping, "stop requested", now); err != nil {
@@ -443,6 +463,10 @@ func (m *Manager) stopLocked(inst *instance) {
 		return
 	}
 	inst.stoppingSince = now
+	if !m.ownsPID(inst.rec) {
+		m.log.Warn("not sending SIGTERM: the pid no longer belongs to this worker", "pid", inst.rec.PID, "uuid", inst.rec.UUID)
+		return
+	}
 	if err := signalTerminate(inst.rec.PID); err != nil {
 		m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
 	}
@@ -666,7 +690,9 @@ func (m *Manager) adopt() {
 			m.log.Warn("adopted worker exceeds the desired pool, stopping it", "pid", rec.PID)
 			inst.rec.Transition(StateStopping, "surplus adopted worker", now)
 			inst.stoppingSince = now
-			_ = signalTerminate(rec.PID)
+			if m.ownsPID(rec) {
+				_ = signalTerminate(rec.PID)
+			}
 			m.overflow = append(m.overflow, inst)
 			continue
 		}

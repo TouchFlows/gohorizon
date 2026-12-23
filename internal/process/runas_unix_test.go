@@ -134,19 +134,59 @@ func TestRefuseGroupRules(t *testing.T) {
 	cases := []struct {
 		name    string
 		gid     uint32
-		primary bool
 		wantErr bool
 	}{
-		{"root group", 0, false, true},
-		{"root group as primary", 0, true, true},
-		{"supervisor's primary group", supervisor, true, true},
-		{"shared supplementary group with the supervisor", supervisor, false, false},
-		{"unrelated group", 4242, true, false},
+		{"root group", 0, true},
+		{"GoHorizon's primary group", supervisor, true},
+		{"unrelated group", 4242, false},
 	}
 	for _, c := range cases {
-		err := refuseGroup("acct", c.gid, c.primary, supervisor)
+		err := refuseGroup("acct", c.gid, supervisor)
 		if (err != nil) != c.wantErr {
 			t.Errorf("%s: err = %v, want refusal %v", c.name, err, c.wantErr)
+		}
+	}
+}
+
+// TestRefuseAnyGroupThatIsGoHorizonsPrimary covers the rule for supplementary groups: the account's
+// group list is checked group by group, so GoHorizon's primary group is refused wherever it appears.
+func TestRefuseAnyGroupThatIsGoHorizonsPrimary(t *testing.T) {
+	const supervisor = 4343
+	accountGroups := []uint32{4242, supervisor} // the second is GoHorizon's primary, held as a supplementary
+	refused := false
+	for _, g := range accountGroups {
+		if refuseGroup("acct", g, supervisor) != nil {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatal("an account holding GoHorizon's primary group as a supplementary group was accepted")
+	}
+}
+
+func TestRefuseGoHorizonsOwnUID(t *testing.T) {
+	if err := refuseIdentity("twin", 1000, 1000); err == nil {
+		t.Fatal("an account with GoHorizon's uid was accepted")
+	}
+	if err := refuseIdentity("other", 1001, 1000); err != nil {
+		t.Fatalf("a different uid refused: %v", err)
+	}
+}
+
+// A worker_env name cannot replace the account's own identity variables.
+func TestApplyRunAsKeepsTheAccountsIdentityVariables(t *testing.T) {
+	r := &RunAs{Name: "app", UID: 1001, GID: 1001, Home: "/home/app"}
+	cmd := exec.Command("/bin/true")
+	applyRunAs(cmd, r, []string{"HOME=/srv/gohorizon", "USER=gohorizon", "APP_ENV=production"})
+	joined := strings.Join(cmd.Env, "\n")
+	for _, want := range []string{"HOME=/home/app", "USER=app", "LOGNAME=app", "APP_ENV=production"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("env lacks %q:\n%s", want, joined)
+		}
+	}
+	for _, refused := range []string{"HOME=/srv/gohorizon", "USER=gohorizon"} {
+		if strings.Contains(joined, refused) {
+			t.Errorf("env kept %q", refused)
 		}
 	}
 }

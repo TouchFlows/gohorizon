@@ -433,3 +433,14 @@ func TestValidateRejectsBadWorkerEnvNames(t *testing.T) {
 		t.Fatalf("expected worker_env error, got %v", err)
 	}
 }
+
+func TestValidateRefusesWorkerEnvThatSetsTheAccountIdentity(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application().Supervisors[0].WorkerEnv = []string{"HOME"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "set by run_as") {
+		t.Fatalf("HOME in worker_env accepted: %v", err)
+	}
+}

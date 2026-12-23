@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,8 +26,12 @@ func TestConcurrentChildrenHoldNoCapabilities(t *testing.T) {
 	if os.Getenv("GOHORIZON_SPAWN_CAPTEST") != "1" {
 		t.Skip("set GOHORIZON_SPAWN_CAPTEST=1 and run as a non-root user with ambient capabilities")
 	}
+	// Once the test is asked for, it must run, not skip: a skip here would hide a test that checks nothing.
 	if os.Geteuid() == 0 {
-		t.Skip("run as a non-root user; root children always hold capabilities")
+		t.Fatal("run as a non-root user: root children always hold capabilities, so the test would prove nothing")
+	}
+	if err := requireAmbientPrecondition(); err != nil {
+		t.Fatal(err)
 	}
 	const children = 60
 	// Four sets are asserted: inheritable, permitted, effective and ambient. The bounding set is the
@@ -57,4 +62,30 @@ func TestConcurrentChildrenHoldNoCapabilities(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
+}
+
+// requireAmbientPrecondition checks that this process really holds CAP_SETGID, CAP_SETUID and CAP_KILL as
+// ambient capabilities. Without them the children would hold nothing whether or not the clear works, and
+// the test would pass without testing anything.
+func requireAmbientPrecondition() error {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return fmt.Errorf("reading the process capabilities: %w", err)
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		hex, ok := strings.CutPrefix(line, "CapAmb:")
+		if !ok {
+			continue
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(hex), 16, 64)
+		if err != nil {
+			return fmt.Errorf("parsing CapAmb %q: %w", hex, err)
+		}
+		const need = uint64(1)<<5 | uint64(1)<<6 | uint64(1)<<7 // CAP_KILL, CAP_SETGID, CAP_SETUID
+		if value&need != need {
+			return fmt.Errorf("precondition: the test process holds ambient %#x, needs CAP_KILL, CAP_SETGID and CAP_SETUID (%#x)", value, need)
+		}
+		return nil
+	}
+	return fmt.Errorf("no CapAmb line in /proc/self/status")
 }

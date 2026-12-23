@@ -266,13 +266,16 @@ jobs:
         # The spawn test is skipped unless it runs as a non-root user with CAP_SETUID, CAP_SETGID and
         # CAP_KILL as ambient capabilities. This step runs it that way, so the test is not skipped in CI.
         run: |
+          set -o pipefail
           sudo useradd --system gohorizon-ci || true
           go test -c -o "$RUNNER_TEMP/spawn.test" ./internal/spawn
           # The runner's home is not readable by another account, so the binary is copied to /tmp.
           sudo install -m 0755 "$RUNNER_TEMP/spawn.test" /tmp/gohorizon-spawn.test
           sudo setpriv --reuid=gohorizon-ci --regid=gohorizon-ci --init-groups \
             --inh-caps=+setuid,+setgid,+kill --ambient-caps=+setuid,+setgid,+kill \
-            env GOHORIZON_SPAWN_CAPTEST=1 /tmp/gohorizon-spawn.test -test.run Concurrent -test.v
+            env GOHORIZON_SPAWN_CAPTEST=1 /tmp/gohorizon-spawn.test -test.run Concurrent -test.v | tee "$RUNNER_TEMP/captest.log"
+          # The step fails unless the test ran and passed: a SKIP or a missing line is not a pass.
+          grep -q -- "--- PASS: TestConcurrentChildrenHoldNoCapabilities" "$RUNNER_TEMP/captest.log"
 
       - name: Cross-build for Windows and macOS
         run: |

@@ -235,8 +235,11 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 		}
 
 		for _, name := range sup.WorkerEnv {
-			if !envNameRE.MatchString(name) {
+			switch {
+			case !envNameRE.MatchString(name):
 				errs.add("%s.worker_env: %q is not a valid environment variable name", supLabel, name)
+			case name == "HOME" || name == "USER" || name == "LOGNAME":
+				errs.add("%s.worker_env: %q is set by run_as from the account; remove it", supLabel, name)
 			}
 		}
 		if sup.RunAs != "" {

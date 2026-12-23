@@ -67,12 +67,15 @@ func ResolveRunAs(name string) (*RunAs, error) {
 		if err != nil {
 			return nil, fmt.Errorf("run_as: account %q has a non-numeric group %q", name, g)
 		}
-		if err := refuseGroup(name, uint32(n), false, uint32(os.Getegid())); err != nil {
+		if err := refuseGroup(name, uint32(n), uint32(os.Getegid())); err != nil {
 			return nil, err
 		}
 		groups = append(groups, uint32(n))
 	}
-	if err := refuseGroup(name, uint32(gid), true, uint32(os.Getegid())); err != nil {
+	if err := refuseGroup(name, uint32(gid), uint32(os.Getegid())); err != nil {
+		return nil, err
+	}
+	if err := refuseIdentity(name, uint32(uid), uint32(os.Geteuid())); err != nil {
 		return nil, err
 	}
 	if uid == 0 || gid == 0 {
@@ -91,22 +94,33 @@ func ResolveRunAs(name string) (*RunAs, error) {
 // that joined one would hold that reach. Membership is refused by name, whatever the gid is on this host.
 var privilegedGroupNames = map[string]bool{
 	"root": true, "adm": true, "sudo": true, "wheel": true, "shadow": true, "disk": true,
-	"kmem": true, "docker": true, "lxd": true, "kvm": true, "systemd-journal": true,
+	"kmem": true, "docker": true, "lxd": true, "incus": true, "incus-admin": true, "kvm": true,
+	"libvirt": true, "systemd-journal": true,
 }
 
-// refuseGroup refuses a group a run_as worker must not hold: root's gid, or a privileged group by
-// name. When primary is true (the account's own primary group) it also refuses GoHorizon's primary
-// group, which guards its secrets. A shared supplementary group is allowed: a common setup puts the
-// service account in the web server's group so it can read the application.
-func refuseGroup(account string, gid uint32, primary bool, supervisorGID uint32) error {
+// refuseGroup refuses a group a run_as worker must not hold. It refuses root's gid, a privileged group by
+// name, and GoHorizon's own primary group (supervisorGID). The last one is checked for every group of the
+// account, primary or supplementary, because a worker that holds GoHorizon's group can read the files
+// that group guards. Groups GoHorizon holds only as supplementary ones stay allowed: a common setup puts
+// the service account in the web server's group so it can read the application.
+func refuseGroup(account string, gid uint32, supervisorGID uint32) error {
 	if gid == 0 {
 		return fmt.Errorf("run_as: account %q is in the root group; choose another account", account)
 	}
 	if g, err := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10)); err == nil && privilegedGroupNames[g.Name] {
 		return fmt.Errorf("run_as: account %q is in the privileged group %q; choose another account", account, g.Name)
 	}
-	if primary && gid == supervisorGID {
-		return fmt.Errorf("run_as: account %q has GoHorizon's primary group %d; use a primary group of its own", account, gid)
+	if gid == supervisorGID {
+		return fmt.Errorf("run_as: account %q is in GoHorizon's primary group %d; choose an account without it", account, gid)
+	}
+	return nil
+}
+
+// refuseIdentity refuses an account that is GoHorizon's own user, whatever its name. Such a worker
+// would hold the supervisor's own files and processes.
+func refuseIdentity(account string, uid, supervisorUID uint32) error {
+	if uid == supervisorUID {
+		return fmt.Errorf("run_as: account %q is GoHorizon's own user (uid %d); choose another account", account, uid)
 	}
 	return nil
 }
@@ -191,5 +205,14 @@ func applyRunAs(cmd *exec.Cmd, r *RunAs, extra []string) {
 		}
 	}
 	env = append(env, "HOME="+r.Home, "USER="+r.Name, "LOGNAME="+r.Name)
-	cmd.Env = append(env, extra...)
+	// The account's own identity variables win over anything named in worker_env.
+	for _, kv := range extra {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "HOME", "USER", "LOGNAME":
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
 }
