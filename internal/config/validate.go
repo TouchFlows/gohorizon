@@ -183,6 +183,12 @@ func (a *Auth) validate(errs *ValidationError) {
 	}
 }
 
+// envNameRE is the shape of an environment variable name accepted by worker_env.
+var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// runAsRE is the shape of a Unix account name accepted by run_as.
+var runAsRE = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
 func (a *Application) validate(errs *ValidationError, seenSupervisors map[string]string) {
 	label := fmt.Sprintf("applications[%s]", a.ID)
 
@@ -226,6 +232,22 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors map[string
 			errs.add("%s.id: duplicate supervisor id (also used by %s); ids are globally unique because the API addresses /supervisors/{id}", supLabel, owner)
 		} else if slugRE.MatchString(sup.ID) {
 			seenSupervisors[sup.ID] = label
+		}
+
+		for _, name := range sup.WorkerEnv {
+			switch {
+			case !envNameRE.MatchString(name):
+				errs.add("%s.worker_env: %q is not a valid environment variable name", supLabel, name)
+			case name == "HOME" || name == "USER" || name == "LOGNAME":
+				errs.add("%s.worker_env: %q is set by run_as from the account; remove it", supLabel, name)
+			}
+		}
+		if sup.RunAs != "" {
+			if !runAsRE.MatchString(sup.RunAs) {
+				errs.add("%s.run_as: %q is not a valid account name", supLabel, sup.RunAs)
+			} else if sup.RunAs == "root" {
+				errs.add("%s.run_as: root is not allowed; workers must run as a non-root account", supLabel)
+			}
 		}
 
 		if len(sup.Queues) == 0 {

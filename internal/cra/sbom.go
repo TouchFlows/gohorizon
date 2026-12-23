@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,7 +116,7 @@ func goComponents(root string) ([]Component, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		return nil, fmt.Errorf("go list -deps: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	seen := map[string]bool{}

@@ -385,6 +385,17 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
 		warnIfShortPool(log, sup)
+		runAs, err := process.ResolveRunAs(sup.RunAs)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
+		}
+		workerEnv, missing := process.ResolveEnv(sup.WorkerEnv, os.LookupEnv)
+		if len(missing) > 0 {
+			client.Close()
+			return nil, fmt.Errorf("supervisor %q: worker_env names variables this service does not have: %s",
+				sup.ID, strings.Join(missing, ", "))
+		}
 		manager, err := process.New(process.Spec{
 			ApplicationID: app.ID,
 			Environment:   app.Environment,
@@ -402,6 +413,8 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 				MaxTime:    sup.Worker.MaxTime,
 				Rest:       sup.Worker.Rest,
 				Backoff:    sup.Worker.Backoff,
+				RunAs:      runAs,
+				Env:        workerEnv,
 			},
 			Queues:         sup.Queues,
 			Desired:        sup.Workers.Min,
