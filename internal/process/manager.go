@@ -66,6 +66,9 @@ type instance struct {
 	nextStart     time.Time
 	stoppingSince time.Time
 	escalated     bool
+	// termPending is set when a SIGTERM could not be sent to an adopted worker because its pid could
+	// not be read at that moment; the next observation sends it once the pid can be confirmed.
+	termPending bool
 	// stopReason is the WorkerStopping reason Laravel reported for this worker, if it
 	// arrived before the exit was classified (docs/adr/0002 item 5).
 	stopReason string
@@ -285,13 +288,17 @@ func (m *Manager) observeLocked(inst *instance) {
 		}
 	} else if inst.rec.PID > 0 {
 		// Adopted process: we are not its parent, so there is no wait status. Identity
-		// (pid + kernel start time) decides whether it is still the process we adopted.
+		// (pid + kernel start time) decides whether it is still the process we adopted. A read that
+		// fails for another reason than the process being gone is retried on the next tick: it does not
+		// end the worker, because a transient read error must not start a duplicate.
 		info, err := m.probe(inst.rec.PID)
 		switch {
-		case err != nil:
+		case errors.Is(err, ErrProcessGone):
 			inst.exited = true
 			inst.rec.LastExitCode = -1
 			inst.rec.LastExitReason = "process disappeared (adopted worker, exit status unknown)"
+		case err != nil:
+			// transient: keep the worker as it is and read again next tick
 		case info.StartTicks != inst.rec.StartTicks:
 			// The pid is alive but belongs to another process now: the worker is gone, and this pid
 			// must never be signalled as if it were the worker.
@@ -301,19 +308,32 @@ func (m *Manager) observeLocked(inst *instance) {
 		}
 	}
 
+	if inst.cmd != nil && inst.rec.StartTicks == 0 && !inst.exited {
+		// The start-time read at spawn failed. The pid is ours until Wait reaps it, so the read can be
+		// repeated; without a start time, adoption after a restart could not match the worker.
+		if info, err := m.probe(inst.rec.PID); err == nil {
+			inst.rec.StartTicks = info.StartTicks
+		}
+	}
+
+	if inst.termPending && !inst.exited {
+		m.signalTerm(inst)
+	}
+
 	if inst.exited || inst.rec.State != StateStopping {
 		return
 	}
 
 	if now.Sub(inst.stoppingSince) >= m.spec.ShutdownGrace && !inst.escalated {
+		if !m.mayKill(inst) {
+			// The pid is not confirmed yet (a transient read error) or it is not ours any more: try again
+			// on the next tick; a gone or reused worker is marked exited by the checks above.
+			return
+		}
 		inst.escalated = true
 		m.escalations++
 		m.log.Warn("worker did not stop within the shutdown grace, escalating to SIGKILL",
 			"pid", inst.rec.PID, "uuid", inst.rec.UUID, "grace", m.spec.ShutdownGrace.String())
-		if !m.ownsPID(inst.rec) {
-			m.log.Warn("not sending SIGKILL: the pid no longer belongs to this worker", "pid", inst.rec.PID, "uuid", inst.rec.UUID)
-			return
-		}
 		if err := signalKillGroup(inst.rec.PID); err != nil {
 			m.log.Error("SIGKILL escalation failed", "pid", inst.rec.PID, "error", err)
 		}
@@ -448,12 +468,74 @@ func (m *Manager) startLocked(slot int, now time.Time) {
 	m.log.Info("worker started", "uuid", inst.rec.UUID, "queue", inst.rec.Queue, "pid", inst.rec.PID)
 }
 
-// ownsPID reports whether the pid in rec is still the process rec describes: it is alive and its kernel
-// start time is the one recorded. A pid can be reused after its process exits, and with CAP_KILL a signal
-// to a reused pid would reach another user's process, so the check runs before every signal.
-func (m *Manager) ownsPID(rec Record) bool {
+// signalTerm sends SIGTERM to the worker. A child GoHorizon started is signalled until Wait reaps it: its
+// pid cannot be reused before then, so no read is needed. An adopted worker is signalled only when its pid
+// is confirmed to be the recorded process; a read error that is not "gone" defers the signal to the next
+// observation (termPending), and a gone or reused pid is left for observation to mark exited.
+func (m *Manager) signalTerm(inst *instance) {
+	if inst.cmd != nil {
+		if !childAlive(inst) {
+			return
+		}
+		if err := signalTerminate(inst.rec.PID); err != nil {
+			m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
+		}
+		return
+	}
+	switch m.adoptedState(inst.rec) {
+	case adoptedOwned:
+		inst.termPending = false
+		if err := signalTerminate(inst.rec.PID); err != nil {
+			m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
+		}
+	case adoptedTransient:
+		inst.termPending = true
+	default:
+		inst.termPending = false
+	}
+}
+
+// mayKill reports whether SIGKILL may be sent now, under the same rules as signalTerm.
+func (m *Manager) mayKill(inst *instance) bool {
+	if inst.cmd != nil {
+		return childAlive(inst)
+	}
+	return m.adoptedState(inst.rec) == adoptedOwned
+}
+
+// childAlive is true while the child GoHorizon started has not been reaped.
+func childAlive(inst *instance) bool {
+	select {
+	case <-inst.done:
+		return false
+	default:
+		return true
+	}
+}
+
+type adoptedStateKind int
+
+const (
+	adoptedOwned     adoptedStateKind = iota // alive and the recorded process
+	adoptedGone                              // the pid is gone, or it belongs to another process now
+	adoptedTransient                         // the pid could not be read this time
+)
+
+// adoptedState classifies an adopted worker's pid. A pid can be reused after its process exits, and with
+// CAP_KILL a signal to a reused pid would reach another user's process, so an adopted pid is confirmed by
+// its kernel start time before any signal.
+func (m *Manager) adoptedState(rec Record) adoptedStateKind {
 	info, err := m.probe(rec.PID)
-	return err == nil && info.StartTicks == rec.StartTicks
+	switch {
+	case errors.Is(err, ErrProcessGone):
+		return adoptedGone
+	case err != nil:
+		return adoptedTransient
+	case info.StartTicks != rec.StartTicks:
+		return adoptedGone
+	default:
+		return adoptedOwned
+	}
 }
 
 func (m *Manager) stopLocked(inst *instance) {
@@ -463,13 +545,7 @@ func (m *Manager) stopLocked(inst *instance) {
 		return
 	}
 	inst.stoppingSince = now
-	if !m.ownsPID(inst.rec) {
-		m.log.Warn("not sending SIGTERM: the pid no longer belongs to this worker", "pid", inst.rec.PID, "uuid", inst.rec.UUID)
-		return
-	}
-	if err := signalTerminate(inst.rec.PID); err != nil {
-		m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
-	}
+	m.signalTerm(inst)
 }
 
 func (m *Manager) shutdown() {
@@ -690,9 +766,7 @@ func (m *Manager) adopt() {
 			m.log.Warn("adopted worker exceeds the desired pool, stopping it", "pid", rec.PID)
 			inst.rec.Transition(StateStopping, "surplus adopted worker", now)
 			inst.stoppingSince = now
-			if m.ownsPID(rec) {
-				_ = signalTerminate(rec.PID)
-			}
+			m.signalTerm(inst)
 			m.overflow = append(m.overflow, inst)
 			continue
 		}
