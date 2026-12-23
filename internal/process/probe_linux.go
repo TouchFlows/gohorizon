@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Probe reads /proc/<pid>/stat and /proc/<pid>/cmdline.
@@ -28,6 +29,11 @@ func Probe(pid int) (ProcInfo, error) {
 	// adopted as a running worker, and it counts as gone for supervision.
 	if info.State == 'Z' {
 		return ProcInfo{}, ErrProcessGone
+	}
+	if st, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err == nil {
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			info.UID = sys.Uid
+		}
 	}
 	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
 		for _, part := range strings.Split(string(raw), "\x00") {

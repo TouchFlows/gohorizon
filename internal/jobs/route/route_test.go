@@ -18,6 +18,12 @@ import (
 
 type enqueued struct{ pipeline, payload string }
 type requeuedDead struct{ pipeline, id, payload string }
+type deadResult struct {
+	result      redis.JobResult
+	maxAttempts int
+	reason      string
+	category    string
+}
 
 // fakeStreams records what the router did. enqueueErr makes every copy fail, so the entry must stay pending;
 // ackErr makes every acknowledgement fail, so a copied entry stays pending for redelivery.
@@ -27,10 +33,15 @@ type fakeStreams struct {
 	deadLetters []string
 	enqueueErr  error
 	ackErr      error
+	ackOutcome  string
+	ackResults  []redis.JobResult
+	deadResults []deadResult
 	pending     int
 	readErr     error
 	readBlockAt int
 	readCalls   int
+	messages    [][]redis.StreamMessage
+	enqueueHook func(ctx context.Context) error
 
 	deadEntries  []redis.DeadEntry
 	deadPayloads map[string]string
@@ -52,6 +63,11 @@ func (f *fakeStreams) ReadJobsGroup(ctx context.Context, _, _, _, _ string, _ in
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	if len(f.messages) > 0 {
+		batch := f.messages[0]
+		f.messages = f.messages[1:]
+		return batch, nil
+	}
 	return nil, nil
 }
 func (f *fakeStreams) ClaimJobsGroup(context.Context, string, string, string, time.Duration, int64) ([]redis.StreamMessage, error) {
@@ -60,21 +76,31 @@ func (f *fakeStreams) ClaimJobsGroup(context.Context, string, string, string, ti
 func (f *fakeStreams) PendingJobs(context.Context, string, string) (int, error) {
 	return f.pending, nil
 }
-func (f *fakeStreams) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
+func (f *fakeStreams) AckJobs(_ context.Context, _, _, outcome string, results ...redis.JobResult) (int, error) {
 	if f.ackErr != nil {
 		return 0, f.ackErr
 	}
-	f.acked = append(f.acked, ids...)
-	return len(ids), nil
+	f.ackOutcome = outcome
+	f.ackResults = append(f.ackResults, results...)
+	for _, result := range results {
+		f.acked = append(f.acked, result.EntryID)
+	}
+	return len(results), nil
 }
-func (f *fakeStreams) DeadLetterJob(_ context.Context, _, _, id string, maxAttempts int, reason, category, payload string) (bool, error) {
+func (f *fakeStreams) DeadLetterJob(_ context.Context, _, _ string, result redis.JobResult, maxAttempts int, reason, category, payload string) (bool, error) {
 	if maxAttempts != 1 || category != unroutableCategory {
 		return false, errors.New("router dead-lettered with the wrong attempt limit or category")
 	}
-	f.deadLetters = append(f.deadLetters, id)
+	f.deadLetters = append(f.deadLetters, result.EntryID)
+	f.deadResults = append(f.deadResults, deadResult{result: result, maxAttempts: maxAttempts, reason: reason, category: category})
 	return true, nil
 }
-func (f *fakeStreams) EnqueueJob(_ context.Context, pipeline, payload string) (string, error) {
+func (f *fakeStreams) EnqueueJob(ctx context.Context, pipeline, payload string) (string, error) {
+	if f.enqueueHook != nil {
+		if err := f.enqueueHook(ctx); err != nil {
+			return "", err
+		}
+	}
 	if f.enqueueErr != nil {
 		return "", f.enqueueErr
 	}
@@ -170,28 +196,41 @@ func TestRouteCopiesThenAcknowledges(t *testing.T) {
 	if len(streams.deadLetters) != 0 {
 		t.Fatalf("dead-lettered = %v, want none", streams.deadLetters)
 	}
+	if streams.ackOutcome != redis.ResultRouted {
+		t.Errorf("ack outcome = %q, want %q", streams.ackOutcome, redis.ResultRouted)
+	}
+	want := redis.JobResult{EntryID: "5-0", JobID: "job-1", IdempotencyKey: "key-1"}
+	if len(streams.ackResults) != 1 || streams.ackResults[0] != want {
+		t.Errorf("ack results = %+v, want %+v", streams.ackResults, want)
+	}
 }
 
 func TestRouteDeadLettersWhatItCannotRoute(t *testing.T) {
-	cases := map[string]redis.StreamMessage{
-		"no payload field":  {ID: "1-0", Fields: map[string]string{}},
-		"not json":          {ID: "2-0", Fields: map[string]string{"payload": `{"job_id":`}},
-		"unknown handler":   {ID: "3-0", Fields: map[string]string{"payload": envelopeJSON(t, "nobody.handles.this", "touchflows-connect")}},
-		"other application": {ID: "4-0", Fields: map[string]string{"payload": envelopeJSON(t, "talkwalker.messages", "someone-else")}},
+	cases := map[string]struct {
+		message redis.StreamMessage
+		want    redis.JobResult
+	}{
+		"no payload field":  {redis.StreamMessage{ID: "1-0", Fields: map[string]string{}}, redis.JobResult{EntryID: "1-0"}},
+		"not json":          {redis.StreamMessage{ID: "2-0", Fields: map[string]string{"payload": `{"job_id":`}}, redis.JobResult{EntryID: "2-0"}},
+		"unknown handler":   {redis.StreamMessage{ID: "3-0", Fields: map[string]string{"payload": envelopeJSON(t, "nobody.handles.this", "touchflows-connect")}}, redis.JobResult{EntryID: "3-0", JobID: "job-1", IdempotencyKey: "key-1"}},
+		"other application": {redis.StreamMessage{ID: "4-0", Fields: map[string]string{"payload": envelopeJSON(t, "talkwalker.messages", "someone-else")}}, redis.JobResult{EntryID: "4-0", JobID: "job-1", IdempotencyKey: "key-1"}},
 	}
-	for name, message := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			streams := &fakeStreams{}
 			router, err := New(streams, testSpec())
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			router.route(context.Background(), message)
+			router.route(context.Background(), tc.message)
 			if len(streams.enqueued) != 0 || len(streams.acked) != 0 {
 				t.Fatalf("enqueued %v and acked %v, want neither", streams.enqueued, streams.acked)
 			}
-			if len(streams.deadLetters) != 1 || streams.deadLetters[0] != message.ID {
-				t.Fatalf("dead-lettered = %v, want %s", streams.deadLetters, message.ID)
+			if len(streams.deadLetters) != 1 || streams.deadLetters[0] != tc.message.ID {
+				t.Fatalf("dead-lettered = %v, want %s", streams.deadLetters, tc.message.ID)
+			}
+			if len(streams.deadResults) != 1 || streams.deadResults[0].result != tc.want {
+				t.Errorf("dead-letter result = %+v, want %+v", streams.deadResults, tc.want)
 			}
 		})
 	}
@@ -395,6 +434,126 @@ func TestNewRefusesABadSpec(t *testing.T) {
 	}
 }
 
+// TestAnInFlightRouteFinishesAfterStop pins the stop's first guarantee: an entry whose copy has
+// started when the service stops gets the shutdown grace to finish its copy and acknowledgement,
+// instead of being abandoned halfway through and copied a second time on the next claim.
+func TestAnInFlightRouteFinishesAfterStop(t *testing.T) {
+	payload := envelopeJSON(t, "talkwalker.messages", "touchflows-connect")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	streams := &fakeStreams{
+		messages: [][]redis.StreamMessage{{{ID: "1-0", Fields: map[string]string{"payload": payload}}}},
+		enqueueHook: func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	spec := testSpec()
+	spec.ShutdownGrace = time.Second
+	router, err := New(streams, spec)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- router.Run(runCtx) }()
+	<-started
+	cancel()
+
+	select {
+	case <-done:
+		t.Fatal("Run returned before the in-flight route finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(streams.acked) != 1 || streams.acked[0] != "1-0" || streams.ackOutcome != redis.ResultRouted {
+		t.Errorf("acked = %v (outcome %q), want 1-0 acknowledged as routed", streams.acked, streams.ackOutcome)
+	}
+}
+
+// TestStopBoundsARouteThatDoesNotFinish pins the other half of the bound: an in-flight route whose
+// Redis call does not answer ends with the grace's deadline, so a stop cannot hang on it. The
+// entry stays pending for the next router to claim.
+func TestStopBoundsARouteThatDoesNotFinish(t *testing.T) {
+	payload := envelopeJSON(t, "talkwalker.messages", "touchflows-connect")
+	started := make(chan struct{})
+	hookErr := make(chan error, 1)
+	streams := &fakeStreams{
+		messages: [][]redis.StreamMessage{{{ID: "1-0", Fields: map[string]string{"payload": payload}}}},
+		enqueueHook: func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			hookErr <- ctx.Err()
+			return ctx.Err()
+		},
+	}
+	spec := testSpec()
+	spec.ShutdownGrace = 30 * time.Millisecond
+	router, err := New(streams, spec)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- router.Run(runCtx) }()
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after the shutdown grace")
+	}
+	if err := <-hookErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("in-flight copy context error = %v, want the shutdown grace deadline", err)
+	}
+	if len(streams.acked) != 0 {
+		t.Errorf("acked = %v, want none: the unfinished entry stays pending", streams.acked)
+	}
+}
+
+// TestStopLeavesTheRestOfABatchUnrouted checks that cancelling the loop between entries starts no
+// more of them: the remaining entries of a batch stay pending and are claimed on the next run.
+func TestStopLeavesTheRestOfABatchUnrouted(t *testing.T) {
+	payload := envelopeJSON(t, "talkwalker.messages", "touchflows-connect")
+	runCtx, cancel := context.WithCancel(context.Background())
+	streams := &fakeStreams{
+		messages: [][]redis.StreamMessage{{
+			{ID: "1-0", Fields: map[string]string{"payload": payload}},
+			{ID: "2-0", Fields: map[string]string{"payload": payload}},
+		}},
+	}
+	first := 0
+	streams.enqueueHook = func(context.Context) error {
+		first++
+		if first == 1 {
+			cancel()
+		}
+		return nil
+	}
+	router, err := New(streams, testSpec())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := router.Run(runCtx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(streams.enqueued) != 1 || len(streams.acked) != 1 || streams.acked[0] != "1-0" {
+		t.Errorf("enqueued %d, acked %v; want only the first entry of the batch routed", len(streams.enqueued), streams.acked)
+	}
+}
+
 // TestRouterAgainstRealRedis needs a Redis or Valkey without a password. It runs only when GOHORIZON_ROUTER_TEST_REDIS
 // names one. Each run uses its own environment name, so it never touches another run's streams.
 func TestRouterAgainstRealRedis(t *testing.T) {
@@ -417,6 +576,10 @@ func TestRouterAgainstRealRedis(t *testing.T) {
 	if _, err := client.EnqueueJob(ctx, "ingest", payload); err != nil {
 		t.Fatalf("enqueue source: %v", err)
 	}
+	unroutable := envelopeJSON(t, "talkwalker.unknown", "touchflows-connect")
+	if _, err := client.EnqueueJob(ctx, "ingest", unroutable); err != nil {
+		t.Fatalf("enqueue unroutable: %v", err)
+	}
 
 	router, err := New(client, testSpec())
 	if err != nil {
@@ -437,5 +600,19 @@ func TestRouterAgainstRealRedis(t *testing.T) {
 	}
 	if len(copied) != 1 || copied[0].Fields["payload"] != payload {
 		t.Fatalf("target holds %d entries, want one with the source bytes", len(copied))
+	}
+	pending, err := client.PendingJobs(ctx, "ingest", testSpec().Group)
+	if err != nil {
+		t.Fatalf("pending source: %v", err)
+	}
+	if pending != 0 {
+		t.Errorf("source pending = %d, want 0: both entries were handled or dead-lettered", pending)
+	}
+	dead, err := client.DeadJobs(ctx, "ingest", "", 10)
+	if err != nil {
+		t.Fatalf("dead jobs: %v", err)
+	}
+	if len(dead) != 1 || dead[0].Category != "unroutable" {
+		t.Fatalf("dead jobs = %+v, want the one unroutable entry on the source", dead)
 	}
 }

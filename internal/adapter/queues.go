@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"os/exec"
 	"strings"
 	"time"
@@ -65,7 +66,7 @@ func (p Probe) Queues(ctx context.Context, connection string, queues []string) (
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := spawn.Run(cmd); err != nil {
 		detail := summarise(stderr.String())
 		if detail == "" {
 			detail = summarise(stdout.String())

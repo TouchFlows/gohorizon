@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -145,6 +147,9 @@ type Service struct {
 	consumer   *telemetry.Consumer
 	store      *metrics.Store
 	managers   []*process.Manager
+	// externals are the external workers this service starts, watches and stops. They run beside the
+	// managers and stop with them, under the same ownership lock (docs/architecture/php-task-routing.md).
+	externals []*process.External
 	// pipelines are the configured job streams this process executes itself (docs/adr/0015).
 	// They are started and stopped with the managers and hold no lock of their own.
 	pipelines []*jobs.Runner
@@ -380,6 +385,17 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
 		warnIfShortPool(log, sup)
+		runAs, err := process.ResolveRunAs(sup.RunAs)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
+		}
+		workerEnv, missing := process.ResolveEnv(sup.WorkerEnv, os.LookupEnv)
+		if len(missing) > 0 {
+			client.Close()
+			return nil, fmt.Errorf("supervisor %q: worker_env names variables this service does not have: %s",
+				sup.ID, strings.Join(missing, ", "))
+		}
 		manager, err := process.New(process.Spec{
 			ApplicationID: app.ID,
 			Environment:   app.Environment,
@@ -397,6 +413,8 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 				MaxTime:    sup.Worker.MaxTime,
 				Rest:       sup.Worker.Rest,
 				Backoff:    sup.Worker.Backoff,
+				RunAs:      runAs,
+				Env:        workerEnv,
 			},
 			Queues:         sup.Queues,
 			Desired:        sup.Workers.Min,
@@ -426,6 +444,34 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	}
 	s.pipelines = append(s.pipelines, runners...)
 	s.routers = append(s.routers, routers...)
+
+	// An external worker's environment is an allow-list: a name the service does not hold is logged
+	// by name and left out, and its value is never written anywhere.
+	for i := range app.Processes {
+		proc := &app.Processes[i]
+		sig, _ := process.StopSignal(proc.StopSignal)
+		env, missing := process.ResolveEnv(proc.Env, os.LookupEnv)
+		for _, name := range missing {
+			log.Warn("external process environment variable is not set; the process will not receive it",
+				"process", proc.Name, "variable", name)
+		}
+		external, err := process.NewExternal(process.ExternalSpec{
+			Name:       proc.Name,
+			Command:    proc.Command,
+			Dir:        proc.WorkingDir,
+			Env:        env,
+			Restart:    proc.Restart == "always",
+			Backoff:    time.Duration(proc.Backoff) * time.Second,
+			StopSignal: sig,
+			StopGrace:  time.Duration(proc.StopGrace) * time.Second,
+			Logger:     log,
+		})
+		if err != nil {
+			client.Close()
+			return nil, err
+		}
+		s.externals = append(s.externals, external)
+	}
 
 	// Metrics history is durable but never a reason to refuse supervision: if the
 	// database cannot be opened, history is disabled with a warning and the workers
@@ -480,6 +526,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 type nativeStore interface {
 	jobs.Stream
 	PendingJobs(ctx context.Context, pipeline, group string) (int, error)
+	PipelineReaderCount(ctx context.Context, pipeline string) (int, error)
 	EnqueueJob(ctx context.Context, pipeline, payload string) (string, error)
 	JobPersistence(ctx context.Context) (redis.Persistence, error)
 	Close() error
@@ -527,6 +574,7 @@ func openNativeRuntimes(ctx context.Context, apps []*config.Application, primary
 		if err != nil {
 			return nil, nil, opened, err
 		}
+		warnUnreadRoutes(ctx, native, store, log)
 		routers = append(routers, routed...)
 	}
 	return runners, routers, opened, nil
@@ -542,12 +590,16 @@ func buildRouters(app *config.Application, keys redis.Keys, streams route.Stream
 			return nil, err
 		}
 		router, err := route.New(streams, route.Spec{
-			Application: app.ID,
-			Source:      source.From,
-			Group:       group,
-			Consumer:    consumer,
-			Routes:      source.Handlers,
-			Logger:      log,
+			Application:   app.ID,
+			Source:        source.From,
+			Group:         group,
+			Consumer:      consumer,
+			Routes:        source.Handlers,
+			Batch:         int64(source.Batch),
+			Block:         time.Duration(source.BlockSeconds) * time.Second,
+			ClaimIdle:     time.Duration(source.ClaimIdleSeconds) * time.Second,
+			ShutdownGrace: time.Duration(source.ShutdownGraceSeconds) * time.Second,
+			Logger:        log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("route from %q: %w", source.From, err)
@@ -555,6 +607,35 @@ func buildRouters(app *config.Application, keys redis.Keys, streams route.Stream
 		routers = append(routers, router)
 	}
 	return routers, nil
+}
+
+// warnUnreadRoutes warns once per route target whose job stream has no consumer registered yet: the
+// router can copy entries there, but no worker is reading them, so they wait on the target stream
+// until one starts. A check that cannot read Redis is logged and not fatal; the router starts anyway.
+func warnUnreadRoutes(ctx context.Context, app *config.Application, store nativeStore, log *slog.Logger) {
+	for _, source := range app.Routes {
+		targets := make([]string, 0, len(source.Handlers))
+		seen := map[string]bool{}
+		for _, target := range source.Handlers {
+			if !seen[target] {
+				seen[target] = true
+				targets = append(targets, target)
+			}
+		}
+		sort.Strings(targets)
+		for _, target := range targets {
+			readers, err := store.PipelineReaderCount(ctx, target)
+			if err != nil {
+				log.Warn("could not check whether a route target has a worker reading it",
+					"source", source.From, "target", target, "error", err)
+				continue
+			}
+			if readers == 0 {
+				log.Warn("a route target has no worker reading it; routed jobs will wait on the target stream",
+					"source", source.From, "target", target)
+			}
+		}
+	}
 }
 
 // buildRunners creates one runner per configured pipeline, refusing a pipeline that names a
@@ -1237,7 +1318,7 @@ func (s *Service) Run(ctx context.Context) error {
 	app := s.cfg.Application()
 	s.log.Info("supervisor lock acquired",
 		"application", app.ID, "environment", app.Environment,
-		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "owner", s.owner)
+		"supervisors", len(s.managers), "pipelines", len(s.pipelines), "processes", len(s.externals), "owner", s.owner)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1257,6 +1338,16 @@ func (s *Service) Run(ctx context.Context) error {
 				errs <- fmt.Errorf("supervisor %q: %w", m.Snapshot().SupervisorID, err)
 			}
 		}(manager)
+	}
+
+	// External workers share runCtx, so the fence that stops the managers stops them too. Run does not
+	// return until each has stopped its command (docs/architecture/php-task-routing.md).
+	for _, external := range s.externals {
+		wg.Add(1)
+		go func(e *process.External) {
+			defer wg.Done()
+			e.Run(runCtx)
+		}(external)
 	}
 
 	// The pipelines share runCtx with the managers: the fence that stops the workers stops the
@@ -1640,6 +1731,7 @@ func (s *Service) Report() health.Report {
 
 	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
 	report.Routers = routerHealth(s.routers)
+	report.ExternalWorkers = s.externalWorkerHealth(app)
 
 	for _, manager := range s.managers {
 		stats := manager.Snapshot()
@@ -1743,6 +1835,52 @@ func routerHealth(routers []*route.Router) []health.Router {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// externalWorkerHealth reads the heartbeat of every external pipeline of the supervised application. The
+// reads share one deadline, as the backlog reads do, so a Redis that stops answering does not hold a report.
+func (s *Service) externalWorkerHealth(app *config.Application) []health.ExternalWorker {
+	if app == nil || s.client == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), backlogReadTimeout)
+	defer cancel()
+	var rows []health.ExternalWorker
+	for _, pipeline := range app.Pipelines {
+		if !pipeline.External {
+			continue
+		}
+		at, found, err := s.client.WorkerHeartbeat(ctx, pipeline.Name)
+		rows = append(rows, externalWorkerRow(app.ID, pipeline.Name, at, found, err, time.Now()))
+	}
+	// A supervised external process is observed through its heartbeat too, when it names one. It is
+	// read the same way, and its row says which process it is.
+	for _, proc := range app.Processes {
+		if proc.Heartbeat == "" {
+			continue
+		}
+		at, found, err := s.client.WorkerHeartbeat(ctx, proc.Heartbeat)
+		row := externalWorkerRow(app.ID, "", at, found, err, time.Now())
+		row.Process = proc.Name
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// externalWorkerRow is one external worker's report row. A heartbeat older than health.HeartbeatStale, or
+// none at all, is not alive; a read that failed says why and is not alive either.
+func externalWorkerRow(application, pipeline string, at time.Time, found bool, err error, now time.Time) health.ExternalWorker {
+	row := health.ExternalWorker{Application: application, Pipeline: pipeline}
+	if err != nil {
+		row.LastError = errtext.Clip(err.Error())
+		return row
+	}
+	if !found {
+		return row
+	}
+	row.LastHeartbeatAt = unixSeconds(at)
+	row.Alive = now.Sub(at) <= health.HeartbeatStale
+	return row
 }
 
 // backlogReadTimeout bounds the reads of every pipeline's dead-letter backlog in one report. A

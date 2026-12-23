@@ -1,0 +1,10 @@
+# Optional drop-in for a host where a supervisor sets run_as.
+# Install as /etc/systemd/system/gohorizon.service.d/run-as.conf, then run
+# systemctl daemon-reload and restart GoHorizon in a maintenance window.
+#
+# NoNewPrivileges=true in the shipped unit stays on: it blocks setuid binaries, not
+# ambient capabilities. The bounding set is cut to the three capabilities run_as uses,
+# so nothing in this service can gain any other.
+[Service]
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL

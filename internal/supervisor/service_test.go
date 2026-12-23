@@ -2315,6 +2315,8 @@ type fixtureJobsStream struct {
 	// handled and discarded are the records, per pipeline, that outlive a runner.
 	handled   map[string]int
 	discarded map[string]int
+	// readers is the registered consumer count per pipeline for the unread-route warning.
+	readers map[string]int
 }
 
 func (f *fixtureJobsStream) EnsureJobsGroup(context.Context, string, string) error { return nil }
@@ -2348,14 +2350,22 @@ func (f *fixtureJobsStream) PendingJobs(context.Context, string, string) (int, e
 	return 0, nil
 }
 
-func (f *fixtureJobsStream) AckJobs(_ context.Context, pipeline, _ string, ids ...string) (int, error) {
+func (f *fixtureJobsStream) PipelineReaderCount(_ context.Context, pipeline string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readers[pipeline], nil
+}
+
+func (f *fixtureJobsStream) AckJobs(_ context.Context, pipeline, _, _ string, results ...redis.JobResult) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.handled == nil {
 		f.handled = make(map[string]int)
 	}
-	f.acks = append(f.acks, ids...)
-	f.handled[pipeline] += len(ids)
+	for _, result := range results {
+		f.acks = append(f.acks, result.EntryID)
+	}
+	f.handled[pipeline] += len(results)
 	return f.handled[pipeline], nil
 }
 
@@ -2371,13 +2381,13 @@ func (f *fixtureJobsStream) DiscardedJobs(_ context.Context, pipeline string) (i
 	return f.discarded[pipeline], nil
 }
 
-func (f *fixtureJobsStream) DiscardJobs(_ context.Context, pipeline, _, id string) (int, error) {
+func (f *fixtureJobsStream) DiscardJobs(_ context.Context, pipeline, _ string, result redis.JobResult, _ string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.discarded == nil {
 		f.discarded = make(map[string]int)
 	}
-	f.acks = append(f.acks, id)
+	f.acks = append(f.acks, result.EntryID)
 	f.discarded[pipeline]++
 	return f.discarded[pipeline], nil
 }
@@ -2409,7 +2419,7 @@ func (f *fixtureJobsStream) DeadLetterBacklog(context.Context, string) (int, err
 
 // DeadLetterJob answers that no entry has used its attempts: the fixture's jobs are delivered
 // once, so a supervisor test never reaches the dead-letter path through this fake.
-func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, string, int, string, string, string) (bool, error) {
+func (f *fixtureJobsStream) DeadLetterJob(context.Context, string, string, redis.JobResult, int, string, string, string) (bool, error) {
 	return false, nil
 }
 

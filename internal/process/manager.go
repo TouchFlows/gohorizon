@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gohorizon/gohorizon/internal/spawn"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -65,6 +66,9 @@ type instance struct {
 	nextStart     time.Time
 	stoppingSince time.Time
 	escalated     bool
+	// termPending is set when a SIGTERM could not be sent to an adopted worker because its pid could
+	// not be read at that moment; the next observation sends it once the pid can be confirmed.
+	termPending bool
 	// stopReason is the WorkerStopping reason Laravel reported for this worker, if it
 	// arrived before the exit was classified (docs/adr/0002 item 5).
 	stopReason string
@@ -284,12 +288,36 @@ func (m *Manager) observeLocked(inst *instance) {
 		}
 	} else if inst.rec.PID > 0 {
 		// Adopted process: we are not its parent, so there is no wait status. Identity
-		// (pid + kernel start time) decides whether it is still the process we adopted.
-		if _, err := m.probe(inst.rec.PID); err != nil {
+		// (pid + kernel start time) decides whether it is still the process we adopted. A read that
+		// fails for another reason than the process being gone is retried on the next tick: it does not
+		// end the worker, because a transient read error must not start a duplicate.
+		info, err := m.probe(inst.rec.PID)
+		switch {
+		case errors.Is(err, ErrProcessGone):
 			inst.exited = true
 			inst.rec.LastExitCode = -1
 			inst.rec.LastExitReason = "process disappeared (adopted worker, exit status unknown)"
+		case err != nil:
+			// transient: keep the worker as it is and read again next tick
+		case info.StartTicks != inst.rec.StartTicks:
+			// The pid is alive but belongs to another process now: the worker is gone, and this pid
+			// must never be signalled as if it were the worker.
+			inst.exited = true
+			inst.rec.LastExitCode = -1
+			inst.rec.LastExitReason = "pid reused by another process (adopted worker's start time changed)"
 		}
+	}
+
+	if inst.cmd != nil && inst.rec.StartTicks == 0 && !inst.exited {
+		// The start-time read at spawn failed. The pid is ours until Wait reaps it, so the read can be
+		// repeated; without a start time, adoption after a restart could not match the worker.
+		if info, err := m.probe(inst.rec.PID); err == nil {
+			inst.rec.StartTicks = info.StartTicks
+		}
+	}
+
+	if inst.termPending && !inst.exited {
+		m.signalTerm(inst)
 	}
 
 	if inst.exited || inst.rec.State != StateStopping {
@@ -297,6 +325,11 @@ func (m *Manager) observeLocked(inst *instance) {
 	}
 
 	if now.Sub(inst.stoppingSince) >= m.spec.ShutdownGrace && !inst.escalated {
+		if !m.mayKill(inst) {
+			// The pid is not confirmed yet (a transient read error) or it is not ours any more: try again
+			// on the next tick; a gone or reused worker is marked exited by the checks above.
+			return
+		}
 		inst.escalated = true
 		m.escalations++
 		m.log.Warn("worker did not stop within the shutdown grace, escalating to SIGKILL",
@@ -409,7 +442,7 @@ func (m *Manager) startLocked(slot int, now time.Time) {
 	}
 
 	cmd := launch.Command()
-	if err := cmd.Start(); err != nil {
+	if err := spawn.Start(cmd); err != nil {
 		rec.LastExitCode = -1
 		rec.LastExitReason = "spawn failed: " + err.Error()
 		_ = rec.Transition(StateCrashed, rec.LastExitReason, now)
@@ -435,6 +468,76 @@ func (m *Manager) startLocked(slot int, now time.Time) {
 	m.log.Info("worker started", "uuid", inst.rec.UUID, "queue", inst.rec.Queue, "pid", inst.rec.PID)
 }
 
+// signalTerm sends SIGTERM to the worker. A child GoHorizon started is signalled until Wait reaps it: its
+// pid cannot be reused before then, so no read is needed. An adopted worker is signalled only when its pid
+// is confirmed to be the recorded process; a read error that is not "gone" defers the signal to the next
+// observation (termPending), and a gone or reused pid is left for observation to mark exited.
+func (m *Manager) signalTerm(inst *instance) {
+	if inst.cmd != nil {
+		if !childAlive(inst) {
+			return
+		}
+		if err := signalTerminate(inst.rec.PID); err != nil {
+			m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
+		}
+		return
+	}
+	switch m.adoptedState(inst.rec) {
+	case adoptedOwned:
+		inst.termPending = false
+		if err := signalTerminate(inst.rec.PID); err != nil {
+			m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
+		}
+	case adoptedTransient:
+		inst.termPending = true
+	default:
+		inst.termPending = false
+	}
+}
+
+// mayKill reports whether SIGKILL may be sent now, under the same rules as signalTerm.
+func (m *Manager) mayKill(inst *instance) bool {
+	if inst.cmd != nil {
+		return childAlive(inst)
+	}
+	return m.adoptedState(inst.rec) == adoptedOwned
+}
+
+// childAlive is true while the child GoHorizon started has not been reaped.
+func childAlive(inst *instance) bool {
+	select {
+	case <-inst.done:
+		return false
+	default:
+		return true
+	}
+}
+
+type adoptedStateKind int
+
+const (
+	adoptedOwned     adoptedStateKind = iota // alive and the recorded process
+	adoptedGone                              // the pid is gone, or it belongs to another process now
+	adoptedTransient                         // the pid could not be read this time
+)
+
+// adoptedState classifies an adopted worker's pid. A pid can be reused after its process exits, and with
+// CAP_KILL a signal to a reused pid would reach another user's process, so an adopted pid is confirmed by
+// its kernel start time before any signal.
+func (m *Manager) adoptedState(rec Record) adoptedStateKind {
+	info, err := m.probe(rec.PID)
+	switch {
+	case errors.Is(err, ErrProcessGone):
+		return adoptedGone
+	case err != nil:
+		return adoptedTransient
+	case info.StartTicks != rec.StartTicks:
+		return adoptedGone
+	default:
+		return adoptedOwned
+	}
+}
+
 func (m *Manager) stopLocked(inst *instance) {
 	now := m.now()
 	if err := inst.rec.Transition(StateStopping, "stop requested", now); err != nil {
@@ -442,9 +545,7 @@ func (m *Manager) stopLocked(inst *instance) {
 		return
 	}
 	inst.stoppingSince = now
-	if err := signalTerminate(inst.rec.PID); err != nil {
-		m.log.Warn("SIGTERM failed", "pid", inst.rec.PID, "error", err)
-	}
+	m.signalTerm(inst)
 }
 
 func (m *Manager) shutdown() {
@@ -571,6 +672,15 @@ func (m *Manager) adopt() {
 		m.log.Warn("process inspection unavailable, adoption disabled", "error", err)
 		return
 	}
+	// A run_as supervisor adopts only workers that run as its account. A worker with its name and
+	// another owner is skipped and logged, never adopted.
+	if runAs := m.spec.Launch.RunAs; runAs != nil {
+		var foreign []ProcInfo
+		scanned, foreign = filterRunAsOwned(scanned, runAs.UID, workerNamePrefix(m.spec.ApplicationID, m.spec.Environment, m.spec.SupervisorID))
+		for _, info := range foreign {
+			m.log.Warn("skipping a worker with the right name but another owner", "pid", info.PID, "uid", info.UID, "expected_uid", runAs.UID)
+		}
+	}
 	byPID := make(map[int]ProcInfo, len(scanned))
 	for _, info := range scanned {
 		byPID[info.PID] = info
@@ -656,7 +766,7 @@ func (m *Manager) adopt() {
 			m.log.Warn("adopted worker exceeds the desired pool, stopping it", "pid", rec.PID)
 			inst.rec.Transition(StateStopping, "surplus adopted worker", now)
 			inst.stoppingSince = now
-			_ = signalTerminate(rec.PID)
+			m.signalTerm(inst)
 			m.overflow = append(m.overflow, inst)
 			continue
 		}
@@ -722,4 +832,31 @@ func classifyCrashExit(code int, raw string) string {
 		}
 		return fmt.Sprintf("worker exited with status %d", code)
 	}
+}
+
+// filterRunAsOwned splits scanned processes into those owned by uid whose --name carries prefix (the
+// ones a run_as supervisor may adopt) and those with the prefix but another owner (skipped).
+func filterRunAsOwned(scanned []ProcInfo, uid uint32, prefix string) (owned, foreign []ProcInfo) {
+	for _, info := range scanned {
+		if !strings.HasPrefix(firstArgName(info), prefix) {
+			owned = append(owned, info)
+			continue
+		}
+		if info.UID == uid {
+			owned = append(owned, info)
+		} else {
+			foreign = append(foreign, info)
+		}
+	}
+	return owned, foreign
+}
+
+// firstArgName returns the --name= argument of a process, or "" when it has none.
+func firstArgName(info ProcInfo) string {
+	for _, arg := range info.Cmdline {
+		if strings.HasPrefix(arg, "--name=") {
+			return strings.TrimPrefix(arg, "--name=")
+		}
+	}
+	return ""
 }

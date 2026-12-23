@@ -46,11 +46,17 @@ type fakeStream struct {
 	purged   []string
 	// deadList is the dead-letter listing, newest first, as the stream orders it.
 	deadList []redis.DeadEntry
+	// resultCalls records the results the runner asked the store to append.
+	resultCalls []resultCall
 }
 
 type deadLetterCall struct {
 	id, reason, category, payload string
 	maxAttempts                   int
+}
+
+type resultCall struct {
+	entryID, jobID, idempotencyKey, outcome, reason string
 }
 
 func (f *fakeStream) EnsureJobsGroup(context.Context, string, string) error {
@@ -89,14 +95,17 @@ func (f *fakeStream) ClaimJobsGroup(context.Context, string, string, string, tim
 	return messages, nil
 }
 
-func (f *fakeStream) AckJobs(_ context.Context, _, _ string, ids ...string) (int, error) {
+func (f *fakeStream) AckJobs(_ context.Context, _, _, outcome string, results ...redis.JobResult) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.ackErr != nil {
 		return 0, f.ackErr
 	}
-	f.acks = append(f.acks, ids...)
-	f.handled += len(ids)
+	for _, result := range results {
+		f.acks = append(f.acks, result.EntryID)
+		f.resultCalls = append(f.resultCalls, resultCall{entryID: result.EntryID, jobID: result.JobID, idempotencyKey: result.IdempotencyKey, outcome: outcome})
+	}
+	f.handled += len(results)
 	return f.handled, nil
 }
 
@@ -112,26 +121,28 @@ func (f *fakeStream) DiscardedJobs(context.Context, string) (int, error) {
 	return f.discarded, nil
 }
 
-func (f *fakeStream) DiscardJobs(_ context.Context, _, _ string, id string) (int, error) {
+func (f *fakeStream) DiscardJobs(_ context.Context, _, _ string, result redis.JobResult, reason string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.discardErr != nil {
 		return 0, f.discardErr
 	}
-	f.acks = append(f.acks, id)
+	f.acks = append(f.acks, result.EntryID)
 	f.discarded++
+	f.resultCalls = append(f.resultCalls, resultCall{entryID: result.EntryID, jobID: result.JobID, idempotencyKey: result.IdempotencyKey, outcome: redis.ResultDiscarded, reason: reason})
 	return f.discarded, nil
 }
 
-func (f *fakeStream) DeadLetterJob(_ context.Context, _, _ string, id string, maxAttempts int, reason, category, payload string) (bool, error) {
+func (f *fakeStream) DeadLetterJob(_ context.Context, _, _ string, result redis.JobResult, maxAttempts int, reason, category, payload string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.deadLetters = append(f.deadLetters, deadLetterCall{id: id, maxAttempts: maxAttempts, reason: reason, category: category, payload: payload})
+	f.deadLetters = append(f.deadLetters, deadLetterCall{id: result.EntryID, maxAttempts: maxAttempts, reason: reason, category: category, payload: payload})
 	if f.deadLetterErr != nil {
 		return false, f.deadLetterErr
 	}
 	if f.exhausted {
 		f.lettered++
+		f.resultCalls = append(f.resultCalls, resultCall{entryID: result.EntryID, jobID: result.JobID, idempotencyKey: result.IdempotencyKey, outcome: redis.ResultDeadLettered, reason: reason})
 	}
 	return f.exhausted, nil
 }
@@ -208,6 +219,12 @@ func (f *fakeStream) acked() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.acks...)
+}
+
+func (f *fakeStream) results() []resultCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]resultCall(nil), f.resultCalls...)
 }
 
 func message(t *testing.T, envelope jobs.Envelope) redis.StreamMessage {
@@ -301,6 +318,49 @@ func TestRunnerAcknowledgesOnlyAfterTheHandlerReturns(t *testing.T) {
 	}
 	if got := streams.acked(); len(got) != 1 || got[0] != validEnvelope().JobID {
 		t.Errorf("acks = %v, want the one entry after the handler returned", got)
+	}
+}
+
+// TestRunnerWritesAResultForEachCompletion pins the result wiring: each completed entry asks the
+// store to append one result, with the envelope's job and idempotency key when it decoded. A
+// malformed entry has empty identifiers and carries the reason.
+func TestRunnerWritesAResultForEachCompletion(t *testing.T) {
+	streams := &fakeStream{}
+	ok := jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil })
+	runner := runnerFor(t, streams, map[string]jobs.Handler{"provider.fetch-and-store": ok})
+
+	handled := validEnvelope()
+	runner.handle(message(t, handled))
+	unknown := validEnvelope()
+	unknown.JobID = "01J0000000000000000000002"
+	unknown.Handler = "no.such-handler"
+	runner.handle(message(t, unknown))
+	runner.handle(redis.StreamMessage{ID: "01J0000000000000000000bad", Fields: map[string]string{}})
+
+	got := streams.results()
+	if len(got) != 3 {
+		t.Fatalf("result calls = %+v, want handled and two discards", got)
+	}
+	if got[0] != (resultCall{entryID: handled.JobID, jobID: handled.JobID, idempotencyKey: handled.IdempotencyKey, outcome: redis.ResultHandled}) {
+		t.Errorf("handled result = %+v, want the envelope's identifiers", got[0])
+	}
+	if got[1].outcome != redis.ResultDiscarded || got[1].jobID != unknown.JobID || got[1].idempotencyKey != unknown.IdempotencyKey {
+		t.Errorf("discarded result = %+v, want the decoded envelope's identifiers", got[1])
+	}
+	if got[2].outcome != redis.ResultDiscarded || got[2].jobID != "" || got[2].idempotencyKey != "" || got[2].reason == "" {
+		t.Errorf("malformed result = %+v, want empty identifiers and the reason", got[2])
+	}
+
+	failStreams := &fakeStream{exhausted: true}
+	failing := runnerFor(t, failStreams, map[string]jobs.Handler{
+		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return errors.New("destination refused") }),
+	})
+	exhausted := envelopeWithAttempts(1)
+	exhausted.JobID = "01J0000000000000000000003"
+	failing.handle(message(t, exhausted))
+	got = failStreams.results()
+	if len(got) != 1 || got[0].outcome != redis.ResultDeadLettered || got[0].jobID != exhausted.JobID || got[0].idempotencyKey != exhausted.IdempotencyKey || !strings.Contains(got[0].reason, "destination refused") {
+		t.Errorf("dead-lettered result = %+v, want the envelope's identifiers and the failure", got)
 	}
 }
 
@@ -465,7 +525,7 @@ func TestTheRetriedDiscardIsCountedOnce(t *testing.T) {
 		"provider.fetch-and-store": jobs.HandlerFunc(func(context.Context, jobs.Envelope) error { return nil }),
 	})
 
-	runner.discard("01J0000000000000000000f1", "entry has no payload field")
+	runner.discard("01J0000000000000000000f1", jobs.Envelope{}, "entry has no payload field")
 	if got := runner.Stats().Discarded; got != 0 {
 		t.Errorf("discarded = %d after the step failed, want 0", got)
 	}
@@ -477,7 +537,7 @@ func TestTheRetriedDiscardIsCountedOnce(t *testing.T) {
 	streams.mu.Lock()
 	streams.discardErr = nil
 	streams.mu.Unlock()
-	runner.discard("01J0000000000000000000f1", "entry has no payload field")
+	runner.discard("01J0000000000000000000f1", jobs.Envelope{}, "entry has no payload field")
 	if got := runner.Stats().Discarded; got != 1 {
 		t.Errorf("discarded = %d after the retried step, want 1", got)
 	}

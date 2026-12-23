@@ -178,14 +178,62 @@ func TestTheWireContractConformance(t *testing.T) {
 		value["limits"] = map[string]any{"timeout_seconds": 30, "max_attempts": 2}
 		deliver(t, "a failing envelope to be retried and dead-lettered", value, jobs.Stats{Failed: 2, DeadLettered: 1})
 	})
+
+	t.Run("a completed entry appends one result to the results stream", func(t *testing.T) {
+		deliver(t, "the handled envelope's result", envelope("job-result-handled", conformanceEcho, "key-result-handled", `{"n":14}`), jobs.Stats{Handled: 1})
+		result := c.resultFor(t, "job-result-handled")
+		if len(result) != 1 {
+			t.Fatalf("results for job-result-handled = %v, want exactly one", result)
+		}
+		fields := result[0]
+		if fields["outcome"] != redis.ResultHandled || fields["idempotency_key"] != "key-result-handled" || fields["attempts"] != "1" || fields["reason"] != "" {
+			t.Errorf("handled result = %v, want outcome handled, the key and one attempt", fields)
+		}
+		if finished, err := strconv.ParseInt(fields["finished_at"], 10, 64); err != nil || finished <= 0 {
+			t.Errorf("result finished_at = %q, want unix seconds", fields["finished_at"])
+		}
+
+		deadlet := envelope("job-result-dead", conformanceFail, "key-result-dead", `{"n":15}`)
+		deadlet["limits"] = map[string]any{"timeout_seconds": 30, "max_attempts": 1}
+		deliver(t, "the dead-lettered envelope's result", deadlet, jobs.Stats{Failed: 1, DeadLettered: 1})
+		result = c.resultFor(t, "job-result-dead")
+		if len(result) != 1 {
+			t.Fatalf("results for job-result-dead = %v, want exactly one", result)
+		}
+		fields = result[0]
+		if fields["outcome"] != redis.ResultDeadLettered || fields["idempotency_key"] != "key-result-dead" || fields["attempts"] != "1" || !strings.Contains(fields["reason"], "always fails") {
+			t.Errorf("dead-lettered result = %v, want outcome dead_lettered, the key and the failure reason", fields)
+		}
+	})
 }
 
 // conformanceRunner is a runner on one application's conformance stream, and the raw client that writes to it.
 type conformanceRunner struct {
-	raw    *goredis.Client
-	stream string
-	group  string
-	runner *jobs.Runner
+	raw        *goredis.Client
+	stream     string
+	group      string
+	resultsKey string
+	runner     *jobs.Runner
+}
+
+// resultFor returns the result entries for one job id from the results stream.
+func (c conformanceRunner) resultFor(t *testing.T, jobID string) []map[string]string {
+	t.Helper()
+	entries, err := c.raw.XRange(context.Background(), c.resultsKey, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("read results stream: %v", err)
+	}
+	var found []map[string]string
+	for _, entry := range entries {
+		fields := map[string]string{}
+		for name, value := range entry.Values {
+			fields[name] = fmt.Sprint(value)
+		}
+		if fields["job_id"] == jobID {
+			found = append(found, fields)
+		}
+	}
+	return found
 }
 
 // startConformanceRunner starts a runner for app on the conformance pipeline, with the echo and failing handlers
@@ -228,10 +276,14 @@ func startConformanceRunner(t *testing.T, ctx context.Context, app string, echo 
 	if err != nil {
 		t.Fatalf("JobsDeadLettered: %v", err)
 	}
+	resultsKey, err := keys.JobsResults(conformancePipeline)
+	if err != nil {
+		t.Fatalf("JobsResults: %v", err)
+	}
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_ = raw.Del(cleanup, stream, dead, handledKey, discardedKey, deadLetteredKey).Err()
+		_ = raw.Del(cleanup, stream, dead, handledKey, discardedKey, deadLetteredKey, resultsKey).Err()
 	})
 
 	client, err := redis.Open(ctx, redis.Config{Address: phpJobsRedisAddr, DB: phpJobsRedisDB, DialTimeout: time.Second}, keys)
@@ -274,7 +326,7 @@ func startConformanceRunner(t *testing.T, ctx context.Context, app string, echo 
 			t.Error("the runner did not stop")
 		}
 	})
-	return conformanceRunner{raw: raw, stream: stream, group: group, runner: runner}
+	return conformanceRunner{raw: raw, stream: stream, group: group, resultsKey: resultsKey, runner: runner}
 }
 
 // awaitCounters waits until the runner's counters have moved from before by exactly want, and nothing is left
