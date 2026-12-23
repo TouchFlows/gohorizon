@@ -384,6 +384,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for i := range app.Supervisors {
 		sup := &app.Supervisors[i]
 		warnIfShortPool(log, sup)
+		runAs, err := process.ResolveRunAs(sup.RunAs)
+		if err == nil && runAs != nil {
+			err = process.PrepareRunAs()
+		}
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("supervisor %q: %w", sup.ID, err)
+		}
 		manager, err := process.New(process.Spec{
 			ApplicationID: app.ID,
 			Environment:   app.Environment,
@@ -401,6 +409,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 				MaxTime:    sup.Worker.MaxTime,
 				Rest:       sup.Worker.Rest,
 				Backoff:    sup.Worker.Backoff,
+				RunAs:      runAs,
 			},
 			Queues:         sup.Queues,
 			Desired:        sup.Workers.Min,

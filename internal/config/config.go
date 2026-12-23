@@ -268,6 +268,11 @@ type Supervisor struct {
 	ShutdownGrace int `yaml:"shutdown_grace"`
 	// RestartBackoff is the base number of seconds before restarting a crashed worker.
 	RestartBackoff int `yaml:"restart_backoff"`
+	// RunAs names a local, non-root account the supervisor's workers run as, so the workers can
+	// read and write files that account owns without GoHorizon's own user. Empty keeps the
+	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.
+	// The service needs CAP_SETUID, CAP_SETGID and CAP_KILL to use it.
+	RunAs string `yaml:"run_as"`
 }
 
 type Balance struct {
