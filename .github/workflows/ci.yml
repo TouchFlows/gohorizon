@@ -268,10 +268,11 @@ jobs:
         run: |
           sudo useradd --system gohorizon-ci || true
           go test -c -o "$RUNNER_TEMP/spawn.test" ./internal/spawn
-          chmod 755 "$RUNNER_TEMP/spawn.test"
+          # The runner's home is not readable by another account, so the binary is copied to /tmp.
+          sudo install -m 0755 "$RUNNER_TEMP/spawn.test" /tmp/gohorizon-spawn.test
           sudo setpriv --reuid=gohorizon-ci --regid=gohorizon-ci --init-groups \
             --inh-caps=+setuid,+setgid,+kill --ambient-caps=+setuid,+setgid,+kill \
-            env GOHORIZON_SPAWN_CAPTEST=1 "$RUNNER_TEMP/spawn.test" -test.run Concurrent -test.v
+            env GOHORIZON_SPAWN_CAPTEST=1 /tmp/gohorizon-spawn.test -test.run Concurrent -test.v
 
       - name: Cross-build for Windows and macOS
         run: |
