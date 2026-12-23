@@ -253,6 +253,45 @@ groups:
           summary: "The dead-letter backlog of a native pipeline could not be read from Redis for fifteen minutes, so the backlog warning cannot tell whether work is waiting."
           runbook: "docs/runbook.md#gohorizonjobsdeadletterbacklogunreadable"
 
+  # The job streams that watched systemd units consume (docs/adr/0022). Their dead letters raise the
+  # gohorizon-jobs rules above, because those families carry them too.
+  - name: gohorizon-streams
+    rules:
+      # An unread job has reached no consumer, so its age is the worker's absence or its lag. The age is
+      # compared and not the count: three jobs can wait for a day, and a burst of hundreds is normal.
+      - alert: GoHorizonStreamBacklogStale
+        expr: max by (application, pipeline) (gohorizon_stream_oldest_age_seconds{state="unread"}) > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The oldest job in a watched job stream has reached no consumer for more than 15 minutes, so its worker is stopped or cannot keep up."
+          runbook: "docs/runbook.md#gohorizonstreambacklogstale"
+
+      # A pending job has reached a consumer and is not acknowledged. The threshold is above the unread one
+      # because a failing job is legitimately pending through its retries: consumers claim it again after five
+      # idle minutes, commonly for three attempts, before it is dead-lettered.
+      - alert: GoHorizonStreamJobStuck
+        expr: max by (application, pipeline) (gohorizon_stream_oldest_age_seconds{state="pending"}) > 1800
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A job in a watched job stream was published more than 30 minutes ago and is still not acknowledged, so its handler is stuck or keeps failing."
+          runbook: "docs/runbook.md#gohorizonstreamjobstuck"
+
+      # Unreadable is never empty: a mistyped stream name reads exactly like this. The second half is the
+      # sampling loop itself stopping, which leaves read_ok at its last answer. The guard is the never-measured
+      # zero, which the first half already reports.
+      - alert: GoHorizonStreamUnreadable
+        expr: max by (application, pipeline) (gohorizon_stream_read_ok) == 0 or max by (application, pipeline) (time() - (gohorizon_stream_last_success_timestamp_seconds > 0)) > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A watched job stream has not been measured for minutes, so the backlog alerts cannot see it: Redis does not answer, or the stream or its consumer group does not exist."
+          runbook: "docs/runbook.md#gohorizonstreamunreadable"
+
   # A route source's router copies envelopes to the external pipelines that run them. Every state
   # here is work not being copied: the router stopped or cannot read, the loop stalled, an entry
   # is read and not acknowledged, or the pending count cannot be read to see that.

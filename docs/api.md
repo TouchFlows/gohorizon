@@ -79,6 +79,10 @@ It answers 503 only when the supervisor has lost its ownership lock, so a probe 
 Each watched systemd unit (`systemd_unit`) is a row under `units`: `name`, `load_state`, `active_state`,
 `sub_state`, `result`, `starts` (made by GoHorizon), `restarts` (systemd's counter, current only while `readable` is true), `readable`, `broken`,
 `broken_reason`, `note`, `last_error` and `observed_at`.
+Each job stream those units consume (`stream`) is a row under `streams`: `application`, `pipeline`, `supervisors`,
+`depth`, `last_success_at`, `failed_reads` and `error`. `depth` holds `unread`, `pending`, `oldest_unread_at`,
+`oldest_pending_at`, `dead_letters` (in the dead-letter stream now) and `dead_lettered` (lifetime). It is absent,
+with the reason in `error`, when the stream cannot be measured. A backlog does not change `status`.
 
 `GET /api/v1/metrics?queue=default[&resolution=minute|hourly|daily][&from=…&to=…]`
 returns one queue's persisted buckets as `{queue, resolution, from, to, buckets: [{start,

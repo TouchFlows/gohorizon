@@ -46,8 +46,36 @@ type Report struct {
 	// start or stop. Each shows whether its heartbeat is fresh, so a worker that stopped is a state to act
 	// on, not a failed health check: body-only like routers.
 	ExternalWorkers []ExternalWorker `json:"external_workers,omitempty"`
+	// Streams are the job streams the watched units consume, as last measured. They are body-only like
+	// queues: a backlog is a state to act on, not a failed health check (docs/adr/0022).
+	Streams []Stream `json:"streams,omitempty"`
 	// Units are the systemd services GoHorizon watches for a supervisor, as it last observed them.
 	Units []Unit `json:"units,omitempty"`
+}
+
+// Stream is one job stream that watched units consume. Depth is absent when the stream could not be
+// measured, and Error then says why, so an unreadable stream never looks like an empty one. LastSuccessAt
+// dates the last good reading, unix seconds, 0 before the first; FailedReads counts the failures since it.
+type Stream struct {
+	Application   string       `json:"application"`
+	Pipeline      string       `json:"pipeline"`
+	Supervisors   []string     `json:"supervisors"`
+	Depth         *StreamDepth `json:"depth,omitempty"`
+	LastSuccessAt int64        `json:"last_success_at,omitempty"`
+	FailedReads   int          `json:"failed_reads"`
+	Error         string       `json:"error,omitempty"`
+}
+
+// StreamDepth is what a job stream held at one reading. Unread jobs have reached no consumer; pending ones
+// have, and are not acknowledged. The instants are when the oldest of each was published, unix seconds, absent
+// when there is none. DeadLetters waits in the dead-letter stream now; DeadLettered is the lifetime count.
+type StreamDepth struct {
+	Unread          int   `json:"unread"`
+	Pending         int   `json:"pending"`
+	OldestUnreadAt  int64 `json:"oldest_unread_at,omitempty"`
+	OldestPendingAt int64 `json:"oldest_pending_at,omitempty"`
+	DeadLetters     int   `json:"dead_letters"`
+	DeadLettered    int   `json:"dead_lettered"`
 }
 
 // HeartbeatStale is how old a worker's heartbeat may be before the worker is reported not alive. A

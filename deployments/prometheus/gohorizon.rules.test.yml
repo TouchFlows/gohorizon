@@ -824,3 +824,106 @@ tests:
       - eval_time: 40m
         alertname: GoHorizonRouterPendingUnreadable
         exp_alerts: []
+
+  # An unread job's age passes 15 minutes at 16m and fires after the hold. The same age while pending is
+  # still inside a failing job's retries, so it fires neither rule.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_stream_oldest_age_seconds{application="touchflows-connect",pipeline="talkwalker",state="unread"}'
+        values: "0+60x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonStreamBacklogStale
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: GoHorizonStreamBacklogStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: touchflows-connect
+              pipeline: talkwalker
+            exp_annotations:
+              summary: "The oldest job in a watched job stream has reached no consumer for more than 15 minutes, so its worker is stopped or cannot keep up."
+              runbook: "docs/runbook.md#gohorizonstreambacklogstale"
+      - eval_time: 40m
+        alertname: GoHorizonStreamJobStuck
+        exp_alerts: []
+
+  # A pending job passes 30 minutes at 31m; its age never counts as an unread backlog.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_stream_oldest_age_seconds{application="touchflows-connect",pipeline="talkwalker",state="pending"}'
+        values: "0+60x50"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: GoHorizonStreamJobStuck
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: GoHorizonStreamJobStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: talkwalker
+            exp_annotations:
+              summary: "A job in a watched job stream was published more than 30 minutes ago and is still not acknowledged, so its handler is stuck or keeps failing."
+              runbook: "docs/runbook.md#gohorizonstreamjobstuck"
+      - eval_time: 50m
+        alertname: GoHorizonStreamBacklogStale
+        exp_alerts: []
+
+  # A stream that cannot be measured, from its first reading on: last_success 0 is not an age.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_stream_read_ok{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "0x12"
+      - series: 'gohorizon_stream_last_success_timestamp_seconds{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "0x12"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GoHorizonStreamUnreadable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GoHorizonStreamUnreadable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: talkwalker
+            exp_annotations:
+              summary: "A watched job stream has not been measured for minutes, so the backlog alerts cannot see it: Redis does not answer, or the stream or its consumer group does not exist."
+              runbook: "docs/runbook.md#gohorizonstreamunreadable"
+
+  # The loop stopped: read_ok stays at its last answer and only the last success says so.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_stream_read_ok{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "1x12"
+      - series: 'gohorizon_stream_last_success_timestamp_seconds{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: GoHorizonStreamUnreadable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: GoHorizonStreamUnreadable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: touchflows-connect
+              pipeline: talkwalker
+            exp_annotations:
+              summary: "A watched job stream has not been measured for minutes, so the backlog alerts cannot see it: Redis does not answer, or the stream or its consumer group does not exist."
+              runbook: "docs/runbook.md#gohorizonstreamunreadable"
+
+  # Measured every minute: quiet.
+  - interval: 1m
+    input_series:
+      - series: 'gohorizon_stream_read_ok{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "1x20"
+      - series: 'gohorizon_stream_last_success_timestamp_seconds{application="touchflows-connect",pipeline="talkwalker"}'
+        values: "1+60x20"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GoHorizonStreamUnreadable
+        exp_alerts: []

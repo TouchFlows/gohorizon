@@ -178,6 +178,14 @@ trimming the stream no longer lowers it or makes Prometheus read a counter reset
 remove the entries, and the total keeps its value. Do not trim or delete the stream to clear it anyway: the
 payloads are the only copy of the work, and trimming them loses it (docs/architecture/dead-letter-retention.md).
 
+**For a watched stream** (a pipeline listed under `streams` in `GET /api/v1/health`), GoHorizon only counts the dead
+letters. The API and the **Dead letters** screen do not reach them: they answer that the service runs no such native
+pipeline, which does not mean there are none. Read the entries with `XRANGE` as above, and find the cause in the
+unit's journal and the application's log. Once the cause is fixed, recover an entry with the application's own tools
+if it has any. Without them, a person with Redis access does by hand what a requeue does: add the entry's `payload`,
+unchanged, as the only field of a new entry on the job stream, check that it was added, and only then delete that one
+dead entry by its id. No audit line is written for this.
+
 ## GoHorizonJobsDeadLetterBacklog
 
 **Means:** entries have been waiting in a pipeline's dead-letter stream for an hour or more.
@@ -188,7 +196,8 @@ they are not being dealt with. If the backlog cannot be read, this alert stays s
 
 **Do:** read the stream as above (`XRANGE <key> - + COUNT 20`) and find out why the entries were not handled.
 Requeue and purge act on one entry each, through the API described in `GoHorizonJobsDeadLettered`; a
-requeue is a manual decision, made per entry. Trimming the stream to lower the backlog loses the payloads, so do not do it to
+requeue is a manual decision, made per entry. For a watched stream those routes do not apply; follow **For a watched
+stream** in that section. Trimming the stream to lower the backlog loses the payloads, so do not do it to
 clear this alert.
 
 ## GoHorizonJobsDeadLetterBacklogUnreadable
@@ -268,6 +277,39 @@ wait there until it reads them. Do not delete pending entries to clear the alert
 consumer group is also an error for this read, which the router creates at its start; if the source
 has just been configured and the service cannot start its router, `GoHorizonRouterStopped` fires too.
 Once the read succeeds again the gauge returns to 1 and the alert clears by itself.
+
+## GoHorizonStreamBacklogStale
+
+**Means:** the oldest job in a job stream that a watched unit consumes was published more than fifteen minutes ago
+and no consumer has received it (`gohorizon_stream_oldest_age_seconds{state="unread"}`). The unit is stopped, or it
+runs and cannot keep up.
+
+**Do:** read the stream's row under `streams` in `GET /api/v1/health`; `supervisors` names the units that consume it.
+Check each unit's row under `units` and its journal (`journalctl -u <unit>`). A unit that is stopped has to be started. A
+running unit with `pending` above zero is busy: look for a slow handler or a burst. A running unit with `pending` at
+zero is not reading: check that it uses the same Redis, application and environment. Do not trim the stream to clear
+the alert, because its unread entries are jobs that have not run.
+
+## GoHorizonStreamJobStuck
+
+**Means:** a job was published more than thirty minutes ago, a consumer received it, and it is still not acknowledged
+(`gohorizon_stream_oldest_age_seconds{state="pending"}`). A failing job is normally dead-lettered before this age.
+
+**Do:** read the unit's journal and the application's log for the handler's error. A handler that is still running holds
+the entry until it returns. An entry left by a consumer that died is claimed again after the consumer's claim idle
+(five minutes by default). A producer that sets no `max_attempts` never dead-letters, so its failing job stays here
+until the cause is fixed. The age counts from publication, so a job that waited unread for long can reach this alert
+soon after it was received.
+
+## GoHorizonStreamUnreadable
+
+**Means:** GoHorizon has not measured a watched job stream for minutes, so `GoHorizonStreamBacklogStale` and
+`GoHorizonStreamJobStuck` cannot see it, and its dead letters are not counted. It does not mean the stream is empty.
+
+**Do:** read `error` on the stream's row in health. `the job stream does not exist` means nothing was ever published, or
+`stream` in the configuration does not match the pipeline's name, application or environment. `no workers consumer group`
+means no worker has ever read the stream: check the unit. Any other error is Redis: check it as for
+`GoHorizonJobsDeadLetterBacklogUnreadable`. With no `error`, the measuring loop itself has stopped, so read GoHorizon's log.
 
 ## Redis cannot keep a published job
 

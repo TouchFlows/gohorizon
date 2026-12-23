@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -536,5 +537,57 @@ func TestValidateChecksSystemdRestartLimit(t *testing.T) {
 		if !tc.wantErr && err != nil {
 			t.Errorf("%s: refused: %v", tc.name, err)
 		}
+	}
+}
+
+func TestValidateChecksStream(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*Application, *Supervisor)
+		want string
+	}{
+		{"stream in place of queues", func(_ *Application, _ *Supervisor) {}, ""},
+		{"stream beside an external pipeline", func(a *Application, _ *Supervisor) {
+			a.Pipelines = []Pipeline{{Name: "talkwalker", External: true, Handlers: []string{"fetch"}}}
+		}, ""},
+		{"without a unit", func(_ *Application, s *Supervisor) { s.SystemdUnit = "" }, "needs systemd_unit"},
+		{"with queues", func(_ *Application, s *Supervisor) { s.Queues = []string{"default"} }, "not both"},
+		{"a name that escapes the key", func(_ *Application, s *Supervisor) { s.Stream = "jobs:talkwalker" }, "must match"},
+		{"a pipeline run here", func(a *Application, _ *Supervisor) {
+			a.Pipelines = []Pipeline{{Name: "talkwalker", Table: "rows", Handlers: []string{"fetch"}}}
+		}, "runs itself"},
+		{"a route source", func(a *Application, _ *Supervisor) { a.Routes = []Route{{From: "talkwalker"}} }, "route source"},
+	}
+	for _, tc := range cases {
+		cfg, err := Parse([]byte(minimal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := cfg.Application()
+		sup := &app.Supervisors[0]
+		sup.Queues, sup.Stream, sup.SystemdUnit = nil, "talkwalker", "worker.service"
+		tc.set(app, sup)
+		err = cfg.Validate()
+		if tc.want == "" && err != nil {
+			t.Errorf("%s: refused: %v", tc.name, err)
+		}
+		if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: got %v, want an error with %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// The key has to survive the file, or an operator's stream: line is silently dropped.
+func TestParseReadsStream(t *testing.T) {
+	raw := regexp.MustCompile(`(?m)^(\s*)queues:.*\n(\s*- .*\n)*`).ReplaceAllString(minimal, "${1}stream: talkwalker\n${1}systemd_unit: worker.service\n")
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Application().Supervisors[0].Stream; got != "talkwalker" {
+		t.Fatalf("stream = %q", got)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("refused: %v", err)
 	}
 }

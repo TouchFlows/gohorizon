@@ -251,6 +251,11 @@ func Check(caps *Capabilities, app *config.Application) error {
 		// under; that is not a failure.
 		for i := range app.Supervisors {
 			sup := &app.Supervisors[i]
+			// A unit that consumes a job stream reserves nothing on this connection, and its worker
+			// block is not used, so it must not stop the queue workers (docs/adr/0022).
+			if sup.Stream != "" {
+				continue
+			}
 			if sup.Worker.Timeout >= int(conn.RetryAfter) {
 				add("supervisor %q: worker.timeout (%ds) must be lower than the retry_after (%ds) of queue connection %q, otherwise the job is retried while a worker is still running it; raise retry_after or lower worker.timeout",
 					sup.ID, sup.Worker.Timeout, int(conn.RetryAfter), app.RedisConnection)
@@ -266,7 +271,7 @@ func Check(caps *Capabilities, app *config.Application) error {
 
 func hasTimeout(app *config.Application) bool {
 	for i := range app.Supervisors {
-		if app.Supervisors[i].Worker.Timeout > 0 {
+		if app.Supervisors[i].Stream == "" && app.Supervisors[i].Worker.Timeout > 0 {
 			return true
 		}
 	}

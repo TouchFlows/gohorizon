@@ -285,6 +285,10 @@ type Supervisor struct {
 	// policy owns failures. Use it on one host only: on a multi-host install each host watches the same
 	// unit and may start it. Plain service names only; templates and instances are refused.
 	SystemdUnit string `yaml:"systemd_unit"`
+	// Stream names the job stream the watched unit consumes (the `jobs:{name}` key segment), in place of
+	// queues. GoHorizon measures that stream itself: a Laravel queue of the same name is another key and
+	// would read as empty (docs/adr/0022). Needs systemd_unit; several units may consume one stream.
+	Stream string `yaml:"stream"`
 	// SystemdStopOnExit stops the unit when GoHorizon shuts down. Off by default, so restarting
 	// GoHorizon never stops a unit that was already running. Needs systemd_unit.
 	SystemdStopOnExit bool `yaml:"systemd_stop_on_exit"`
