@@ -262,6 +262,22 @@ jobs:
       - name: go test
         run: go test -race -count=1 ./...
 
+      - name: Capability test as a non-root user with ambient capabilities
+        # The spawn test is skipped unless it runs as a non-root user with CAP_SETUID, CAP_SETGID and
+        # CAP_KILL as ambient capabilities. This step runs it that way, so the test is not skipped in CI.
+        run: |
+          sudo useradd --system gohorizon-ci || true
+          go test -c -o "$RUNNER_TEMP/spawn.test" ./internal/spawn
+          chmod 755 "$RUNNER_TEMP/spawn.test"
+          sudo setpriv --reuid=gohorizon-ci --regid=gohorizon-ci --init-groups \
+            --inh-caps=+setuid,+setgid,+kill --ambient-caps=+setuid,+setgid,+kill \
+            env GOHORIZON_SPAWN_CAPTEST=1 "$RUNNER_TEMP/spawn.test" -test.run Concurrent -test.v
+
+      - name: Cross-build for Windows and macOS
+        run: |
+          GOOS=windows go build ./...
+          GOOS=darwin go build ./...
+
       # The row test skips when the DSN is unset, and a skip here would make the job prove
       # nothing about the one behaviour no other test reaches. Run it alone and fail on a skip.
       - name: The MySQL sink writes one row per key

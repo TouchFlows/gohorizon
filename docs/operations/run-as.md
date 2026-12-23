@@ -18,7 +18,8 @@ supervisors:
 
 - The account must exist and must not be root. An account in the root group or in a privileged
   group (`adm`, `sudo`, `wheel`, `shadow`, `disk`, `kmem`, `docker`, `lxd`, `kvm`,
-  `systemd-journal`) is refused, and so is an account that shares a group with GoHorizon.
+  `systemd-journal`) is refused, and so is an account whose primary group is GoHorizon's own
+  primary group. A shared supplementary group is allowed, for example the web server's group.
 - The service must run as root or hold `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL` in its effective
   set. The error names any that are missing. The shipped unit has none of them; see
   `deployments/systemd/gohorizon.run-as.conf.example` for the drop-in.
@@ -31,9 +32,10 @@ supervisors:
 - The environment is rebuilt from a short fixed list (`PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`),
   plus `HOME`, `USER` and `LOGNAME` for the account, plus the names in `worker_env`. Other variables
   of GoHorizon's environment, such as database and Redis secrets, are not passed on.
-- Capabilities: every child GoHorizon starts goes through one helper that clears the calling
-  thread's ambient capability set first. Capability sets belong to a thread, so the clear runs on
-  the thread that forks, for each start. A child therefore holds no capabilities after `exec`.
+- Capabilities: every child GoHorizon starts goes through one helper. For each start, on the thread
+  that forks, it clears the ambient and inheritable capability sets. A child then holds no
+  capabilities in its inheritable, permitted, effective or ambient sets after `exec`. The
+  concurrency test checks all four.
 
 ## Verifying the capability clear
 

@@ -128,3 +128,25 @@ func TestApplyRunAsStartsWorkerAsAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestRefuseGroupRules(t *testing.T) {
+	const supervisor = 4343 // not a privileged group name on any host this runs on
+	cases := []struct {
+		name    string
+		gid     uint32
+		primary bool
+		wantErr bool
+	}{
+		{"root group", 0, false, true},
+		{"root group as primary", 0, true, true},
+		{"supervisor's primary group", supervisor, true, true},
+		{"shared supplementary group with the supervisor", supervisor, false, false},
+		{"unrelated group", 4242, true, false},
+	}
+	for _, c := range cases {
+		err := refuseGroup("acct", c.gid, c.primary, supervisor)
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: err = %v, want refusal %v", c.name, err, c.wantErr)
+		}
+	}
+}

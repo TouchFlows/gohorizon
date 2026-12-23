@@ -19,7 +19,14 @@ func ResolveRunAs(name string) (*RunAs, error) {
 // CheckRunAsRights has nothing to check without a run_as account.
 func CheckRunAsRights() error { return nil }
 
-// RunAs is never resolved on this platform; the type exists so the launch spec builds everywhere.
-type RunAs struct{}
+// RunAs is never resolved on this platform. It carries the same fields as the Unix type so code that
+// reads them (adoption, the launch spec) builds everywhere.
+type RunAs struct {
+	Name   string
+	UID    uint32
+	GID    uint32
+	Groups []uint32
+	Home   string
+}
 
 func applyRunAs(cmd *exec.Cmd, r *RunAs, extra []string) {}

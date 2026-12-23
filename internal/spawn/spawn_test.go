@@ -29,13 +29,15 @@ func TestConcurrentChildrenHoldNoCapabilities(t *testing.T) {
 		t.Skip("run as a non-root user; root children always hold capabilities")
 	}
 	const children = 60
+	// Four sets are asserted: inheritable, permitted, effective and ambient. The bounding set is the
+	// service's own limit, not something a child can gain, so it is not asserted here.
 	var wg sync.WaitGroup
 	errs := make(chan error, children)
 	for i := 0; i < children; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cmd := exec.Command("/bin/sh", "-c", "grep -E '^Cap(Eff|Amb)' /proc/self/status")
+			cmd := exec.Command("/bin/sh", "-c", "grep -E '^Cap(Inh|Prm|Eff|Amb):' /proc/self/status")
 			var buf strings.Builder
 			cmd.Stdout = &buf
 			if err := Run(cmd); err != nil {
