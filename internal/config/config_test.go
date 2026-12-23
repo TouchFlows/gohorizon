@@ -507,3 +507,34 @@ func TestValidateRefusesRunAsAndWorkerEnvWithSystemdUnit(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateChecksSystemdRestartLimit(t *testing.T) {
+	cases := []struct {
+		name    string
+		unit    string
+		limit   int
+		wantErr bool
+	}{
+		{"limit without a unit", "", 5, true},
+		{"limit above the range", "worker.service", 5000, true},
+		{"negative limit", "worker.service", -1, true},
+		{"limit in range", "worker.service", 25, false},
+		{"default when zero", "worker.service", 0, false},
+	}
+	for _, tc := range cases {
+		cfg, err := Parse([]byte(minimal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup := &cfg.Application().Supervisors[0]
+		sup.SystemdUnit = tc.unit
+		sup.SystemdRestartLimit = tc.limit
+		err = cfg.Validate()
+		if tc.wantErr && (err == nil || !strings.Contains(err.Error(), "systemd_restart_limit")) {
+			t.Errorf("%s: got %v", tc.name, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("%s: refused: %v", tc.name, err)
+		}
+	}
+}

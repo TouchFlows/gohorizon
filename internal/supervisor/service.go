@@ -388,9 +388,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		sup := &app.Supervisors[i]
 		if sup.SystemdUnit != "" {
 			unit, err := process.NewUnit(process.UnitSpec{
-				Name:       sup.SystemdUnit,
-				StopOnExit: sup.SystemdStopOnExit,
-				Logger:     log,
+				Name:         sup.SystemdUnit,
+				StopOnExit:   sup.SystemdStopOnExit,
+				RestartLimit: sup.SystemdRestartLimit,
+				Logger:       log,
 			})
 			if err != nil {
 				client.Close()
@@ -1881,6 +1882,7 @@ func (s *Service) unitHealth() []health.Unit {
 			Result:       st.Result,
 			Starts:       st.Starts,
 			Restarts:     st.Restarts,
+			Readable:     st.Readable,
 			Broken:       st.Broken,
 			BrokenReason: st.BrokenReason,
 			Note:         st.Note,

@@ -37,10 +37,11 @@ const (
 	// NRestarts counter) within the window.
 	crashWindow = 10 * time.Minute
 	crashLimit  = 3
-	// frequentLimit is a second, looser limit on every automatic restart whatever systemd's Result says.
-	// systemd reports success when it restarts a unit, so a worker that fails every few seconds may show
-	// no failure at a reading; this count still sees the restarts themselves.
-	frequentLimit = 10
+	// DefaultRestartLimit is how many automatic restarts of any result, within crashWindow, make a unit
+	// broken ("restarting often") when the supervisor does not set systemd_restart_limit. systemd reports
+	// success when it restarts a unit, so a worker that fails every few seconds can show no failure at a
+	// reading; this count still sees the restarts themselves.
+	DefaultRestartLimit = 10
 )
 
 // Unit watches one systemd service that GoHorizon adopts. The unit file names the account the
@@ -58,6 +59,7 @@ type Unit struct {
 	binary       string
 	poll         time.Duration
 	stopOnExit   bool
+	restartLimit int
 	log          *slog.Logger
 	readTimeout  time.Duration
 	startTimeout time.Duration
@@ -90,8 +92,11 @@ type UnitStatus struct {
 	Result      string
 	// Starts counts the starts GoHorizon itself made. It never counts a start systemd made.
 	Starts int
-	// Restarts is systemd's own automatic-restart counter for the unit.
+	// Restarts is systemd's own automatic-restart counter for the unit, as of the last successful
+	// reading. It is stale while Readable is false.
 	Restarts int
+	// Readable is false when the last reading failed, so Restarts is not current.
+	Readable bool
 	// Note says what GoHorizon is doing about the unit now, in words an operator can read.
 	Note string
 	// LastError is the most recent failure reading or starting the unit, including a polkit refusal.
@@ -113,7 +118,10 @@ type UnitSpec struct {
 	// StopOnExit stops the unit when GoHorizon shuts down. Off by default: a unit that was already
 	// running keeps running across a GoHorizon restart.
 	StopOnExit bool
-	Logger     *slog.Logger
+	// RestartLimit is how many automatic restarts of any result, within ten minutes, make the unit
+	// broken. Zero takes DefaultRestartLimit.
+	RestartLimit int
+	Logger       *slog.Logger
 }
 
 // NewUnit checks the spec. The unit name is the only argument that comes from configuration; it is
@@ -134,11 +142,15 @@ func NewUnit(spec UnitSpec) (*Unit, error) {
 	if spec.Logger == nil {
 		spec.Logger = slog.Default()
 	}
+	if spec.RestartLimit <= 0 {
+		spec.RestartLimit = DefaultRestartLimit
+	}
 	return &Unit{
 		name:         spec.Name,
 		binary:       spec.Systemctl,
 		poll:         spec.Poll,
 		stopOnExit:   spec.StopOnExit,
+		restartLimit: spec.RestartLimit,
 		log:          spec.Logger,
 		readTimeout:  readTimeout,
 		startTimeout: startTimeout,
@@ -273,6 +285,7 @@ func (u *Unit) observe(ctx context.Context) {
 	if err != nil {
 		// A read that failed because GoHorizon is shutting down says nothing about the unit.
 		if ctx.Err() == nil {
+			u.status.Readable = false
 			u.readErr = err.Error()
 			u.status.LastError = err.Error()
 			u.status.ObservedAt = now.Unix()
@@ -284,6 +297,7 @@ func (u *Unit) observe(ctx context.Context) {
 		return
 	}
 	u.readErr = ""
+	u.status.Readable = true
 	u.status.LoadState, u.status.ActiveState, u.status.SubState, u.status.Result = r.LoadState, r.ActiveState, r.SubState, r.Result
 	u.status.ObservedAt = now.Unix()
 	if r.ActiveState == "active" || r.ActiveState == "activating" || r.ActiveState == "reloading" {
@@ -375,7 +389,7 @@ func (u *Unit) classifyLocked(r reading) {
 	case u.crashLooping():
 		u.setBroken(fmt.Sprintf("crash loop: %d automatic restarts after failures in %s", len(u.restartTimes), crashWindow))
 	case u.restartingOften():
-		u.setBroken(fmt.Sprintf("restarting often: %d automatic restarts in %s, including after clean exits", len(u.allRestartTimes), crashWindow))
+		u.setBroken(fmt.Sprintf("restarting often: %d automatic restarts in %s, whatever their result; often a crash with a non-zero exit code, sometimes a clean exit under Restart=always: check the exit code in the journal", len(u.allRestartTimes), crashWindow))
 	default:
 		u.status.Broken = false
 		u.status.BrokenReason = ""
@@ -432,8 +446,8 @@ func (u *Unit) crashLooping() bool {
 	return len(u.restartTimes) >= crashLimit
 }
 
-// restartingOften reports whether the window holds at least frequentLimit automatic restarts, whatever
-// their Result was.
+// restartingOften reports whether the window holds at least the restart limit of automatic restarts,
+// whatever their Result was.
 func (u *Unit) restartingOften() bool {
-	return len(u.allRestartTimes) >= frequentLimit
+	return len(u.allRestartTimes) >= u.restartLimit
 }

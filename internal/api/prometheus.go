@@ -188,6 +188,10 @@ func exposition(report health.Report, now time.Time) string {
 	writeFamily(&b, metricUnitRestarts, "gauge",
 		"Automatic restarts systemd reports for a watched unit (its NRestarts counter), which systemd resets.")
 	for _, unit := range report.Units {
+		// A unit that cannot be read has no current count, so no sample is written for it.
+		if !unit.Readable {
+			continue
+		}
 		writeSample(&b, metricUnitRestarts, unit.Restarts, "unit", unit.Name)
 	}
 	writeFamily(&b, metricLockLosses, "counter",

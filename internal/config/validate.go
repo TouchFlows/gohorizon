@@ -260,6 +260,14 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors, seenUnits
 		} else if sup.SystemdStopOnExit {
 			errs.add("%s.systemd_stop_on_exit: needs systemd_unit", supLabel)
 		}
+		if sup.SystemdRestartLimit != 0 {
+			switch {
+			case sup.SystemdUnit == "":
+				errs.add("%s.systemd_restart_limit: needs systemd_unit", supLabel)
+			case sup.SystemdRestartLimit < 1 || sup.SystemdRestartLimit > 1000:
+				errs.add("%s.systemd_restart_limit: %d must be between 1 and 1000", supLabel, sup.SystemdRestartLimit)
+			}
+		}
 		for _, name := range sup.WorkerEnv {
 			switch {
 			case !envNameRE.MatchString(name):
