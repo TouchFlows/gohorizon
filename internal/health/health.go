@@ -58,13 +58,15 @@ const HeartbeatStale = time.Minute
 // words; Note says what GoHorizon is doing about the unit; Starts counts the starts GoHorizon made.
 // ObservedAt is when the reading was taken, unix seconds.
 type Unit struct {
-	Name         string `json:"name"`
-	LoadState    string `json:"load_state,omitempty"`
-	ActiveState  string `json:"active_state,omitempty"`
-	SubState     string `json:"sub_state,omitempty"`
-	Result       string `json:"result,omitempty"`
-	Starts       int    `json:"starts"`
-	Restarts     int    `json:"restarts"`
+	Name        string `json:"name"`
+	LoadState   string `json:"load_state,omitempty"`
+	ActiveState string `json:"active_state,omitempty"`
+	SubState    string `json:"sub_state,omitempty"`
+	Result      string `json:"result,omitempty"`
+	Starts      int    `json:"starts"`
+	Restarts    int    `json:"restarts"`
+	// Readable is false when the last reading failed, so Restarts is stale.
+	Readable     bool   `json:"readable"`
 	Broken       bool   `json:"broken"`
 	BrokenReason string `json:"broken_reason,omitempty"`
 	Note         string `json:"note,omitempty"`

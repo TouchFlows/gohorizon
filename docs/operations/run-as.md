@@ -68,3 +68,7 @@ root children always hold capabilities.
   the directories they use. GoHorizon does not change file ownership.
 - Existing supervisors without `run_as` keep their behaviour, except that GoHorizon's children
   start with an empty ambient capability set, which is what the unit already gives them.
+- Do not mount `/proc` with `hidepid` and do not set `ProtectProc=` on GoHorizon's unit when a supervisor
+  uses `run_as`. GoHorizon finds the workers it started under the account by scanning `/proc`. With
+  `hidepid`, that scan cannot see them, so after a GoHorizon crash it cannot adopt them and a second pool
+  can start beside the first. Without `hidepid`, the adoption works as described above.

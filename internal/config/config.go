@@ -288,6 +288,9 @@ type Supervisor struct {
 	// SystemdStopOnExit stops the unit when GoHorizon shuts down. Off by default, so restarting
 	// GoHorizon never stops a unit that was already running. Needs systemd_unit.
 	SystemdStopOnExit bool `yaml:"systemd_stop_on_exit"`
+	// SystemdRestartLimit is how many automatic restarts of the unit, whatever their result, within ten
+	// minutes make it broken ("restarting often"). Zero takes the default, 10. Needs systemd_unit.
+	SystemdRestartLimit int `yaml:"systemd_restart_limit"`
 	// RunAs names a local, non-root account the supervisor's workers run as, so the workers can
 	// read and write files that account owns without GoHorizon's own user. Empty keeps the
 	// default: workers run as GoHorizon's user. Only this file sets it; no API or dashboard does.

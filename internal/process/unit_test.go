@@ -417,3 +417,69 @@ func TestTheReadingAfterAStartDoesNotClaimTheUnitIsInactive(t *testing.T) {
 		t.Fatalf("note after own start = %q", st.Note)
 	}
 }
+
+func TestManyRestartsAfterSuccessfulReadingsAreRestartingOften(t *testing.T) {
+	// systemd reports Result success when it restarts a unit, so the failure count can miss a fast loop.
+	// The all-restarts limit still reports it.
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "result"), []byte("success\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := run(t, bin, 600*time.Millisecond, false, func() {
+		for i := 1; i <= 10; i++ {
+			_ = os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte(strconv.Itoa(i)+"\n"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	if !st.Broken || !strings.Contains(st.BrokenReason, "restarting often") {
+		t.Fatalf("frequent restarts after success not reported: %+v", st)
+	}
+	if st.Restarts != 10 {
+		t.Fatalf("restarts = %d, want 10", st.Restarts)
+	}
+}
+
+func TestRestartLimitIsSetPerUnitAndDefaultsToTen(t *testing.T) {
+	// A supervisor sets its own limit: three restarts of any result are enough to mark this unit.
+	f, bin := newFakeUnit(t, "active")
+	if err := os.WriteFile(filepath.Join(f.dir, "result"), []byte("success\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := NewUnit(UnitSpec{Name: "worker.service", Systemctl: bin, Poll: 20 * time.Millisecond, RestartLimit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		for i := 1; i <= 3; i++ {
+			_ = os.WriteFile(filepath.Join(f.dir, "nrestarts"), []byte(strconv.Itoa(i)+"\n"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	unit.Run(ctx)
+	if st := unit.Status(); !st.Broken || !strings.Contains(st.BrokenReason, "restarting often: 3") {
+		t.Fatalf("limit 3 not applied: %+v", st)
+	}
+
+	def, err := NewUnit(UnitSpec{Name: "worker.service"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.restartLimit != DefaultRestartLimit || DefaultRestartLimit != 10 {
+		t.Fatalf("default limit = %d, want 10", def.restartLimit)
+	}
+}
+
+func TestUnreadableUnitReportsNoCurrentRestartCount(t *testing.T) {
+	_, bin := newFakeUnit(t, "err")
+	st := run(t, bin, 150*time.Millisecond, false, nil)
+	if st.Readable {
+		t.Fatalf("unreadable unit marked readable: %+v", st)
+	}
+	_, bin = newFakeUnit(t, "active")
+	if ok := run(t, bin, 100*time.Millisecond, false, nil); !ok.Readable {
+		t.Fatalf("readable unit marked unreadable: %+v", ok)
+	}
+}

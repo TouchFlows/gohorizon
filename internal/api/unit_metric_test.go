@@ -23,3 +23,17 @@ func TestBrokenUnitIsExportedAsOneAndAHealthyOneAsZero(t *testing.T) {
 		}
 	}
 }
+
+func TestUnitRestartCountIsExportedOnlyWhenTheUnitCanBeRead(t *testing.T) {
+	report := health.Report{Units: []health.Unit{
+		{Name: "readable.service", Readable: true, Restarts: 5},
+		{Name: "unreadable.service", Readable: false, Restarts: 9},
+	}}
+	out := exposition(report, time.Now())
+	if !strings.Contains(out, `gohorizon_unit_restarts{unit="readable.service"} 5`) {
+		t.Errorf("readable unit's count missing")
+	}
+	if strings.Contains(out, `gohorizon_unit_restarts{unit="unreadable.service"}`) {
+		t.Errorf("a stale count was exported for an unreadable unit")
+	}
+}
