@@ -13,6 +13,25 @@ export interface HealthReport {
   supervisors: Supervisor[] | null
   // jobs is one row per native pipeline, absent until one is configured.
   jobs?: JobPipeline[] | null
+  // units is one row per systemd unit GoHorizon watches, absent when none is configured.
+  units?: WatchedUnit[] | null
+}
+
+// WatchedUnit is one systemd service a supervisor watches. The state words are systemd's own; broken
+// says GoHorizon needs an operator, and broken_reason says why.
+export interface WatchedUnit {
+  name: string
+  load_state?: string
+  active_state?: string
+  sub_state?: string
+  result?: string
+  starts: number
+  restarts: number
+  broken: boolean
+  broken_reason?: string
+  note?: string
+  last_error?: string
+  observed_at?: number
 }
 
 // JobCount is one counter and the window it covers: "lifetime" counts survive a restart, "process"
