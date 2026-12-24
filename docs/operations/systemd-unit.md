@@ -27,6 +27,29 @@ unit (`gohorizon.service`), a unit named by two supervisors, `systemd_stop_on_ex
 `systemd_restart_limit` without `systemd_unit`, a `systemd_restart_limit` outside 1 to 1000, `run_as` or
 `worker_env` with `systemd_unit` (the unit file decides them), and a name that is not a plain service name.
 
+### A unit that consumes a job stream
+
+A worker that reads a job stream (`gohorizon:{application}:{environment}:jobs:{name}`) names it with `stream`, in
+place of `queues`:
+
+```yaml
+  - id: talkwalker-consumer
+    stream: talkwalker                 # the {name} in the key
+    systemd_unit: gohorizon-consume-talkwalker.service
+    # balance, workers, worker and shutdown_grace as above
+```
+
+Do not put a stream's name under `queues`: GoHorizon then asks Laravel for a queue of that name, which is another
+key and reads as empty however long the stream is. With `stream`, GoHorizon measures the stream every 15 seconds
+and exports `gohorizon_stream_*`; the `GoHorizonStream*` alerts in `docs/runbook.md` read them. Several units may name
+the same stream, which is measured once (docs/adr/0022).
+
+`stream` is refused without `systemd_unit`, together with `queues`, and for a stream GoHorizon reads itself (a
+pipeline without `external`, or a route source).
+
+To go back to a GoHorizon version without `stream`, restore the configuration first: it refuses the unknown
+`stream` key and does not start.
+
 ## What GoHorizon does with the unit
 
 | State GoHorizon reads | What it does | Health |

@@ -107,7 +107,59 @@ const (
 	metricRouterFailedReads   = "gohorizon_router_failed_reads"
 	metricRouterPending       = "gohorizon_router_pending"
 	metricRouterPendingReadOK = "gohorizon_router_pending_read_ok"
+	// The job streams that watched units consume. The ages are what the rules compare; read_ok is written for
+	// every stream, so one that cannot be measured is a 0 instead of missing samples (docs/adr/0022).
+	metricStreamJobs        = "gohorizon_stream_jobs"
+	metricStreamOldestAge   = "gohorizon_stream_oldest_age_seconds"
+	metricStreamReadOK      = "gohorizon_stream_read_ok"
+	metricStreamLastSuccess = "gohorizon_stream_last_success_timestamp_seconds"
 )
+
+// writeStreams writes what each watched job stream held at its last reading.
+func writeStreams(b *strings.Builder, streams []health.Stream, now time.Time) {
+	writeFamily(b, metricStreamJobs, "gauge",
+		"Jobs in each watched job stream by state: unread by any consumer, or pending (received and not acknowledged). No sample while the stream cannot be measured.")
+	for _, stream := range streams {
+		if stream.Depth == nil {
+			continue
+		}
+		writeSample(b, metricStreamJobs, stream.Depth.Unread, "application", stream.Application, "pipeline", stream.Pipeline, "state", "unread")
+		writeSample(b, metricStreamJobs, stream.Depth.Pending, "application", stream.Application, "pipeline", stream.Pipeline, "state", "pending")
+	}
+	writeFamily(b, metricStreamOldestAge, "gauge",
+		"Seconds since the oldest job in each state was published to a watched job stream; no sample when there is no such job.")
+	for _, stream := range streams {
+		if stream.Depth == nil {
+			continue
+		}
+		for _, oldest := range []struct {
+			state string
+			at    int64
+		}{{"unread", stream.Depth.OldestUnreadAt}, {"pending", stream.Depth.OldestPendingAt}} {
+			if oldest.at == 0 {
+				continue
+			}
+			writeSample(b, metricStreamOldestAge, int(max(now.Unix()-oldest.at, 0)), "application", stream.Application, "pipeline", stream.Pipeline, "state", oldest.state)
+		}
+	}
+	writeFamily(b, metricStreamReadOK, "gauge",
+		"Whether each watched job stream can be measured: 0 when Redis does not answer, or when the stream or its consumer group does not exist. A 0 does not mean the stream is empty.")
+	for _, stream := range streams {
+		writeSample(b, metricStreamReadOK, streamReadOK(stream), "application", stream.Application, "pipeline", stream.Pipeline)
+	}
+	writeFamily(b, metricStreamLastSuccess, "gauge",
+		"Unix seconds when each watched job stream was last measured, 0 when it never was.")
+	for _, stream := range streams {
+		writeSample(b, metricStreamLastSuccess, int(stream.LastSuccessAt), "application", stream.Application, "pipeline", stream.Pipeline)
+	}
+}
+
+func streamReadOK(stream health.Stream) int {
+	if stream.Depth == nil {
+		return 0
+	}
+	return 1
+}
 
 // labelValueEscaper escapes a label value as the text format requires: a backslash, the
 // quote that would otherwise end the value, and the line feed that would otherwise split
@@ -339,11 +391,25 @@ func exposition(report health.Report, now time.Time) string {
 	for _, pipeline := range pipelines {
 		writeSample(&b, metricJobsDeadLettered, pipeline.DeadLettered.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
+	// A watched stream has no runner here, so it is never also a row above: validation refuses that. Its
+	// dead letters join these two families because the rules about them are the same; whether they could be
+	// read is the stream's own read_ok, so one fault raises one alert.
+	streams := sortedStreams(report.Streams)
+	for _, stream := range streams {
+		if stream.Depth != nil {
+			writeSample(&b, metricJobsDeadLettered, stream.Depth.DeadLettered, "application", stream.Application, "pipeline", stream.Pipeline)
+		}
+	}
 	writeFamily(&b, metricJobsDeadLetterBacklog, "gauge",
 		"Native jobs waiting in the dead-letter stream now, per pipeline. It falls when the stream is trimmed. No sample means Redis could not be read at the scrape.")
 	for _, pipeline := range pipelines {
 		if pipeline.DeadLetterBacklog != nil {
 			writeSample(&b, metricJobsDeadLetterBacklog, pipeline.DeadLetterBacklog.Total, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
+		}
+	}
+	for _, stream := range streams {
+		if stream.Depth != nil {
+			writeSample(&b, metricJobsDeadLetterBacklog, stream.Depth.DeadLetters, "application", stream.Application, "pipeline", stream.Pipeline)
 		}
 	}
 	writeFamily(&b, metricJobsDeadLetterBacklogReadOK, "gauge",
@@ -355,6 +421,8 @@ func exposition(report health.Report, now time.Time) string {
 		}
 		writeSample(&b, metricJobsDeadLetterBacklogReadOK, ok, "application", pipeline.Application, "pipeline", pipeline.Pipeline)
 	}
+
+	writeStreams(&b, streams, now)
 
 	// One row per route source, in name order: a stopped loop is a zero on the running gauge, its
 	// last success goes stale, and a pending count that is absent is a failed read rather than an
@@ -436,6 +504,14 @@ func sortedRouters(routers []health.Router) []health.Router {
 		}
 		return strings.Compare(a.Pipeline, b.Pipeline)
 	})
+	return ordered
+}
+
+// sortedStreams orders the watched streams by pipeline, for the same reason as sortedRouters. They all belong
+// to the supervised application.
+func sortedStreams(streams []health.Stream) []health.Stream {
+	ordered := slices.Clone(streams)
+	slices.SortFunc(ordered, func(a, b health.Stream) int { return strings.Compare(a.Pipeline, b.Pipeline) })
 	return ordered
 }
 

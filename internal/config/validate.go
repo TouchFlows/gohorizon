@@ -284,7 +284,9 @@ func (a *Application) validate(errs *ValidationError, seenSupervisors, seenUnits
 			}
 		}
 
-		if len(sup.Queues) == 0 {
+		if sup.Stream != "" {
+			validateStream(a, sup, supLabel, errs)
+		} else if len(sup.Queues) == 0 {
 			errs.add("%s.queues: at least one queue is required", supLabel)
 		}
 		seenQueues := map[string]bool{}
@@ -525,6 +527,30 @@ func validateProcesses(a *Application, label string, errs *ValidationError) {
 				errs.add("%s.heartbeat: %q is used by another process", procLabel, process.Heartbeat)
 			}
 			seenHeartbeats[process.Heartbeat] = true
+		}
+	}
+}
+
+// validateStream checks the job stream a watched unit consumes. A stream this process reads itself, as a
+// pipeline or a route source, is refused: it is already measured, and a second consumer would take its jobs.
+func validateStream(a *Application, sup *Supervisor, supLabel string, errs *ValidationError) {
+	if !slugRE.MatchString(sup.Stream) {
+		errs.add("%s.stream: %q must match %s; it is the jobs:{name} key segment", supLabel, sup.Stream, slugRE)
+	}
+	if sup.SystemdUnit == "" {
+		errs.add("%s.stream: needs systemd_unit; GoHorizon launches queue:work, which does not read a job stream", supLabel)
+	}
+	if len(sup.Queues) > 0 {
+		errs.add("%s.stream: set queues or stream, not both", supLabel)
+	}
+	for i := range a.Pipelines {
+		if a.Pipelines[i].Name == sup.Stream && !a.Pipelines[i].External {
+			errs.add("%s.stream: %q is a pipeline this service runs itself", supLabel, sup.Stream)
+		}
+	}
+	for i := range a.Routes {
+		if a.Routes[i].From == sup.Stream {
+			errs.add("%s.stream: %q is a route source, which only the router reads", supLabel, sup.Stream)
 		}
 	}
 }

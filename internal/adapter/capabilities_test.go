@@ -246,3 +246,28 @@ func TestCheckAcceptsAMissingRetryAfter(t *testing.T) {
 		t.Fatalf("Check: %v", err)
 	}
 }
+
+// A stream consumer never reserves a job on the Laravel connection, so its timeout must not keep the
+// queue workers beside it from starting; those are still checked.
+func TestCheckIgnoresTheTimeoutOfAStreamConsumer(t *testing.T) {
+	stream := config.Supervisor{ID: "talkwalker-consumer", Stream: "talkwalker", SystemdUnit: "consumer.service", Worker: config.Worker{Timeout: 300}}
+
+	app := checkApp(60)
+	app.Supervisors = append(app.Supervisors, stream)
+	if err := Check(decoded(t, capabilitiesJSON("90", true)), app); err != nil {
+		t.Errorf("a stream consumer's timeout refused the launch: %v", err)
+	}
+
+	app = checkApp(120)
+	app.Supervisors = append(app.Supervisors, stream)
+	err := Check(decoded(t, capabilitiesJSON("90", true)), app)
+	if err == nil || !strings.Contains(err.Error(), "default-supervisor") || strings.Contains(err.Error(), stream.ID) {
+		t.Errorf("error = %v, want it to name the queue supervisor only", err)
+	}
+
+	app = checkApp(60)
+	app.Supervisors = []config.Supervisor{stream}
+	if err := Check(decoded(t, capabilitiesJSON("90", false)), app); err != nil {
+		t.Errorf("a stream consumer needed pcntl: %v", err)
+	}
+}

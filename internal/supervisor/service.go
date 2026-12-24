@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -157,6 +158,11 @@ type Service struct {
 	pipelines []*jobs.Runner
 	// routers copy envelopes from a route's source pipeline to the external pipelines that run its handlers.
 	routers []*route.Router
+
+	// streams are the job streams the watched units consume, each with its last reading. The list is fixed
+	// at construction; the readings are written under mu.
+	streams     []health.Stream
+	streamMeter streamMeter
 
 	inspector     queueInspector
 	failer        failedJobStore
@@ -374,6 +380,8 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		lastRead:      launchRead,
 		readOnlySince: readOnlySince,
 		queues:        configuredQueues(app),
+		streams:       watchedStreams(app),
+		streamMeter:   client,
 		queueInterval: defaultQueueInterval,
 		pruneInterval: defaultPruneInterval,
 		renewInterval: lockRenew,
@@ -1148,6 +1156,11 @@ func metricsRetention(cfg *config.Config) metrics.Retention {
 // failing command leaves an error in the report body and never affects the workers
 // (docs/adr/0001).
 func (s *Service) queueLoop(ctx context.Context) {
+	// An application whose units all consume streams has no queue to ask about, and an inspection without
+	// names would report the connection's default queue instead.
+	if len(s.queues) == 0 {
+		return
+	}
 	s.sampleQueues(ctx)
 	ticker := time.NewTicker(s.queueInterval)
 	defer ticker.Stop()
@@ -1409,6 +1422,12 @@ func (s *Service) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		s.queueLoop(runCtx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.streamLoop(runCtx)
 	}()
 
 	wg.Add(1)
@@ -1691,6 +1710,7 @@ func (s *Service) Report() health.Report {
 	lossCount, lossAt, lossReason := s.lockLossCount, s.lockLossAt, s.lockLossReason
 	starts := s.startCount
 	queues := s.queueDepth
+	streams := slices.Clone(s.streams)
 	s.mu.Unlock()
 
 	// The same answer the endpoint publishes, read once so a scrape cannot report a descriptor
@@ -1756,6 +1776,7 @@ func (s *Service) Report() health.Report {
 	report.Jobs = append(jobPipelines(s.pipelines), routePipelines(s.routers)...)
 	report.Routers = routerHealth(s.routers)
 	report.ExternalWorkers = s.externalWorkerHealth(app)
+	report.Streams = streams
 	report.Units = s.unitHealth()
 	// A broken unit degrades the status but does not change the HTTP answer: only lost ownership does
 	// (see the router and docs/adr/0004). The unit's own row says what is wrong.
