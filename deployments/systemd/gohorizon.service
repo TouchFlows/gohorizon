@@ -1,7 +1,7 @@
 [Unit]
 Description=GoHorizon Laravel queue control plane
 Documentation=https://github.com/gohorizon/gohorizon
-After=network-online.target redis-server.service
+After=network-online.target redis-server.service valkey-server.service
 Wants=network-online.target
 
 [Service]

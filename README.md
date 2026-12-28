@@ -173,6 +173,31 @@ These steps run on the host that runs the service, as root unless a step says ot
    The unit runs `/opt/gohorizon/gohorizon run -config /etc/gohorizon/gohorizon.yaml`, so the binary and the
    configuration must be there. Step 4 sets the configuration, so the service is enabled after it.
 
+   The unit starts after `redis-server.service` and `valkey-server.service`, so it waits for whichever
+   Redis-compatible server the host runs. A unit that names only the one the host does not run starts
+   before Redis, which the `systemd` ordering cannot prevent. Check which service is active, and add a
+   drop-in if it is not `redis-server`:
+
+   ```sh
+   systemctl is-active redis-server.service valkey-server.service
+   sudo systemctl edit gohorizon.service
+   ```
+
+   In the editor, add the service the host runs. For example, for Valkey:
+
+   ```ini
+   [Unit]
+   After=valkey-server.service
+   Wants=valkey-server.service
+   ```
+
+   Then run `systemctl daemon-reload`. A restart of `gohorizon` picks up the new ordering.
+
+   While Redis is still loading its dataset at startup, GoHorizon retries the connection for up to one
+   minute, logging `redis not ready at startup; waiting for it` once. Wrong credentials or a bad TLS
+   setting still stop it at once. A Redis that stays unavailable for longer than a minute makes the start
+   fail, and systemd restarts the service after `RestartSec`.
+
 4. Point the configuration at the application. Under `applications:`, set `path` to the Laravel application,
    `php` to a PHP binary the service user can run, and `environment` to the environment the application
    runs in (`production` on a server, `local` on a workstation). The example file ships with

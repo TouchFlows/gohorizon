@@ -31,9 +31,11 @@ import (
 )
 
 const (
-	lockTTL     = 30 * time.Second
-	lockRenew   = 10 * time.Second
-	lockTimeout = 5 * time.Second
+	lockTTL = 30 * time.Second
+	// startupRedisWait bounds how long startup waits for a Redis that is still loading.
+	startupRedisWait = time.Minute
+	lockRenew        = 10 * time.Second
+	lockTimeout      = 5 * time.Second
 
 	// lockSilenceAllowance is how long renewals may go unconfirmed before this instance
 	// treats the silence as a loss. One TTL is the point at which any other instance could
@@ -339,7 +341,9 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		DB:       cfg.Redis.DB,
 		TLS:      cfg.Redis.TLS,
 	}
-	client, err := redis.Open(ctx, redisConfig, keys)
+	client, err := redis.OpenWhenReady(ctx, redisConfig, keys, startupRedisWait, func(err error) {
+		log.Warn("redis not ready at startup; waiting for it", "wait", startupRedisWait, "error", err)
+	})
 	if err != nil {
 		return nil, err
 	}
