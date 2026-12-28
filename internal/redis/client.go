@@ -110,7 +110,8 @@ func transientStartupError(err error) bool {
 	if errors.As(err, &redisErr) {
 		return strings.HasPrefix(redisErr.Error(), "LOADING ")
 	}
-	// A malformed address or a name that does not resolve will not fix itself in a minute.
+	// A malformed address is a config error, and it will not fix itself in a minute. A name
+	// that does not resolve is a net.DNSError and is retried, because DNS can be late at boot.
 	var addrErr *net.AddrError
 	if errors.As(err, &addrErr) {
 		return false
