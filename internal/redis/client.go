@@ -110,6 +110,11 @@ func transientStartupError(err error) bool {
 	if errors.As(err, &redisErr) {
 		return strings.HasPrefix(redisErr.Error(), "LOADING ")
 	}
+	// A malformed address or a name that does not resolve will not fix itself in a minute.
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return false
+	}
 	var netErr net.Error
 	return errors.As(err, &netErr)
 }

@@ -342,7 +342,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 		TLS:      cfg.Redis.TLS,
 	}
 	client, err := redis.OpenWhenReady(ctx, redisConfig, keys, startupRedisWait, func(err error) {
-		log.Warn("redis not ready at startup; waiting for it", "wait", startupRedisWait, "error", err)
+		log.Warn("redis not ready at startup; waiting for it", "address", cfg.Redis.Address, "wait", startupRedisWait, "error", err)
 	})
 	if err != nil {
 		return nil, err

@@ -173,17 +173,22 @@ These steps run on the host that runs the service, as root unless a step says ot
    The unit runs `/opt/gohorizon/gohorizon run -config /etc/gohorizon/gohorizon.yaml`, so the binary and the
    configuration must be there. Step 4 sets the configuration, so the service is enabled after it.
 
-   The unit starts after `redis-server.service` and `valkey-server.service`, so it waits for whichever
-   Redis-compatible server the host runs. A unit that names only the one the host does not run starts
-   before Redis, which the `systemd` ordering cannot prevent. Check which service is active, and add a
-   drop-in if it is not `redis-server`:
+   The unit starts after `redis-server.service` and `valkey-server.service`, so a stock install of either
+   one is ordered correctly without changes. A host that runs its Redis-compatible server under another
+   unit name needs a drop-in that orders the unit after that name. Check which service is active:
 
    ```sh
    systemctl is-active redis-server.service valkey-server.service
+   ```
+
+   If the active one is not listed in the unit, or the unit was installed from an older copy of this file,
+   add a drop-in. For example, for Valkey:
+
+   ```sh
    sudo systemctl edit gohorizon.service
    ```
 
-   In the editor, add the service the host runs. For example, for Valkey:
+   In the editor, add:
 
    ```ini
    [Unit]
@@ -191,7 +196,8 @@ These steps run on the host that runs the service, as root unless a step says ot
    Wants=valkey-server.service
    ```
 
-   Then run `systemctl daemon-reload`. A restart of `gohorizon` picks up the new ordering.
+   Then run `systemctl daemon-reload`. The new ordering applies the next time `gohorizon` starts, so
+   restart it when you are ready.
 
    While Redis is still loading its dataset at startup, GoHorizon retries the connection for up to one
    minute, logging `redis not ready at startup; waiting for it` once. Wrong credentials or a bad TLS

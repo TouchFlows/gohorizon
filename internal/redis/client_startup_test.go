@@ -28,6 +28,7 @@ func TestTransientStartupErrorRetriesLoadingAndNetworkOnly(t *testing.T) {
 		{"wrong password", fmt.Errorf("connect: %w", redisReply("WRONGPASS invalid username-password pair")), false},
 		{"no auth", redisReply("NOAUTH Authentication required."), false},
 		{"tls", errors.New("tls: first record does not look like a TLS handshake"), false},
+		{"bad address", fmt.Errorf("connect: %w", &net.AddrError{Err: "missing port in address", Addr: "no-port-here"}), false},
 	}
 	for _, c := range cases {
 		if got := transientStartupError(c.err); got != c.want {
