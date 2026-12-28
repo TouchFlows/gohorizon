@@ -3,7 +3,10 @@ package redis
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -54,6 +57,67 @@ func Open(ctx context.Context, cfg Config, keys Keys) (*Client, error) {
 		return nil, fmt.Errorf("connect to redis at %s: %w", cfg.Address, err)
 	}
 	return &Client{rdb: rdb, keys: keys}, nil
+}
+
+// startupRetryInterval is the pause between startup attempts in OpenWhenReady.
+const startupRetryInterval = 2 * time.Second
+
+// OpenWhenReady is Open for process startup. A Redis that is still loading its dataset, or
+// not yet accepting connections, is retried until wait has passed, so a restart that races a
+// Redis restart does not exit. Any other failure, such as a refused password or a bad TLS
+// setting, returns at once, and so does a cancelled ctx. onWait, when set, is called once
+// with the first transient error, before the first pause.
+func OpenWhenReady(ctx context.Context, cfg Config, keys Keys, wait time.Duration, onWait func(error)) (*Client, error) {
+	return openWhenReady(ctx, cfg, keys, wait, startupRetryInterval, onWait, Open)
+}
+
+func openWhenReady(ctx context.Context, cfg Config, keys Keys, wait, interval time.Duration, onWait func(error), open func(context.Context, Config, Keys) (*Client, error)) (*Client, error) {
+	deadline := time.Now().Add(wait)
+	waiting := false
+	for {
+		client, err := open(ctx, cfg, keys)
+		if err == nil {
+			return client, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("%w (last error: %v)", ctxErr, err)
+		}
+		remaining := time.Until(deadline)
+		if !transientStartupError(err) || remaining <= 0 {
+			return nil, err
+		}
+		if !waiting {
+			waiting = true
+			if onWait != nil {
+				onWait(err)
+			}
+		}
+		timer := time.NewTimer(min(interval, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("%w (last error: %v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
+}
+
+// transientStartupError reports whether a failed Open is worth retrying: Redis answering
+// LOADING, or a network error such as a refused connection or a dial timeout. Anything Redis
+// answers with a real reply (WRONGPASS, NOAUTH, and so on) is not transient.
+func transientStartupError(err error) bool {
+	var redisErr goredis.Error
+	if errors.As(err, &redisErr) {
+		return strings.HasPrefix(redisErr.Error(), "LOADING ")
+	}
+	// A malformed address is a config error, and it will not fix itself in a minute. A name
+	// that does not resolve is a net.DNSError and is retried, because DNS can be late at boot.
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func (c *Client) Keys() Keys { return c.keys }
